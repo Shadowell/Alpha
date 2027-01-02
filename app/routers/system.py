@@ -8,6 +8,7 @@ from app.container import ServiceContainer
 from app.dependencies import get_container
 from app.services.blocking_io import external_io_stats
 from app.services.observability import METRICS, collect_health
+from app.services.pg_pool import pool_stats
 
 router = APIRouter(tags=["系统"])
 
@@ -32,10 +33,13 @@ def _task_states(app_state) -> dict[str, bool | None]:
 
 @router.get("/health")
 async def health(request: Request, container: ServiceContainer = Depends(get_container)):
+    supervisor = getattr(container, "loop_supervisor", None)
+    sup_snapshot = supervisor.snapshot() if supervisor is not None else {}
     payload, http_status = collect_health(
         dsn=container.database_url,
         job_stats=container.job_manager.stats,
         task_states=_task_states(request.app.state),
+        supervisor_snapshot=sup_snapshot,
     )
     return JSONResponse(status_code=http_status, content=payload)
 
@@ -46,8 +50,12 @@ async def metrics(container: ServiceContainer = Depends(get_container)):
         jobs = container.job_manager.stats()
     except Exception as exc:  # noqa: BLE001 — 指标端点保持 200，暴露错误字段
         jobs = {"error": f"{type(exc).__name__}: {exc}"}
+    supervisor = getattr(container, "loop_supervisor", None)
+    loops = supervisor.snapshot() if supervisor is not None else {}
     return {
         "metrics": METRICS.snapshot(),
         "jobs": jobs,
         "external_io": external_io_stats(),
+        "pg_pools": pool_stats(),
+        "loops": loops,
     }

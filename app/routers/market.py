@@ -1,6 +1,8 @@
 """行情 / 漏斗 / 个股路由。"""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.container import ServiceContainer
@@ -25,6 +27,18 @@ async def get_funnel(
     container: ServiceContainer = Depends(get_container),
 ):
     return await container.funnel_service.get_funnel(trade_date)
+
+
+@router.get("/funnel/history/dates")
+async def get_funnel_history_dates(
+    limit: int = Query(default=60, ge=1, le=365),
+    container: ServiceContainer = Depends(get_container),
+):
+    dates = await asyncio.to_thread(
+        container.funnel_service.state_store.list_funnel_history_dates,
+        limit,
+    )
+    return {"dates": dates, "count": len(dates)}
 
 
 @router.get("/market/hot-concepts")

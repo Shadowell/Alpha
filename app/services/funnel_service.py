@@ -88,7 +88,35 @@ class FunnelService:
         self.strategy_profile = self._ensure_strategy_profile()
         self._load_state()
 
+    def _archive_current_state_unlocked(self) -> bool:
+        """将当前交易日非空三池/热门快照归档到 funnel_state_history，防止跨日覆写丢失。"""
+        if not self.trade_date:
+            return False
+        if not (self.entries or self.hot_concepts or self.hot_stocks):
+            return False
+        pools_raw = self._build_pool_lists()
+        payload = {
+            "trade_date": self.trade_date,
+            "entries": self.entries,
+            "hot_concepts": self.hot_concepts,
+            "hot_stocks": self.hot_stocks,
+            "stats": {
+                "candidate": len(pools_raw[POOL_CANDIDATE]),
+                "focus": len(pools_raw[POOL_FOCUS]),
+                "buy": len(pools_raw[POOL_BUY]),
+            },
+            "updated_at": self.updated_at or now_cn().isoformat(),
+        }
+        try:
+            self.state_store.save_funnel_history(self.trade_date, payload)
+            return True
+        except Exception as exc:  # noqa: BLE001 — 归档失败不阻断主状态流转
+            logger.warning("archive funnel history failed for %s: %s", self.trade_date, exc)
+            return False
+
     def _reset_state(self, trade_date: str) -> None:
+        if self.trade_date and self.trade_date != trade_date:
+            self._archive_current_state_unlocked()
         self.trade_date = trade_date
         self.entries = {}
         self.hot_concepts = []
@@ -112,7 +140,21 @@ class FunnelService:
         if payload is None:
             return
         try:
-            if payload.get("trade_date") != self.trade_date:
+            prev_date = str(payload.get("trade_date") or "").strip()
+            if prev_date != self.trade_date:
+                if prev_date and (
+                    payload.get("entries")
+                    or payload.get("hot_concepts")
+                    or payload.get("hot_stocks")
+                ):
+                    try:
+                        self.state_store.save_funnel_history(prev_date, payload)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "archive stale funnel state failed for %s: %s",
+                            prev_date,
+                            exc,
+                        )
                 return
             self.entries = payload.get("entries", {})
             self.hot_concepts = payload.get("hot_concepts", [])
@@ -794,45 +836,92 @@ class FunnelService:
             logger.warning("resolve_market_session degraded to local fallback: %s", exc)
             return build_session_payload()
 
+    def _build_funnel_cards(
+        self,
+        entries_map: dict[str, dict[str, Any]],
+        fallback_updated_at: str,
+    ) -> tuple[dict[str, list[StockCard]], dict[str, int]]:
+        pools_raw: dict[str, list[dict[str, Any]]] = {
+            POOL_CANDIDATE: [],
+            POOL_FOCUS: [],
+            POOL_BUY: [],
+        }
+        for entry in entries_map.values():
+            pool_name = str(entry.get("pool") or "")
+            if pool_name in pools_raw:
+                pools_raw[pool_name].append(entry)
+        for pool_name in pools_raw:
+            pools_raw[pool_name].sort(key=lambda x: x.get("score", 0), reverse=True)
+
+        pools: dict[str, list[StockCard]] = {
+            POOL_CANDIDATE: [],
+            POOL_FOCUS: [],
+            POOL_BUY: [],
+        }
+        for pool_name, entries in pools_raw.items():
+            pools[pool_name] = [
+                StockCard(
+                    symbol=e["symbol"],
+                    name=e["name"],
+                    pool=e["pool"],
+                    score=round(float(e.get("score", 0)), 2),
+                    score_delta=round(
+                        float(e.get("score", 0)) - float(e.get("prev_score", 0)), 2
+                    ),
+                    recommended_pool=e.get("recommended_pool"),
+                    breakout_level=round(float(e.get("breakout_level", 0)), 3),
+                    volume_ratio=round(
+                        float(e.get("metrics", {}).get("volume_ratio", 0)), 3
+                    ),
+                    pct_change=round(
+                        float(e.get("metrics", {}).get("pct_change", 0)), 3
+                    ),
+                    concept_tags=e.get("concept_tags", []),
+                    reasons=e.get("reasons", []),
+                    warnings=e.get("warnings", []),
+                    updated_at=e.get("updated_at", fallback_updated_at),
+                )
+                for e in entries
+            ]
+
+        stats = {
+            "candidate": len(pools[POOL_CANDIDATE]),
+            "focus": len(pools[POOL_FOCUS]),
+            "buy": len(pools[POOL_BUY]),
+        }
+        return pools, stats
+
     async def get_funnel(self, trade_date: str | None = None) -> FunnelResponse:
         async with self.lock:
-            if self._is_historical_read(trade_date):
+            is_historical = self._is_historical_read(trade_date)
+            if not is_historical:
+                pools, stats = self._build_funnel_cards(self.entries, self.updated_at)
+                current_trade_date = self.trade_date
+                current_updated_at = self.updated_at
+
+        if is_historical:
+            requested = (trade_date or "").strip()
+            archived = await asyncio.to_thread(
+                self.state_store.load_funnel_history, requested
+            )
+            if archived is None:
                 return FunnelResponse(
-                    trade_date=trade_date.strip(),
+                    trade_date=requested,
                     updated_at="",
                     pools={POOL_CANDIDATE: [], POOL_FOCUS: [], POOL_BUY: []},
                     stats={"candidate": 0, "focus": 0, "buy": 0},
                 )
-            pools_raw = self._build_pool_lists()
-            pools: dict[str, list[StockCard]] = {POOL_CANDIDATE: [], POOL_FOCUS: [], POOL_BUY: []}
-
-            for pool_name, entries in pools_raw.items():
-                pools[pool_name] = [
-                    StockCard(
-                        symbol=e["symbol"],
-                        name=e["name"],
-                        pool=e["pool"],
-                        score=round(float(e.get("score", 0)), 2),
-                        score_delta=round(float(e.get("score", 0)) - float(e.get("prev_score", 0)), 2),
-                        recommended_pool=e.get("recommended_pool"),
-                        breakout_level=round(float(e.get("breakout_level", 0)), 3),
-                        volume_ratio=round(float(e.get("metrics", {}).get("volume_ratio", 0)), 3),
-                        pct_change=round(float(e.get("metrics", {}).get("pct_change", 0)), 3),
-                        concept_tags=e.get("concept_tags", []),
-                        reasons=e.get("reasons", []),
-                        warnings=e.get("warnings", []),
-                        updated_at=e.get("updated_at", self.updated_at),
-                    )
-                    for e in entries
-                ]
-
-            stats = {
-                "candidate": len(pools[POOL_CANDIDATE]),
-                "focus": len(pools[POOL_FOCUS]),
-                "buy": len(pools[POOL_BUY]),
-            }
-            current_trade_date = self.trade_date
-            current_updated_at = self.updated_at
+            archived_entries = archived.get("entries") or {}
+            archived_updated_at = str(archived.get("updated_at") or "")
+            pools, stats = self._build_funnel_cards(
+                archived_entries, archived_updated_at
+            )
+            return FunnelResponse(
+                trade_date=requested,
+                updated_at=archived_updated_at,
+                pools=pools,
+                stats=stats,
+            )
 
         # #57：释放 self.lock 后再解析服务端统一时段口径，避免外部日历调用阻塞锁。
         session = await self._resolve_market_session_fast()
@@ -853,24 +942,38 @@ class FunnelService:
 
     async def get_hot_concepts(self, trade_date: str | None = None) -> HotConceptResponse:
         async with self.lock:
-            if self._is_historical_read(trade_date):
+            is_historical = self._is_historical_read(trade_date)
+            if not is_historical:
+                if len(self.hot_concepts) > 10:
+                    self.hot_concepts = self.hot_concepts[:10]
+                    self.updated_at = now_cn().isoformat()
+                    self._save_state()
+                if self.hot_concepts:
+                    return HotConceptResponse(
+                        trade_date=self.trade_date,
+                        updated_at=self.updated_at,
+                        frozen=self.frozen,
+                        items=list(self.hot_concepts),
+                    )
+
+        if is_historical:
+            requested = (trade_date or "").strip()
+            archived = await asyncio.to_thread(
+                self.state_store.load_funnel_history, requested
+            )
+            if archived is None:
                 return HotConceptResponse(
-                    trade_date=trade_date.strip(),
+                    trade_date=requested,
                     updated_at="",
                     frozen=False,
                     items=[],
                 )
-            if len(self.hot_concepts) > 10:
-                self.hot_concepts = self.hot_concepts[:10]
-                self.updated_at = now_cn().isoformat()
-                self._save_state()
-            if self.hot_concepts:
-                return HotConceptResponse(
-                    trade_date=self.trade_date,
-                    updated_at=self.updated_at,
-                    frozen=self.frozen,
-                    items=list(self.hot_concepts),
-                )
+            return HotConceptResponse(
+                trade_date=requested,
+                updated_at=str(archived.get("updated_at") or ""),
+                frozen=True,
+                items=list((archived.get("hot_concepts") or [])[:10]),
+            )
 
         # 内存中尚无概念快照时，无锁单飞触发刷新并施加紧凑超时（绝不阻塞 self.lock 或拖死前端 10s 超时）
         task = self._ensure_concepts_refresh_task(force=True)
@@ -893,23 +996,37 @@ class FunnelService:
 
     async def get_hot_stocks(self, trade_date: str | None = None) -> HotStocksResponse:
         async with self.lock:
-            if self._is_historical_read(trade_date):
+            is_historical = self._is_historical_read(trade_date)
+            if not is_historical:
+                has_items = bool(self.hot_stocks)
+                is_stale = (not has_items) or self._is_hot_stocks_stale(ttl_seconds=300)
+                if has_items and (not is_stale or self._is_task_active(self._hot_stocks_refresh_task)):
+                    return HotStocksResponse(
+                        trade_date=self.trade_date,
+                        updated_at=self.hot_stocks_updated_at,
+                        frozen=self.frozen,
+                        items=list(self.hot_stocks),
+                    )
+                cached_count = len(self.hot_stocks)
+
+        if is_historical:
+            requested = (trade_date or "").strip()
+            archived = await asyncio.to_thread(
+                self.state_store.load_funnel_history, requested
+            )
+            if archived is None:
                 return HotStocksResponse(
-                    trade_date=trade_date.strip(),
+                    trade_date=requested,
                     updated_at="",
                     frozen=False,
                     items=[],
                 )
-            has_items = bool(self.hot_stocks)
-            is_stale = (not has_items) or self._is_hot_stocks_stale(ttl_seconds=300)
-            if has_items and (not is_stale or self._is_task_active(self._hot_stocks_refresh_task)):
-                return HotStocksResponse(
-                    trade_date=self.trade_date,
-                    updated_at=self.hot_stocks_updated_at,
-                    frozen=self.frozen,
-                    items=list(self.hot_stocks),
-                )
-            cached_count = len(self.hot_stocks)
+            return HotStocksResponse(
+                trade_date=requested,
+                updated_at=str(archived.get("updated_at") or ""),
+                frozen=True,
+                items=list(archived.get("hot_stocks") or []),
+            )
 
         # 无锁单飞触发刷新，并施加紧凑超时，超时立即返回已有缓存/空结构并记录降级
         task = self._ensure_hot_stocks_refresh_task(force=True)
@@ -1089,6 +1206,7 @@ class FunnelService:
                     self.frozen = True
                     self.updated_at = now_cn().isoformat()
                     self._save_state()
+                    self._archive_current_state_unlocked()
                 return True
             return hot_stocks_refreshed
 

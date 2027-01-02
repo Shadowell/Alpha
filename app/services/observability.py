@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -112,6 +114,160 @@ class BackgroundTaskRegistry:
         self._tasks.clear()
 
 
+# ─────────────────────── 后台循环自愈 Supervisor ───────────────────────
+
+
+class LoopSupervisor:
+    """线程/协程安全的常驻后台循环自愈监督器。
+
+    - 包装任意异步循环 `coro_factory()`，捕获除 `asyncio.CancelledError` 外的一切异常；
+    - 异常后记录错误、递增 `restart_count` 与 `METRICS.inc_degraded(f"loop_restart.{name}")`，
+      按指数退避（base_backoff -> max_backoff）自动拉起循环，永不静默死亡；
+    - 每次启动/重启或循环内部主动上报均刷新 `last_heartbeat_at` 时间戳，供 `/api/health`
+      与 `/api/metrics` 实时观测。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[str, dict[str, Any]] = {}
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def heartbeat(self, name: str, *, state: str | None = None) -> None:
+        """记录指定循环的最新心跳时间戳（线程安全）。"""
+        ts = now_cn().isoformat(timespec="seconds")
+        with self._lock:
+            entry = self._states.setdefault(
+                name,
+                {
+                    "state": state or "running",
+                    "restart_count": 0,
+                    "last_heartbeat_at": ts,
+                    "last_error": "",
+                },
+            )
+            entry["last_heartbeat_at"] = ts
+            if state is not None:
+                entry["state"] = state
+
+    def _record_crash(self, name: str, error_text: str) -> int:
+        ts = now_cn().isoformat(timespec="seconds")
+        with self._lock:
+            entry = self._states.setdefault(
+                name,
+                {
+                    "state": "backing_off",
+                    "restart_count": 0,
+                    "last_heartbeat_at": ts,
+                    "last_error": "",
+                },
+            )
+            entry["state"] = "backing_off"
+            entry["restart_count"] = int(entry.get("restart_count", 0)) + 1
+            entry["last_error"] = error_text
+            entry["last_heartbeat_at"] = ts
+            return int(entry["restart_count"])
+
+    async def run(
+        self,
+        name: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+        base_backoff: float = 2.0,
+        max_backoff: float = 60.0,
+    ) -> None:
+        """以自愈与指数退避方式运行常驻异步循环。"""
+        base = max(0.01, float(base_backoff))
+        cap = max(base, float(max_backoff))
+        backoff = base
+
+        while True:
+            self.heartbeat(name, state="running")
+            attempt_started = time.monotonic()
+            try:
+                await coro_factory()
+            except asyncio.CancelledError:
+                self.heartbeat(name, state="cancelled")
+                raise
+            except Exception as exc:  # noqa: BLE001 — 常驻循环必须捕获未知异常并自愈
+                elapsed = time.monotonic() - attempt_started
+                if elapsed >= cap:
+                    backoff = base
+                err_text = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                restarts = self._record_crash(name, err_text)
+                METRICS.inc_degraded(f"loop_restart.{name}")
+                log.exception(
+                    "supervised loop %s crashed (restart #%d), retrying in %.2fs: %s",
+                    name,
+                    restarts,
+                    backoff,
+                    err_text,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, cap)
+            else:
+                self.heartbeat(name, state="stopped")
+                return
+
+    def spawn(
+        self,
+        name: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        base_backoff: float = 2.0,
+        max_backoff: float = 60.0,
+        task_name: str | None = None,
+    ) -> asyncio.Task[Any]:
+        """创建并登记受监督的后台任务，返回兼容原 `app.state.<task_key>` 的 asyncio.Task。"""
+        self.heartbeat(name, state="starting")
+        task = asyncio.create_task(
+            self.run(
+                name,
+                coro_factory,
+                base_backoff=base_backoff,
+                max_backoff=max_backoff,
+            ),
+            name=task_name or name,
+        )
+        with self._lock:
+            self._tasks[name] = task
+
+        def _cleanup(finished: asyncio.Task[Any]) -> None:
+            with self._lock:
+                if self._tasks.get(name) is finished:
+                    self._tasks.pop(name, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """返回各后台循环状态、重启计数、最近心跳与最后错误的深拷贝快照。"""
+        with self._lock:
+            return {
+                name: {
+                    "state": str(info.get("state", "unknown")),
+                    "restart_count": int(info.get("restart_count", 0)),
+                    "last_heartbeat_at": str(info.get("last_heartbeat_at", "")),
+                    "last_error": str(info.get("last_error", "")),
+                }
+                for name, info in self._states.items()
+            }
+
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        """取消并等待所有仍在运行的受监督任务。"""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        with suppress(Exception):
+            await asyncio.wait(tasks, timeout=timeout)
+        with self._lock:
+            self._tasks.clear()
+
+
 # ─────────────────────────────── 健康检查 ───────────────────────────────
 
 _TASK_LABELS = {
@@ -177,6 +333,7 @@ def collect_health(
     dsn: str | Path | None,
     job_stats: Callable[[], dict[str, int]],
     task_states: dict[str, bool | None],
+    supervisor_snapshot: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> tuple[dict[str, Any], int]:
     """聚合健康状态。返回 (payload, http_status)。
@@ -243,9 +400,20 @@ def collect_health(
         http_status = 200
     if overall != "ok":
         METRICS.inc_degraded(f"health.{overall}")
+
+    loops_info = dict(supervisor_snapshot) if supervisor_snapshot is not None else {}
+    restarts_total = sum(
+        int(item.get("restart_count", 0))
+        for item in loops_info.values()
+        if isinstance(item, Mapping)
+    )
     return {
         "status": overall,
         "timestamp": current.isoformat(timespec="seconds"),
         "checks": checks,
+        "supervisor": {
+            "loops": loops_info,
+            "restarts_total": restarts_total,
+        },
         "metrics": METRICS.snapshot(),
     }, http_status

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -96,6 +97,11 @@ async def _get_paper_realtime_snapshot(
     return None, source
 
 
+def _enforce_t1_enabled() -> bool:
+    raw = os.getenv("ALPHA_PAPER_ENFORCE_T1", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 @router.post("/paper/buy")
 async def paper_buy(
     req: PaperBuyRequest,
@@ -110,9 +116,17 @@ async def paper_buy(
     price, price_source = await _get_realtime_price(container.provider, symbol)
     if price <= 0:
         raise HTTPException(400, f"无法获取 {symbol} 实时价格（source={price_source}）")
-    pos = container.paper_trading.open_position(
-        symbol, name, price, req.qty, note=req.note
-    )
+    try:
+        pos = container.paper_trading.open_position(
+            symbol,
+            name,
+            price,
+            req.qty,
+            note=req.note,
+            enforce_rules=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     return {
         "success": True,
         "position": pos,
@@ -135,7 +149,15 @@ async def paper_sell(
     price, price_source = await _get_realtime_price(container.provider, target["symbol"])
     if price <= 0:
         raise HTTPException(400, f"无法获取 {target['symbol']} 实时价格（source={price_source}）")
-    pos = container.paper_trading.close_position(req.position_id, price, note=req.note)
+    try:
+        pos = container.paper_trading.close_position(
+            req.position_id,
+            price,
+            note=req.note,
+            enforce_t1=_enforce_t1_enabled(),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     if not pos:
         raise HTTPException(404, "持仓不存在或已平仓")
     return {

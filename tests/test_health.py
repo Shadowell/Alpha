@@ -217,6 +217,8 @@ def test_metrics_route_exposes_counters(pg_dsn: str):
         assert "metrics" in payload and "counters" in payload["metrics"]
         assert payload["jobs"]["queued"] == 1
         assert "external_io" in payload and isinstance(payload["external_io"], dict)
+        assert "pg_pools" in payload and isinstance(payload["pg_pools"], dict)
+        assert "loops" in payload and isinstance(payload["loops"], dict)
 
 
 def test_metrics_records_timeout_degraded_and_job_failure():
@@ -252,6 +254,14 @@ def test_full_app_health_and_request_id(monkeypatch, tmp_path: Path, pg_dsn: str
             "kline_data",
             "jobs",
         }
+        assert "supervisor" in payload
+        assert len(payload["supervisor"]["loops"]) == 6
+        assert payload["supervisor"]["restarts_total"] == 0
+        metrics_resp = client.get("/api/metrics")
+        assert metrics_resp.status_code == 200
+        metrics_body = metrics_resp.json()
+        assert metrics_body["pg_pools"]["pool_count"] >= 1
+        assert len(metrics_body["loops"]) == 6
         custom_header = client.get(
             "/api/health", headers={"X-Request-ID": "trace-123"}
         )

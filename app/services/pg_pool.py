@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import math
 import os
 import re
@@ -19,6 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -28,7 +30,14 @@ from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import ConnectionPool
 
+log = logging.getLogger("pg_pool")
+
 DEFAULT_DATABASE_URL = "postgresql://alpha:alpha@127.0.0.1:5432/alpha"
+DEFAULT_STATEMENT_TIMEOUT_MS = 30000
+DEFAULT_IDLE_IN_TX_TIMEOUT_MS = 60000
+DEFAULT_SLOW_QUERY_MS = 500.0
+DEFAULT_POOL_MAX_LIFETIME = 1800.0
+DEFAULT_POOL_TIMEOUT = 10.0
 
 NAMESPACE_SCHEMAS: dict[str, str] = {
     "funnel": "funnel",
@@ -44,6 +53,12 @@ _CONNINFO_PASSWORD_RE = re.compile(r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\
 
 _POOL_LOCK = threading.Lock()
 _POOLS: dict[tuple[str, str], ConnectionPool] = {}
+
+_SLOW_TX_LOCK = threading.Lock()
+_slow_tx_count: int = 0
+_max_tx_ms: float = 0.0
+_last_slow_tx_ms: float = 0.0
+_last_slow_tx_at: str = ""
 
 
 def _validate_identifier(value: str, *, label: str = "identifier") -> str:
@@ -149,14 +164,94 @@ def _parse_pool_size(env_name: str, default: int, *, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
+def _parse_float_env(env_name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(minimum, value)
+
+
+def _statement_timeout_ms() -> int:
+    return _parse_pool_size(
+        "ALPHA_PG_STATEMENT_TIMEOUT_MS",
+        DEFAULT_STATEMENT_TIMEOUT_MS,
+        minimum=100,
+    )
+
+
+def _idle_in_tx_timeout_ms() -> int:
+    return _parse_pool_size(
+        "ALPHA_PG_IDLE_IN_TX_TIMEOUT_MS",
+        DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
+        minimum=1000,
+    )
+
+
+def _slow_query_threshold_ms() -> float:
+    return _parse_float_env(
+        "ALPHA_PG_SLOW_QUERY_MS",
+        DEFAULT_SLOW_QUERY_MS,
+        minimum=0.0,
+    )
+
+
+def _record_tx_duration(
+    elapsed_ms: float,
+    *,
+    dsn: str,
+    search_path: str,
+    failed: bool,
+) -> None:
+    global _slow_tx_count, _max_tx_ms, _last_slow_tx_ms, _last_slow_tx_at
+    threshold = _slow_query_threshold_ms()
+    is_slow = elapsed_ms > threshold
+    now_iso = (
+        datetime.now(timezone.utc).isoformat(timespec="seconds") if is_slow else ""
+    )
+    with _SLOW_TX_LOCK:
+        if elapsed_ms > _max_tx_ms:
+            _max_tx_ms = elapsed_ms
+        if is_slow:
+            _slow_tx_count += 1
+            _last_slow_tx_ms = elapsed_ms
+            _last_slow_tx_at = now_iso
+    if is_slow:
+        log.warning(
+            "slow pg transaction detected (duration_ms=%.2f threshold_ms=%.2f "
+            "failed=%s search_path=%s dsn=%s)",
+            elapsed_ms,
+            threshold,
+            failed,
+            search_path,
+            redact_dsn(dsn),
+        )
+
+
 def _build_configure_callback(
     search_path: str,
+    *,
+    statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    idle_in_tx_timeout_ms: int = DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
 ) -> Callable[[psycopg.Connection[Any]], None]:
     stmt = _set_search_path_sql(search_path)
+    stmt_timeout_sql = sql.SQL("SET statement_timeout = {}").format(
+        sql.Literal(str(statement_timeout_ms))
+    )
+    idle_timeout_sql = sql.SQL("SET idle_in_transaction_session_timeout = {}").format(
+        sql.Literal(str(idle_in_tx_timeout_ms))
+    )
 
     def _configure(conn: psycopg.Connection[Any]) -> None:
         with conn.cursor() as cur:
             cur.execute(stmt)
+            cur.execute(stmt_timeout_sql)
+            cur.execute(idle_timeout_sql)
         if not conn.autocommit:
             conn.commit()
 
@@ -179,39 +274,119 @@ def get_pool(dsn: str | Path | None = None) -> ConnectionPool:
             min_size,
             _parse_pool_size("ALPHA_PG_MAX_SIZE", 20, minimum=1),
         )
+        statement_timeout_ms = _statement_timeout_ms()
+        idle_in_tx_timeout_ms = _idle_in_tx_timeout_ms()
         pool = ConnectionPool(
             conninfo=resolved_dsn,
             min_size=min_size,
             max_size=max_size,
             open=True,
+            check=ConnectionPool.check_connection,
+            max_lifetime=DEFAULT_POOL_MAX_LIFETIME,
+            timeout=DEFAULT_POOL_TIMEOUT,
             kwargs={
                 "row_factory": dict_row,
                 "connect_timeout": 5,
             },
-            configure=_build_configure_callback(search_path),
+            configure=_build_configure_callback(
+                search_path,
+                statement_timeout_ms=statement_timeout_ms,
+                idle_in_tx_timeout_ms=idle_in_tx_timeout_ms,
+            ),
         )
         _POOLS[key] = pool
         return pool
+
+
+def pool_stats() -> dict[str, Any]:
+    """汇总进程内已创建 PG 连接池的状态快照（脱敏 DSN）与慢事务统计。"""
+    with _POOL_LOCK:
+        items = list(_POOLS.items())
+
+    pools_detail: list[dict[str, Any]] = []
+    total_pool_size = 0
+    total_pool_available = 0
+    total_requests_waiting = 0
+    total_connections_num = 0
+
+    for (dsn, search_path), pool in items:
+        if pool.closed:
+            continue
+        raw = pool.get_stats()
+        p_size = int(raw.get("pool_size", 0))
+        p_avail = int(raw.get("pool_available", 0))
+        req_wait = int(raw.get("requests_waiting", 0))
+        conn_num = int(raw.get("connections_num", 0))
+        total_pool_size += p_size
+        total_pool_available += p_avail
+        total_requests_waiting += req_wait
+        total_connections_num += conn_num
+        pools_detail.append(
+            {
+                "dsn": redact_dsn(dsn),
+                "search_path": search_path,
+                "pool_size": p_size,
+                "pool_available": p_avail,
+                "requests_waiting": req_wait,
+                "connections_num": conn_num,
+                "pool_min": int(raw.get("pool_min", 0)),
+                "pool_max": int(raw.get("pool_max", 0)),
+            }
+        )
+
+    with _SLOW_TX_LOCK:
+        slow_tx_count = _slow_tx_count
+        max_tx_ms = round(_max_tx_ms, 2)
+        last_slow_ms = round(_last_slow_tx_ms, 2)
+        last_slow_at = _last_slow_tx_at
+
+    return {
+        "pool_count": len(pools_detail),
+        "pool_size": total_pool_size,
+        "pool_available": total_pool_available,
+        "requests_waiting": total_requests_waiting,
+        "connections_num": total_connections_num,
+        "slow_query_threshold_ms": _slow_query_threshold_ms(),
+        "slow_query_count": slow_tx_count,
+        "max_tx_ms": max_tx_ms,
+        "last_slow_tx_ms": last_slow_ms,
+        "last_slow_tx_at": last_slow_at,
+        "pools": pools_detail,
+    }
 
 
 @contextmanager
 def pg_connection(
     dsn: str | Path | None = None,
 ) -> Iterator[psycopg.Connection[Any]]:
-    """从连接池借出事务连接；正常退出提交，异常回滚，结束归还池。"""
-    pool = get_pool(dsn)
-    with pool.connection() as conn:
-        try:
-            yield conn
-            if not conn.autocommit:
-                conn.commit()
-        except BaseException:
-            if not conn.autocommit and not conn.closed:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            raise
+    """从连接池借出事务连接；正常退出提交，异常回滚，结束归还池并记录超慢事务。"""
+    resolved_dsn = resolve_database_url(dsn)
+    search_path = active_search_path()
+    pool = get_pool(resolved_dsn)
+    started = time.perf_counter()
+    failed = False
+    try:
+        with pool.connection() as conn:
+            try:
+                yield conn
+                if not conn.autocommit:
+                    conn.commit()
+            except BaseException:
+                failed = True
+                if not conn.autocommit and not conn.closed:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        _record_tx_duration(
+            elapsed_ms,
+            dsn=resolved_dsn,
+            search_path=search_path,
+            failed=failed,
+        )
 
 
 @contextmanager

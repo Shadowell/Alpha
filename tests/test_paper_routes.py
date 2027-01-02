@@ -127,6 +127,20 @@ def test_paper_buy_and_sell_allowed_on_trading_day_and_degrade_safely(
     assert buy_resp["success"] is True
     pos_id = buy_resp["position"]["id"]
 
+    # 默认开启 A 股 T+1：当日买入当日卖出被 400 拦截
+    monkeypatch.delenv("ALPHA_PAPER_ENFORCE_T1", raising=False)
+    with pytest.raises(HTTPException) as t1_exc:
+        asyncio.run(
+            paper_routes.paper_sell(
+                PaperSellRequest(position_id=pos_id),
+                container,
+            )
+        )
+    assert t1_exc.value.status_code == 400
+    assert "T+1" in str(t1_exc.value.detail)
+
+    # 显式关闭 T+1 限制后，交易时段可正常平仓
+    monkeypatch.setenv("ALPHA_PAPER_ENFORCE_T1", "0")
     sell_resp = asyncio.run(
         paper_routes.paper_sell(
             PaperSellRequest(position_id=pos_id),
@@ -134,6 +148,27 @@ def test_paper_buy_and_sell_allowed_on_trading_day_and_degrade_safely(
         )
     )
     assert sell_resp["success"] is True
+
+    # 非 100 股整数倍与资金不足在路由层返回 400
+    with pytest.raises(HTTPException) as lot_exc:
+        asyncio.run(
+            paper_routes.paper_buy(
+                PaperBuyRequest(symbol="600001", name="浦发银行", qty=150),
+                container,
+            )
+        )
+    assert lot_exc.value.status_code == 400
+    assert "100" in str(lot_exc.value.detail)
+
+    with pytest.raises(HTTPException) as cash_exc:
+        asyncio.run(
+            paper_routes.paper_buy(
+                PaperBuyRequest(symbol="600001", name="浦发银行", qty=200_000),
+                container,
+            )
+        )
+    assert cash_exc.value.status_code == 400
+    assert "可用资金不足" in str(cash_exc.value.detail)
 
     # provider 无 get_trade_days 时安全退化到 _is_a_market_open()
     monkeypatch.setattr(time_utils, "now_cn", lambda: trading_now)

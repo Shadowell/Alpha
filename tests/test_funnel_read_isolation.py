@@ -125,3 +125,9 @@ def test_roll_to_current_trade_date_only_advances_to_current_cn_date(pg_dsn):
     today = now_cn().date().isoformat()
     assert service.trade_date == today
     assert service.entries == {}
+
+    # 跨日滚转前已自动归档历史快照，按日查询可完整还原且不影响当日空池
+    archived = asyncio.run(service.get_funnel("2020-01-02"))
+    assert archived.trade_date == "2020-01-02"
+    assert archived.stats == {"candidate": 1, "focus": 1, "buy": 0}
+    assert service.entries == {}

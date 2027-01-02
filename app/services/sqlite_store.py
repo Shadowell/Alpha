@@ -6,8 +6,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from psycopg import sql
+
 from app.services.pg_migrations import FUNNEL_PG_MIGRATIONS, migrate_namespace
-from app.services.pg_pool import pg_connection, resolve_database_url
+from app.services.pg_pool import (
+    pg_connection,
+    resolve_database_url,
+    resolve_schema,
+)
 from app.services.time_utils import now_cn
 
 
@@ -22,6 +28,44 @@ class SQLiteStateStore:
         # Schema is created/upgraded once per process start; read/write paths
         # below never execute DDL.
         migrate_namespace(self.dsn, "funnel", FUNNEL_PG_MIGRATIONS)
+        self._ensure_funnel_history_table()
+
+    def _ensure_funnel_history_table(self) -> None:
+        """兼容确保 funnel Schema 下 funnel_state_history 表存在（与 pg_migrations v4 对齐）。"""
+        schema = resolve_schema("funnel")
+        qualified_name = f'"{schema}"."funnel_state_history"'
+        with pg_connection(self.dsn) as conn:
+            row = conn.execute(
+                "SELECT to_regclass(%s) IS NOT NULL AS exists",
+                (qualified_name,),
+            ).fetchone()
+            if row is not None and bool(row["exists"]):
+                return
+            lock_key = f"{schema}:funnel_state_history"
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            table_ident = sql.SQL("{}.{}").format(
+                sql.Identifier(schema), sql.Identifier("funnel_state_history")
+            )
+            conn.execute(
+                sql.SQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS {} (
+                        trade_date TEXT PRIMARY KEY,
+                        entries_json TEXT NOT NULL,
+                        hot_concepts_json TEXT NOT NULL,
+                        hot_stocks_json TEXT NOT NULL,
+                        stats_json TEXT NOT NULL DEFAULT '{{}}',
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                ).format(table_ident)
+            )
+            conn.execute(
+                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}(trade_date DESC)").format(
+                    sql.Identifier("idx_funnel_history_date"),
+                    table_ident,
+                )
+            )
 
     def get_kv(self, key: str) -> Any | None:
         with pg_connection(self.dsn) as conn:
@@ -91,6 +135,90 @@ class SQLiteStateStore:
                     1 if payload.get("frozen", False) else 0,
                 ),
             )
+
+    def save_funnel_history(self, trade_date: str, payload: dict[str, Any]) -> None:
+        """归档指定交易日的三池与热门快照至 funnel_state_history（按日幂等覆盖）。"""
+        clean_date = str(trade_date or payload.get("trade_date") or "").strip()
+        if not clean_date:
+            return
+        entries = payload.get("entries") or {}
+        raw_stats = payload.get("stats")
+        if isinstance(raw_stats, Mapping):
+            stats: dict[str, Any] = dict(raw_stats)
+        else:
+            counts: dict[str, int] = {"candidate": 0, "focus": 0, "buy": 0}
+            if isinstance(entries, Mapping):
+                for item in entries.values():
+                    if isinstance(item, Mapping):
+                        pool_name = str(item.get("pool") or "")
+                        if pool_name in counts:
+                            counts[pool_name] += 1
+            stats = counts
+        updated_at = str(payload.get("updated_at") or now_cn().isoformat())
+        with pg_connection(self.dsn) as conn:
+            conn.execute(
+                """
+                INSERT INTO funnel_state_history (
+                    trade_date, entries_json, hot_concepts_json, hot_stocks_json,
+                    stats_json, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    entries_json = excluded.entries_json,
+                    hot_concepts_json = excluded.hot_concepts_json,
+                    hot_stocks_json = excluded.hot_stocks_json,
+                    stats_json = excluded.stats_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_date,
+                    self._dumps_json(entries),
+                    self._dumps_json(payload.get("hot_concepts", [])),
+                    self._dumps_json(payload.get("hot_stocks", [])),
+                    self._dumps_json(stats),
+                    updated_at,
+                ),
+            )
+
+    def load_funnel_history(self, trade_date: str) -> dict[str, Any] | None:
+        """读取指定历史交易日已归档的三池快照；未归档返回 None。"""
+        clean_date = str(trade_date or "").strip()
+        if not clean_date:
+            return None
+        with pg_connection(self.dsn) as conn:
+            row = conn.execute(
+                """
+                SELECT trade_date, entries_json, hot_concepts_json, hot_stocks_json,
+                       stats_json, updated_at
+                FROM funnel_state_history
+                WHERE trade_date = %s
+                """,
+                (clean_date,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "trade_date": row["trade_date"],
+                "entries": self._loads_json(row["entries_json"], default={}),
+                "hot_concepts": self._loads_json(row["hot_concepts_json"], default=[]),
+                "hot_stocks": self._loads_json(row["hot_stocks_json"], default=[]),
+                "stats": self._loads_json(row["stats_json"], default={}),
+                "updated_at": row["updated_at"],
+            }
+
+    def list_funnel_history_dates(self, limit: int = 60) -> list[str]:
+        """按日期倒序返回已归档的历史交易日列表。"""
+        safe_limit = max(1, min(int(limit), 365))
+        with pg_connection(self.dsn) as conn:
+            rows = conn.execute(
+                """
+                SELECT trade_date
+                FROM funnel_state_history
+                ORDER BY trade_date DESC
+                LIMIT %s
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [str(r["trade_date"]) for r in rows if r.get("trade_date")]
 
     def get_active_strategy_profile(self) -> dict[str, Any] | None:
         with pg_connection(self.dsn) as conn:

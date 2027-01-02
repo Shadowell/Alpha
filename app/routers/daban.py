@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from typing import Any
 
@@ -15,7 +16,10 @@ from pydantic import BaseModel, Field
 
 from app.container import ServiceContainer
 from app.dependencies import get_container
+from app.logging_config import current_request_id
+from app.routers.jobs import accepted_response, conflict_response
 from app.services.error_response import error_detail
+from app.services.jobs import JobConflict
 from app.services.limit_up_backtest import run_limit_up_backtest
 from app.services.pg_pool import pg_connection
 from app.services.pg_reader import open_readonly, resolve_dsn
@@ -225,6 +229,40 @@ async def get_market_sentiment_history(
     return {"count": len(items), "items": items}
 
 
+async def _submit_daban_job(
+    *,
+    container: ServiceContainer,
+    kind: str,
+    dedupe_key: str,
+    params: dict[str, Any],
+    work: Callable[[], Awaitable[Any]],
+    timeout_seconds: float = 300.0,
+) -> Any:
+    job_manager = getattr(container, "job_manager", None)
+    if job_manager is None:
+        raise HTTPException(status_code=503, detail="JobManager 未初始化")
+
+    async def runner(ctx: Any) -> Any:
+        ctx.progress(10.0, f"{kind} 已启动")
+        res = await work()
+        ctx.progress(95.0, "整理任务结果")
+        return res
+
+    req_id = current_request_id()
+    try:
+        job = await job_manager.submit(
+            kind=kind,
+            runner=runner,
+            dedupe_key=dedupe_key,
+            params=params,
+            timeout_seconds=timeout_seconds,
+            request_id="" if req_id == "-" else req_id,
+        )
+    except JobConflict as exc:
+        return conflict_response(exc)
+    return accepted_response(job)
+
+
 class LimitUpBacktestRequest(BaseModel):
     signals: list[dict[str, Any]] = Field(default_factory=list)
     as_of: str | None = None
@@ -235,21 +273,41 @@ class LimitUpBacktestRequest(BaseModel):
 @router.post("/daban/backtest")
 async def post_daban_backtest(
     req: LimitUpBacktestRequest,
+    async_mode: bool = Query(default=False),
     container: ServiceContainer = Depends(get_container),
 ) -> Any:
     """#26：打板可成交性、容量与真实交易约束回测入口。"""
     if req.mode not in ("strict", "loose"):
         raise HTTPException(status_code=400, detail="mode 仅支持 strict / loose")
     as_of = _parse_optional_date(req.as_of, "as_of")
-    try:
-        result = await asyncio.to_thread(
+    dsn = _resolve_market_dsn(container)
+
+    async def _execute() -> Any:
+        return await asyncio.to_thread(
             run_limit_up_backtest,
             req.signals,
-            db_path=_resolve_market_dsn(container),
+            db_path=dsn,
             as_of=as_of,
             mode=req.mode,
             initial_capital=req.initial_cash,
         )
+
+    if async_mode:
+        return await _submit_daban_job(
+            container=container,
+            kind="daban_backtest",
+            dedupe_key=f"{req.mode}:{as_of or 'latest'}",
+            params={
+                "mode": req.mode,
+                "as_of": as_of,
+                "initial_cash": req.initial_cash,
+                "signal_count": len(req.signals),
+            },
+            work=_execute,
+        )
+
+    try:
+        result = await _execute()
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
@@ -316,6 +374,7 @@ class LabelBuildRequest(BaseModel):
 @router.post("/daban/labels/build")
 async def post_daban_labels_build(
     req: LabelBuildRequest,
+    async_mode: bool = Query(default=False),
     container: ServiceContainer = Depends(get_container),
 ) -> Any:
     """#23：构建打板可执行标签数据集并返回分布报告。"""
@@ -324,27 +383,49 @@ async def post_daban_labels_build(
     if start_d and end_d and start_d > end_d:
         raise HTTPException(status_code=400, detail="start_date 不能晚于 end_date")
 
-    try:
-        from strategy.first_limit_alpha.label_engine import (
-            SAMPLE_MODES,
-            build_executable_label_dataset,
+    from strategy.first_limit_alpha.label_engine import (
+        SAMPLE_MODES,
+        build_executable_label_dataset,
+    )
+
+    if req.mode not in SAMPLE_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"mode 仅支持: {', '.join(SAMPLE_MODES)}",
         )
 
-        if req.mode not in SAMPLE_MODES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"mode 仅支持: {', '.join(SAMPLE_MODES)}",
-            )
+    dsn = _resolve_market_dsn(container)
 
+    async def _execute() -> dict[str, Any]:
         res = await asyncio.to_thread(
             build_executable_label_dataset,
-            _resolve_market_dsn(container),
+            dsn,
             None,
             mode=req.mode,
             start_date=start_d,
             end_date=end_d,
             symbols=req.symbols,
         )
+        summary = {k: v for k, v in res.items() if k != "frame"}
+        frame = res.get("frame")
+        summary["row_count"] = int(len(frame)) if isinstance(frame, pd.DataFrame) else 0
+        return summary
+
+    if async_mode:
+        return await _submit_daban_job(
+            container=container,
+            kind="daban_labels_build",
+            dedupe_key=f"{req.mode}:{start_d or ''}:{end_d or ''}",
+            params={
+                "mode": req.mode,
+                "start_date": start_d,
+                "end_date": end_d,
+            },
+            work=_execute,
+        )
+
+    try:
+        return await _execute()
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
@@ -355,10 +436,6 @@ async def post_daban_labels_build(
             logger=log,
             context="daban labels build failed",
         )
-    summary = {k: v for k, v in res.items() if k != "frame"}
-    frame = res.get("frame")
-    summary["row_count"] = int(len(frame)) if isinstance(frame, pd.DataFrame) else 0
-    return summary
 
 
 class ValidationRunRequest(BaseModel):
@@ -367,59 +444,81 @@ class ValidationRunRequest(BaseModel):
 
 
 @router.post("/daban/validation/run")
-async def post_daban_validation_run(req: ValidationRunRequest) -> Any:
+async def post_daban_validation_run(
+    req: ValidationRunRequest,
+    async_mode: bool = Query(default=False),
+    container: ServiceContainer = Depends(get_container),
+) -> Any:
     """#36：运行序列与多模态模型增量验证（基于 Synthetic/Panel 契约）。"""
-    try:
-        from strategy.model_validation.cli import (
-            GateConfig,
-            ModelSpec,
-            ROLE_BASELINE,
-            ROLE_CANDIDATE,
-            SCENARIOS,
-            SyntheticConfig,
-            ValidationConfig,
-            WalkForwardConfig,
-            make_synthetic_panel,
-            run_validation,
+    from strategy.model_validation.cli import (
+        GateConfig,
+        ModelSpec,
+        ROLE_BASELINE,
+        ROLE_CANDIDATE,
+        SCENARIOS,
+        SyntheticConfig,
+        ValidationConfig,
+        WalkForwardConfig,
+        make_synthetic_panel,
+        run_validation,
+    )
+
+    if req.scenario not in SCENARIOS:
+        raise HTTPException(
+            status_code=400, detail=f"scenario 仅支持: {', '.join(SCENARIOS)}"
         )
 
-        if req.scenario not in SCENARIOS:
-            raise HTTPException(
-                status_code=400, detail=f"scenario 仅支持: {', '.join(SCENARIOS)}"
-            )
-
-        def _run() -> Any:
-            panel = make_synthetic_panel(
-                SyntheticConfig(scenario=req.scenario, n_dates=req.n_dates)  # type: ignore[arg-type]
-            )
-            cfg = ValidationConfig(
-                seed=42,
-                label_horizon=2,
-                top_k=5,
-                walk_forward=WalkForwardConfig(
-                    test_size=6, train_size=20, embargo=1, max_folds=3
+    def _run() -> dict[str, Any]:
+        panel = make_synthetic_panel(
+            SyntheticConfig(scenario=req.scenario, n_dates=req.n_dates)  # type: ignore[arg-type]
+        )
+        cfg = ValidationConfig(
+            seed=42,
+            label_horizon=2,
+            top_k=5,
+            walk_forward=WalkForwardConfig(
+                test_size=6, train_size=20, embargo=1, max_folds=3
+            ),
+            gate=GateConfig(min_windows=3),
+            models=(
+                ModelSpec(
+                    "tabular_baseline",
+                    ROLE_BASELINE,
+                    "RidgeTabularModel",
+                    {"name": "tabular_baseline"},
                 ),
-                gate=GateConfig(min_windows=3),
-                models=(
-                    ModelSpec(
-                        "tabular_baseline",
-                        ROLE_BASELINE,
-                        "RidgeTabularModel",
-                        {"name": "tabular_baseline"},
-                    ),
-                    ModelSpec(
-                        "sequence_candidate",
-                        ROLE_CANDIDATE,
-                        "SequenceTemporalModel",
-                        {"name": "sequence_candidate"},
-                    ),
+                ModelSpec(
+                    "sequence_candidate",
+                    ROLE_CANDIDATE,
+                    "SequenceTemporalModel",
+                    {"name": "sequence_candidate"},
                 ),
-                data_version=f"synthetic:{req.scenario}",
-                feature_version="synthetic:v0",
-            )
-            return run_validation(panel, cfg)
+            ),
+            data_version=f"synthetic:{req.scenario}",
+            feature_version="synthetic:v0",
+        )
+        report = run_validation(panel, cfg)
+        return {
+            "scenario": req.scenario,
+            "overall_decision": getattr(report, "overall_decision", "reject"),
+            "keep": getattr(report, "overall_decision", "") == "keep",
+            "blockers": list(getattr(report, "blockers", [])),
+        }
 
-        report = await asyncio.to_thread(_run)
+    async def _execute() -> dict[str, Any]:
+        return await asyncio.to_thread(_run)
+
+    if async_mode:
+        return await _submit_daban_job(
+            container=container,
+            kind="daban_validation_run",
+            dedupe_key=f"{req.scenario}:{req.n_dates}",
+            params={"scenario": req.scenario, "n_dates": req.n_dates},
+            work=_execute,
+        )
+
+    try:
+        return await _execute()
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
@@ -430,9 +529,3 @@ async def post_daban_validation_run(req: ValidationRunRequest) -> Any:
             logger=log,
             context="daban validation run failed",
         )
-    return {
-        "scenario": req.scenario,
-        "overall_decision": getattr(report, "overall_decision", "reject"),
-        "keep": getattr(report, "overall_decision", "") == "keep",
-        "blockers": list(getattr(report, "blockers", [])),
-    }

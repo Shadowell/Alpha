@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -53,6 +54,9 @@ log = logging.getLogger("api")
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+DIST_DIR = STATIC_DIR / "dist"
+DIST_INDEX = DIST_DIR / "index.html"
+DIST_ASSETS_DIR = DIST_DIR / "assets"
 
 
 @asynccontextmanager
@@ -66,27 +70,41 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.backfill_task = asyncio.create_task(
         container.backfill_names(), name="backfill-names"
     )
-    app.state.ticker_task = asyncio.create_task(container.ticker_loop(), name="ticker")
-    app.state.kline_cache_task = asyncio.create_task(
-        kline.kline_cache_loop(
+    app.state.ticker_task = container.loop_supervisor.spawn(
+        "ticker_task",
+        container.ticker_loop,
+        task_name="ticker",
+    )
+    app.state.kline_cache_task = container.loop_supervisor.spawn(
+        "kline_cache_task",
+        lambda: kline.kline_cache_loop(
             container.kline_cache_service,
             dsn=container.database_url,
             backup_dir=container.data_dir / "backups",
         ),
-        name="kline-cache",
+        task_name="kline-cache",
     )
-    app.state.minute_sync_task = asyncio.create_task(
-        kline.minute_sync_loop(container.kline_cache_service, container.funnel_service),
-        name="minute-sync",
+    app.state.minute_sync_task = container.loop_supervisor.spawn(
+        "minute_sync_task",
+        lambda: kline.minute_sync_loop(
+            container.kline_cache_service, container.funnel_service
+        ),
+        task_name="minute-sync",
     )
-    app.state.hermes_task = asyncio.create_task(
-        hermes_scheduler_loop(container.hermes_runtime), name="hermes-scheduler"
+    app.state.hermes_task = container.loop_supervisor.spawn(
+        "hermes_task",
+        lambda: hermes_scheduler_loop(container.hermes_runtime),
+        task_name="hermes-scheduler",
     )
-    app.state.monitor_task = asyncio.create_task(
-        monitor_loop(container.hermes_runtime, container.hub), name="hermes-monitor"
+    app.state.monitor_task = container.loop_supervisor.spawn(
+        "monitor_task",
+        lambda: monitor_loop(container.hermes_runtime, container.hub),
+        task_name="hermes-monitor",
     )
-    app.state.hot_stock_ai_task = asyncio.create_task(
-        container.hot_stock_ai_scheduler_loop(), name="hot-stock-ai-scheduler"
+    app.state.hot_stock_ai_task = container.loop_supervisor.spawn(
+        "hot_stock_ai_task",
+        container.hot_stock_ai_scheduler_loop,
+        task_name="hot-stock-ai-scheduler",
     )
     log.info(
         "Alpha started (data_dir=%s, database=%s)",
@@ -182,6 +200,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # ── 路由装配 ──────────────────────────────────────────────────
 for domain_router in (
@@ -200,13 +219,30 @@ for domain_router in (
     first_limit_alpha_router,
 ):
     app.include_router(domain_router, prefix="/api")
+
+try:
+    from app.routers import dashboard as _dashboard_router
+
+    app.include_router(_dashboard_router.router, prefix="/api")
+except ImportError:
+    pass
+
 app.include_router(realtime_ws.router)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+if DIST_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(DIST_ASSETS_DIR)), name="dist-assets")
 
 
 @app.get("/")
 async def index() -> FileResponse:
+    if DIST_INDEX.is_file():
+        return FileResponse(DIST_INDEX)
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/legacy")
+async def legacy_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 

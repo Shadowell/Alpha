@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ from app.services.alt_sentiment import AltSentimentService, AltSentimentStore
 from app.services.limit_board_service import LimitBoardService
 from app.services.market_data_client import EastmoneyMarketDataClient
 from app.services.notice_service import NoticeService
-from app.services.observability import BackgroundTaskRegistry
+from app.services.observability import BackgroundTaskRegistry, LoopSupervisor
 from app.services.paper_trading import PaperTradingService
 from app.services.pg_migrations import migrate_all
 from app.services.pg_pool import close_all_pools, resolve_database_url
@@ -139,6 +139,8 @@ class ServiceContainer:
     # 另类情绪因子底座（issue #33）；受 ALPHA_ALT_SENTIMENT_ENABLED 门控。
     alt_sentiment_store: AltSentimentStore | None = None
     alt_sentiment_service: AltSentimentService | None = None
+    # 常驻后台循环自愈监督器（心跳 + 指数退避重启）
+    loop_supervisor: LoopSupervisor = field(default_factory=LoopSupervisor)
 
     # ── 数据广播 ──
 
@@ -209,6 +211,7 @@ class ServiceContainer:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        await self.loop_supervisor.shutdown()
         await self.background_tasks.shutdown()
         await self.job_manager.shutdown()
         await asyncio.to_thread(close_all_pools)
@@ -226,6 +229,7 @@ class ServiceContainer:
     async def ticker_loop(self) -> None:
         await asyncio.sleep(5)
         while True:
+            self.loop_supervisor.heartbeat("ticker_task")
             try:
                 changed = await self.funnel_service.tick()
                 if changed:
@@ -254,6 +258,7 @@ class ServiceContainer:
         """热门股票智能分析自动刷新，每 60s 检查一次是否到达配置刷新窗口。"""
         await asyncio.sleep(90)
         while True:
+            self.loop_supervisor.heartbeat("hot_stock_ai_task")
             try:
                 service = self.hot_stock_ai_service
                 cfg = service.get_config()
@@ -428,4 +433,5 @@ def build_container(
         limit_board_service=limit_board_service,
         alt_sentiment_store=alt_sentiment_store,
         alt_sentiment_service=alt_sentiment_service,
+        loop_supervisor=LoopSupervisor(),
     )

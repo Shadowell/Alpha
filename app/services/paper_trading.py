@@ -16,10 +16,11 @@ from typing import Any
 import psycopg
 
 from app.services.pg_migrations import FUNNEL_PG_MIGRATIONS, migrate_namespace
-from app.services.pg_pool import pg_connection, resolve_database_url
+from app.services.pg_pool import active_search_path, pg_connection, resolve_database_url
 from app.services.time_utils import now_cn
 
 # A股交易费用默认值
+DEFAULT_INITIAL_CAPITAL = 1_000_000
 DEFAULT_COMMISSION_RATE = 0.00025  # 佣金费率 万2.5（双向）
 DEFAULT_MIN_COMMISSION = 5.0  # 最低佣金 5元
 DEFAULT_STAMP_TAX_RATE = 0.0005  # 印花税 万5（卖出单向）
@@ -177,6 +178,36 @@ class PaperTradingService:
         total_fee = commission + stamp_tax
         return round(slip_price, 4), round(total_fee, 2)
 
+    def _compute_available_cash_conn(self, conn: psycopg.Connection[Any]) -> float:
+        rows = conn.execute(
+            """
+            SELECT status, qty, cost_price, current_price, close_price, buy_fee, sell_fee
+            FROM paper_positions
+            """
+        ).fetchall()
+        total_realized = 0.0
+        open_locked = 0.0
+        for r in rows:
+            qty = int(r["qty"])
+            cost = float(r["cost_price"])
+            buy_fee = float(r.get("buy_fee") or 0.0)
+            if r["status"] == "open":
+                open_locked += cost * qty + buy_fee
+            elif r["status"] == "closed":
+                cp = float(
+                    r["close_price"]
+                    if r.get("close_price") is not None
+                    else r["current_price"]
+                )
+                sell_fee = float(r.get("sell_fee") or 0.0)
+                total_realized += (cp - cost) * qty - (buy_fee + sell_fee)
+        return round(float(DEFAULT_INITIAL_CAPITAL) + total_realized - open_locked, 2)
+
+    def get_available_cash(self) -> float:
+        """计算模拟盘当前可用现金：初始资金 + 已实现净盈亏 - 在途持仓成本与买入手续费。"""
+        with pg_connection(self.dsn) as conn:
+            return self._compute_available_cash_conn(conn)
+
     # ── 开仓 ──
 
     def open_position(
@@ -186,7 +217,15 @@ class PaperTradingService:
         price: float,
         qty: int = 100,
         note: str = "",
+        *,
+        enforce_rules: bool = False,
     ) -> dict[str, Any]:
+        if enforce_rules:
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError("买入价格必须为大于 0 的有限数值")
+            if qty < 100 or qty % 100 != 0:
+                raise ValueError("A 股买入数量须为 100 股（1 手）整数倍")
+
         pid = uuid.uuid4().hex[:12]
         tid = uuid.uuid4().hex[:12]
         ts = now_cn().isoformat(timespec="seconds")
@@ -194,6 +233,17 @@ class PaperTradingService:
         actual_price, buy_fee = self._calc_buy_cost(price, qty)
 
         with pg_connection(self.dsn) as conn:
+            if enforce_rules:
+                lock_key = f"{active_search_path()}:paper_trading_cash"
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+                available_cash = self._compute_available_cash_conn(conn)
+                required_cash = round(actual_price * qty + buy_fee, 2)
+                if required_cash > available_cash:
+                    raise ValueError(
+                        f"可用资金不足：需要 {required_cash:.2f} 元，"
+                        f"当前可用 {available_cash:.2f} 元"
+                    )
+
             conn.execute(
                 """
                 INSERT INTO paper_positions
@@ -227,17 +277,32 @@ class PaperTradingService:
     # ── 平仓 ──
 
     def close_position(
-        self, position_id: str, price: float, note: str = ""
+        self,
+        position_id: str,
+        price: float,
+        note: str = "",
+        *,
+        enforce_t1: bool = False,
     ) -> dict[str, Any] | None:
         with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT * FROM paper_positions WHERE id = %s AND status = 'open'",
+                """
+                SELECT * FROM paper_positions
+                WHERE id = %s AND status = 'open'
+                FOR UPDATE
+                """,
                 (position_id,),
             ).fetchone()
             if not row:
                 return None
 
-            ts = now_cn().isoformat(timespec="seconds")
+            now_dt = now_cn()
+            if enforce_t1:
+                opened_date = str(row.get("opened_at") or "")[:10]
+                if opened_date == now_dt.date().isoformat():
+                    raise ValueError("A 股 T+1 限制：当日买入持仓次一交易日方可卖出")
+
+            ts = now_dt.isoformat(timespec="seconds")
             tid = uuid.uuid4().hex[:12]
             qty = row["qty"]
             cost = row["cost_price"]
@@ -346,9 +411,18 @@ class PaperTradingService:
         )
 
         total_trades = len(closed)
-        initial_capital = 1_000_000
+        initial_capital = DEFAULT_INITIAL_CAPITAL
         # total_realized 与 total_float_pnl 均已扣除买入/卖出费用，不能重复减 total_fee
         total_asset = initial_capital + total_realized + total_float_pnl
+        open_locked = sum(
+            p["cost_price"] * p["qty"] + (p.get("buy_fee") or 0.0) for p in opens
+        )
+        available_cash = round(initial_capital + total_realized - open_locked, 2)
+        cash_utilization_pct = (
+            round(max(0.0, open_locked) / total_asset * 100, 2)
+            if total_asset > 0
+            else 0.0
+        )
 
         closed_chronological = sorted(
             reversed(closed), key=lambda p: str(p.get("closed_at") or "")
@@ -377,6 +451,8 @@ class PaperTradingService:
             "total_market_value": round(total_market_value, 2),
             "total_asset": round(total_asset, 2),
             "initial_capital": initial_capital,
+            "available_cash": available_cash,
+            "cash_utilization_pct": cash_utilization_pct,
             "total_trades": total_trades,
             "max_drawdown": round(max_drawdown, 2),
             "win_count": wins,

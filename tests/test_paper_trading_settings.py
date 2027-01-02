@@ -144,6 +144,10 @@ def test_summary_total_asset_does_not_double_count_fees(pg_dsn: str):
     assert summary["total_asset"] == pytest.approx(
         summary["initial_capital"] + 1966.0 + 968.0
     )
+    expected_cash = round(summary["initial_capital"] + 1966.0 - (20.0 * 500 + 10.0), 2)
+    assert summary["available_cash"] == pytest.approx(expected_cash)
+    assert svc.get_available_cash() == pytest.approx(expected_cash)
+    assert summary["cash_utilization_pct"] > 0.0
 
 
 def test_summary_max_drawdown_uses_chronological_close_order(pg_dsn: str, monkeypatch):
