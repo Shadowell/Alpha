@@ -88,7 +88,7 @@ class PaperTradingService:
         self.min_commission = DEFAULT_MIN_COMMISSION
         self.stamp_tax_rate = DEFAULT_STAMP_TAX_RATE
         self.slippage_rate = DEFAULT_SLIPPAGE_RATE
-        # funnel Schema 与 SQLiteStateStore / HermesMemory 共用同一迁移注册表。
+        # funnel Schema 与 SQLiteStateStore 共用同一迁移注册表。
         migrate_namespace(self.dsn, "funnel", FUNNEL_PG_MIGRATIONS)
         self._load_settings()
 

@@ -16,8 +16,6 @@ _HEALTH_TASK_KEYS = (
     "ticker_task",
     "kline_cache_task",
     "minute_sync_task",
-    "hermes_task",
-    "monitor_task",
     "hot_stock_ai_task",
 )
 

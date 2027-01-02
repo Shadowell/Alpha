@@ -581,8 +581,6 @@ def test_concurrent_40_requests_health_funnel_paper_no_deadlock(pg_dsn: str):
         "ticker_task",
         "kline_cache_task",
         "minute_sync_task",
-        "hermes_task",
-        "monitor_task",
         "hot_stock_ai_task",
     ):
         supervisor.heartbeat(key, state="running")
@@ -607,8 +605,6 @@ def test_concurrent_40_requests_health_funnel_paper_no_deadlock(pg_dsn: str):
         "ticker_task",
         "kline_cache_task",
         "minute_sync_task",
-        "hermes_task",
-        "monitor_task",
         "hot_stock_ai_task",
     ):
         setattr(app.state, key, _AliveTask())

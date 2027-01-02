@@ -262,33 +262,7 @@ class TestNotice:
 
 
 # ─────────────────────────────────────────────
-# 7. Hermes Agent
-# ─────────────────────────────────────────────
-
-class TestAgent:
-    def test_agent_status(self, client):
-        r = client.get("/api/agent/status")
-        assert r.status_code == 200
-        data = r.json()
-        assert isinstance(data, dict)
-
-    def test_agent_tasks(self, client):
-        r = client.get("/api/agent/tasks?limit=5")
-        assert r.status_code == 200
-        data = r.json()
-        assert "items" in data
-
-    def test_monitor_config(self, client):
-        r = client.get("/api/agent/monitor/config")
-        assert r.status_code == 200
-
-    def test_monitor_messages(self, client):
-        r = client.get("/api/agent/monitor/messages?limit=5")
-        assert r.status_code == 200
-
-
-# ─────────────────────────────────────────────
-# 8. 模拟盘
+# 7. 模拟盘
 # ─────────────────────────────────────────────
 
 class TestPaper:
@@ -321,6 +295,14 @@ class TestPaper:
 
 class TestRemovedProposalApis:
     @pytest.mark.parametrize("path,method", [
+        ("/api/agent/status", "get"),
+        ("/api/agent/tasks", "get"),
+        ("/api/agent/run", "post"),
+        ("/api/agent/monitor/config", "get"),
+        ("/api/agent/monitor/config", "post"),
+        ("/api/agent/monitor/messages", "get"),
+        ("/api/agent/monitor/trigger", "post"),
+        ("/api/agent/monitor/stop", "post"),
         ("/api/agent/proposals", "get"),
         ("/api/agent/proposals/stats", "get"),
         ("/api/agent/proposals/999999", "get"),
@@ -370,13 +352,14 @@ class TestPerformance:
     @pytest.mark.parametrize("path", [
         "/api/funnel",
         "/api/strategy/profile",
-        "/api/agent/status",
         "/api/paper/summary",
         "/api/jobs/kline-cache/stats",
         "/api/dashboard/overview",
         "/api/market/indices",
         "/api/market/breadth",
         "/api/daban/overview",
+        "/api/daban/realtime-feed",
+        "/api/stock/000001/orderbook",
     ])
     def test_fast_endpoints_under_3s(self, client, path):
         """关键只读端点应在 3 秒内返回。"""

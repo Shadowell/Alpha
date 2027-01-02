@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.hermes_memory import HermesMemory
 from app.services.sqlite_store import SQLiteStateStore, StateStore
 
 
@@ -96,59 +95,3 @@ def test_state_store_kv_notice_profile_and_custom_strategies(pg_dsn: str) -> Non
         store.delete_custom_strategy("builtin_1")
     assert store.delete_custom_strategy("user_1") is True
     assert store.get_custom_strategy("user_1") is None
-
-
-def test_hermes_memory_roundtrip_and_returning_ids(pg_dsn: str) -> None:
-    memory = HermesMemory(dsn=pg_dsn)
-
-    tid1 = memory.create_task("daily_review", "manual", {"symbols": ["600000"]})
-    tid2 = memory.create_task("notice_review", "scheduled", {"count": 3})
-    assert isinstance(tid1, int) and tid1 > 0
-    assert isinstance(tid2, int) and tid2 > tid1
-
-    memory.finish_task(
-        tid1,
-        status="succeeded",
-        output_summary={"ok": True},
-        observations={"note": "done"},
-        tool_calls=[{"name": "get_funnel"}],
-        elapsed_ms=123,
-    )
-    recent = memory.get_recent_tasks(limit=5)
-    assert [t["id"] for t in recent] == [tid2, tid1]
-    last_daily = memory.get_last_task("daily_review")
-    assert last_daily is not None
-    assert last_daily["id"] == tid1
-    assert last_daily["output_summary"] == {"ok": True}
-    assert last_daily["elapsed_ms"] == 123
-
-    default_cfg = memory.get_monitor_config()
-    assert default_cfg["enabled"] == 0
-    saved_cfg = memory.save_monitor_config(
-        system_prompt="custom prompt", interval_minutes=15, enabled=True
-    )
-    assert saved_cfg["system_prompt"] == "custom prompt"
-    assert saved_cfg["interval_minutes"] == 15
-    assert saved_cfg["enabled"] == 1
-
-    mid1 = memory.create_monitor_message("消息1", trigger="scheduled")
-    mid2 = memory.create_monitor_message("消息2", trigger="manual")
-    assert isinstance(mid1, int) and mid1 > 0
-    assert isinstance(mid2, int) and mid2 > mid1
-
-    items, total = memory.list_monitor_messages(limit=1, offset=0, today_only=True)
-    assert total == 2
-    assert len(items) == 1
-    assert items[0]["id"] == mid2
-    assert items[0]["content"] == "消息2"
-
-    all_items, all_total = memory.list_monitor_messages(
-        limit=1, offset=1, today_only=False
-    )
-    assert all_total == 2
-    assert len(all_items) == 1
-    assert all_items[0]["id"] == mid1
-
-    latest = memory.get_latest_monitor_message()
-    assert latest is not None
-    assert latest["id"] == mid2

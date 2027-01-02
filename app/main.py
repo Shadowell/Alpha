@@ -24,7 +24,6 @@ from fastapi.staticfiles import StaticFiles
 from app.container import build_container, resolve_compat_attr
 from app.logging_config import configure_logging, reset_request_id, set_request_id
 from app.routers import (
-    agent,
     alt_sentiment,
     daban,
     jobs,
@@ -45,7 +44,6 @@ from app.routers.paper import (  # noqa: F401 — 兼容旧脚本 re-export
     _is_a_market_open,
 )
 from app.services.access_guard import write_access_decision
-from app.services.hermes_runtime import hermes_scheduler_loop, monitor_loop
 from app.services.deployment_guard import enforce_deployment_security
 from app.services.observability import METRICS
 from app.services.pg_pool import redact_dsn
@@ -90,16 +88,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             container.kline_cache_service, container.funnel_service
         ),
         task_name="minute-sync",
-    )
-    app.state.hermes_task = container.loop_supervisor.spawn(
-        "hermes_task",
-        lambda: hermes_scheduler_loop(container.hermes_runtime),
-        task_name="hermes-scheduler",
-    )
-    app.state.monitor_task = container.loop_supervisor.spawn(
-        "monitor_task",
-        lambda: monitor_loop(container.hermes_runtime, container.hub),
-        task_name="hermes-monitor",
     )
     app.state.hot_stock_ai_task = container.loop_supervisor.spawn(
         "hot_stock_ai_task",
@@ -208,7 +196,6 @@ for domain_router in (
     predict.router,
     strategy.router,
     notice.router,
-    agent.router,
     paper.router,
     system.router,
     jobs.router,

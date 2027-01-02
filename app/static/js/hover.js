@@ -124,11 +124,6 @@ function bindHoverKline(container) {
     el.addEventListener('mouseleave', () => {
       _scheduleHideHoverKline();
     });
-    el.addEventListener('click', () => {
-      if (el.dataset.symbol && state.activeTab === 'agent') {
-        _loadMonitorKline(el.dataset.symbol, el.dataset.name || el.dataset.symbol);
-      }
-    });
   });
 }
 

@@ -334,11 +334,39 @@ export function formatRiskLevel(level: unknown): string {
   return RISK_LEVEL_LABELS[raw.toLowerCase()] ?? raw;
 }
 
+/** Safely convert any unknown payload into renderable text (never return raw objects to React JSX) */
+export function safeText(v: unknown, fallback = ''): string {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : fallback;
+  if (typeof v === 'boolean') return v ? '是' : '否';
+  if (Array.isArray(v)) {
+    const parts = v
+      .map((item) => safeText(item, '').trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join('、') : fallback;
+  }
+  if (typeof v === 'object') {
+    const obj = v as Record<string, unknown>;
+    for (const k of ['label', 'name', 'title', 'text', 'summary', 'reason', 'message']) {
+      if (typeof obj[k] === 'string' && obj[k]) return obj[k] as string;
+    }
+    return fallback;
+  }
+  return fallback;
+}
+
 const PRICE_SOURCE_LABELS: Record<string, string> = {
   none: '休市未连接',
   em_live: '东财实时',
+  em_realtime: '东财实时',
+  ths_live: '同花顺实时',
+  ths_realtime: '同花顺实时',
+  tencent: '腾讯五档',
+  tencent_live: '腾讯实时',
   live: '实时行情',
   db_fallback: '本地收盘',
+  pg_fallback: '本地收盘',
   db_fallback_after_timeout: '本地收盘',
   stale_cache: '缓存行情',
   tushare: 'Tushare 收盘',
@@ -411,8 +439,6 @@ const LOOP_LABELS: Record<string, string> = {
   ticker_task: '三池评分轮询',
   kline_cache_task: '日线同步守护',
   minute_sync_task: '买入池分钟线',
-  hermes_task: 'Hermes 定时复盘',
-  monitor_task: '盘中主线监控',
   hot_stock_ai_task: '热门股 AI 刷新',
 };
 
@@ -423,7 +449,6 @@ export function formatLoopName(key: string): string {
 const JOB_KIND_LABELS: Record<string, string> = {
   strategy_scan: '策略全市场扫描',
   strategy_backtest: '策略历史回测',
-  agent_run: 'Hermes 诊断任务',
   daban_backfill: '打板历史回填',
   notice_screen: '公告驱动筛选',
   kline_sync: 'K 线同步',

@@ -15,15 +15,7 @@ from fastapi.testclient import TestClient
 from app.config import APP_TZ
 from app.container import build_container
 from app.logging_config import reset_request_id, set_request_id
-from app.routers import agent, jobs, kline
-from app.services import hermes_runtime
-from app.services.hermes_memory import HermesMemory
-from app.services.hermes_runtime import (
-    HermesRuntime,
-    _is_trading_day_cn,
-    hermes_scheduler_loop,
-    monitor_loop,
-)
+from app.routers import daban, jobs, kline
 from app.services.job_store import JobStore
 from app.services.jobs import JobManager
 from app.services.kline_cache_service import KlineCacheService
@@ -61,214 +53,7 @@ class _FakeProvider:
         return pd.DataFrame({"trade_date": list(self._trade_days or [])})
 
 
-# ── 1. monitor_loop: 兼容历史 naive created_at + 非交易日跳过 ──
-
-
-def test_monitor_loop_handles_naive_created_at_without_retriggering(
-    monkeypatch, pg_dsn: str
-):
-    """历史 naive created_at 距今未满 interval 时，不应因 TypeError 被吞而狂刷 LLM。"""
-    memory = HermesMemory(dsn=pg_dsn)
-    memory.save_monitor_config(interval_minutes=10, enabled=True)
-    # 写入历史 naive 时间戳（空格分隔，模拟早期迁移入库的历史格式，距当前 10:05 仅 3 分钟）
-    with pg_connection(pg_dsn) as conn:
-        conn.execute(
-            """
-            INSERT INTO agent_monitor_messages (content, trigger, created_at)
-            VALUES (%s, %s, %s)
-            """,
-            ("legacy msg", "scheduled", "2026-10-22 10:02:00"),
-        )
-
-    tick_calls: list[str] = []
-
-    class _DummyRuntime:
-        def __init__(self) -> None:
-            self.memory = memory
-            self.provider = _FakeProvider(["2026-10-22"])
-
-        async def run_monitor_tick(self, trigger: str = "scheduled") -> dict:
-            tick_calls.append(trigger)
-            return {"success": True, "message_id": 2, "content": "ok"}
-
-    now = datetime(2026, 10, 22, 10, 5, 0, tzinfo=APP_TZ)  # 周四盘中
-    monkeypatch.setattr(hermes_runtime, "now_cn", lambda: now)
-    monkeypatch.setattr(hermes_runtime.asyncio, "sleep", _make_sleep_stopper(2))
-
-    with pytest.raises(_StopLoop):
-        asyncio.run(monitor_loop(_DummyRuntime()))
-
-    assert tick_calls == []
-
-
-def test_monitor_loop_skips_weekend_and_holiday(monkeypatch, pg_dsn: str):
-    """周末与法定节假日盘中时间均不得触发 monitor_loop。"""
-    memory = HermesMemory(dsn=pg_dsn)
-    memory.save_monitor_config(interval_minutes=10, enabled=True)
-    tick_calls: list[str] = []
-
-    class _DummyRuntime:
-        def __init__(self, provider) -> None:
-            self.memory = memory
-            self.provider = provider
-
-        async def run_monitor_tick(self, trigger: str = "scheduled") -> dict:
-            tick_calls.append(trigger)
-            return {"success": True, "message_id": 1, "content": "ok"}
-
-    # 周六盘中时段
-    saturday = datetime(2026, 10, 24, 10, 15, 0, tzinfo=APP_TZ)
-    monkeypatch.setattr(hermes_runtime, "now_cn", lambda: saturday)
-    monkeypatch.setattr(hermes_runtime.asyncio, "sleep", _make_sleep_stopper(2))
-    with pytest.raises(_StopLoop):
-        asyncio.run(monitor_loop(_DummyRuntime(_FakeProvider([]))))
-    assert tick_calls == []
-
-    # 周四但为法定节假日（交易日历覆盖到 2026-10-08 且不含 2026-10-01）
-    holiday = datetime(2026, 10, 1, 10, 15, 0, tzinfo=APP_TZ)
-    monkeypatch.setattr(hermes_runtime, "now_cn", lambda: holiday)
-    monkeypatch.setattr(hermes_runtime.asyncio, "sleep", _make_sleep_stopper(2))
-    with pytest.raises(_StopLoop):
-        asyncio.run(
-            monitor_loop(_DummyRuntime(_FakeProvider(["2026-09-30", "2026-10-08"])))
-        )
-    assert tick_calls == []
-
-
-def test_hermes_scheduler_loop_skips_non_trading_day(monkeypatch, pg_dsn: str):
-    """非交易日 15:35 与 21:05 均应跳过 daily_review 与 notice_review。"""
-    memory = HermesMemory(dsn=pg_dsn)
-    dispatched: list[str] = []
-
-    class _DummyRuntime:
-        def __init__(self) -> None:
-            self.memory = memory
-            self.provider = _FakeProvider(["2026-09-30", "2026-10-08"])
-
-        async def run_task(self, task_type: str, trigger: str = "manual", params=None):
-            dispatched.append(task_type)
-            return {"success": True}
-
-    for dt_val in (
-        datetime(2026, 10, 1, 15, 35, 0, tzinfo=APP_TZ),  # 节假日 15:35
-        datetime(2026, 10, 1, 21, 5, 0, tzinfo=APP_TZ),  # 节假日 21:05
-        datetime(2026, 10, 24, 15, 35, 0, tzinfo=APP_TZ),  # 周六 15:35
-    ):
-        monkeypatch.setattr(hermes_runtime, "now_cn", lambda v=dt_val: v)
-        monkeypatch.setattr(hermes_runtime.asyncio, "sleep", _make_sleep_stopper(2))
-        with pytest.raises(_StopLoop):
-            asyncio.run(hermes_scheduler_loop(_DummyRuntime()))
-
-    assert dispatched == []
-
-
-def test_is_trading_day_cn_fallback_on_provider_error():
-    weekday = datetime(2026, 10, 22, 10, 0, tzinfo=APP_TZ)  # 周四
-    weekend = datetime(2026, 10, 24, 10, 0, tzinfo=APP_TZ)  # 周六
-    broken = _FakeProvider(fail=True)
-
-    assert asyncio.run(_is_trading_day_cn(broken, now=weekday)) is True
-    assert asyncio.run(_is_trading_day_cn(broken, now=weekend)) is False
-
-
-# ── 2. HermesRuntime 并发 _running 计数、动态 URL 与 CLI 超时回收 ──
-
-
-def test_hermes_runtime_concurrent_running_counter(pg_dsn: str):
-    """两个并发任务中先结束一个时，_running 必须保持 True 直到全部完成。"""
-    memory = HermesMemory(dsn=pg_dsn)
-    runtime = HermesRuntime(
-        memory=memory,
-        funnel_service=SimpleNamespace(),
-        notice_service=SimpleNamespace(),
-        kline_cache_service=SimpleNamespace(),
-    )
-
-    async def _scenario() -> None:
-        both_entered = asyncio.Event()
-        release_first = asyncio.Event()
-        release_second = asyncio.Event()
-        entered = 0
-
-        async def _fake_dispatch(task_type, task_id, tool_calls, params):
-            nonlocal entered
-            entered += 1
-            if entered == 2:
-                both_entered.set()
-            if task_type == "daily_review":
-                await release_first.wait()
-            else:
-                await release_second.wait()
-            return {"summary": {"task": task_type}, "observations": {}}
-
-        runtime._dispatch = _fake_dispatch  # type: ignore[method-assign]
-
-        assert runtime._running is False
-        assert runtime._active_tasks == 0
-
-        t1 = asyncio.create_task(runtime.run_task("daily_review"))
-        t2 = asyncio.create_task(runtime.run_task("notice_review"))
-        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
-
-        assert runtime._active_tasks == 2
-        assert runtime._running is True
-
-        release_first.set()
-        r1 = await t1
-        assert r1["success"] is True
-        assert runtime._active_tasks == 1
-        assert runtime._running is True
-
-        release_second.set()
-        r2 = await t2
-        assert r2["success"] is True
-        assert runtime._active_tasks == 0
-        assert runtime._running is False
-
-    asyncio.run(_scenario())
-
-
-def test_hermes_agent_base_reads_env_dynamically(monkeypatch, pg_dsn: str):
-    memory = HermesMemory(dsn=pg_dsn)
-    runtime = HermesRuntime(memory, None, None, None)
-
-    monkeypatch.delenv("HERMES_AGENT_URL", raising=False)
-    assert runtime._HERMES_AGENT_BASE == "http://127.0.0.1:8642/v1"
-
-    monkeypatch.setenv("HERMES_AGENT_URL", "http://10.0.0.9:9999/v1")
-    assert runtime._HERMES_AGENT_BASE == "http://10.0.0.9:9999/v1"
-
-
-def test_call_hermes_cli_waits_after_kill_on_timeout(monkeypatch, pg_dsn: str):
-    memory = HermesMemory(dsn=pg_dsn)
-    runtime = HermesRuntime(memory, None, None, None)
-
-    events: list[str] = []
-
-    class _FakeProc:
-        returncode = -9
-
-        async def communicate(self):
-            raise asyncio.TimeoutError()
-
-        def kill(self) -> None:
-            events.append("kill")
-
-        async def wait(self) -> int:
-            events.append("wait")
-            return -9
-
-    async def _fake_exec(*args, **kwargs):
-        return _FakeProc()
-
-    monkeypatch.setattr(hermes_runtime.asyncio, "create_subprocess_exec", _fake_exec)
-    result = asyncio.run(runtime._call_hermes_cli("sys", "user"))
-
-    assert result is None
-    assert events == ["kill", "wait"]
-
-
-# ── 3. kline_cache_service.is_trading_session_now ──
+# ── 1. kline_cache_service.is_trading_session_now ──
 
 
 def test_kline_is_trading_session_now_respects_holiday_and_fallback(pg_dsn: str):
@@ -361,7 +146,6 @@ def test_container_wires_postgresql_dsn_and_closes_pools_on_shutdown(
     assert container.kline_store.dsn == pg_dsn
     assert container.funnel_service.state_store.dsn == pg_dsn
     assert container.paper_trading.dsn == pg_dsn
-    assert container.hermes_memory.dsn == pg_dsn
     assert container.job_store.dsn == pg_dsn
     assert container.alt_sentiment_store is not None
     assert container.alt_sentiment_store.dsn == pg_dsn
@@ -375,16 +159,13 @@ def test_container_wires_postgresql_dsn_and_closes_pools_on_shutdown(
     assert pool.closed
 
 
-# ── 5. agent 路由透传 request_id ──
+# ── 5. daban 路由透传 request_id ──
 
 
-def test_agent_run_propagates_request_id(pg_dsn: str):
+def test_daban_backtest_propagates_request_id(pg_dsn: str):
+    migrate_all(pg_dsn)
     store = JobStore(dsn=pg_dsn)
     manager = JobManager(store)
-
-    class _OkRuntime:
-        async def run_task(self, task_type, trigger="manual", params=None):
-            return {"success": True, "task_id": 1, "summary": {"task": task_type}}
 
     app = FastAPI()
 
@@ -397,25 +178,25 @@ def test_agent_run_propagates_request_id(pg_dsn: str):
         finally:
             reset_request_id(token)
 
-    app.include_router(agent.router, prefix="/api")
+    app.include_router(daban.router, prefix="/api")
     app.include_router(jobs.router, prefix="/api")
     app.state.container = SimpleNamespace(
+        database_url=pg_dsn,
         job_manager=manager,
         job_store=store,
-        hermes_runtime=_OkRuntime(),
     )
 
     with TestClient(app) as client:
         resp = client.post(
-            "/api/agent/run",
-            json={"task_type": "daily_review"},
-            headers={"X-Request-ID": "trace-agent-999"},
+            "/api/daban/backtest?async_mode=true",
+            json={"signals": [], "mode": "strict", "initial_cash": 500000},
+            headers={"X-Request-ID": "trace-daban-999"},
         )
         assert resp.status_code == 202
         job_id = resp.json()["job_id"]
         job_record = store.get(job_id)
         assert job_record is not None
-        assert job_record["request_id"] == "trace-agent-999"
+        assert job_record["request_id"] == "trace-daban-999"
 
 
 # ── 6. 禁止 date.today() 回潮 ──

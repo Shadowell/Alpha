@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 export type WsConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 export interface WsRealtimeMessage {
-  event: 'snapshot' | 'monitor_update' | string;
+  event: 'snapshot' | string;
   data: unknown;
 }
 

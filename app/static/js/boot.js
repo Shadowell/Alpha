@@ -117,14 +117,6 @@ async function init() {
     el.onclick = (e) => { e.preventDefault(); switchTab(el.dataset.tab); };
   });
 
-  document.querySelectorAll('.agent-inner-tab').forEach(btn => {
-    btn.onclick = () => {
-      const sub = btn.dataset.subtab;
-      document.querySelectorAll('.agent-inner-tab').forEach(b => b.classList.toggle('active', b === btn));
-      document.getElementById('agentSubMonitor').classList.toggle('active', sub === 'monitor');
-    };
-  });
-
   document.getElementById('predictModalClose').onclick = closePredictModal;
   document.getElementById('predictModal').onclick = (e) => {
     if (e.target === e.currentTarget) closePredictModal();
@@ -159,11 +151,6 @@ async function init() {
       setStatus(`保存失败: ${err.message}`, 'error');
     }
   };
-  document.getElementById('btnMonitorKlineClose').onclick = () => {
-    document.getElementById('monitorKlineSection').style.display = 'none';
-    if (state.monitorKlineChart) { state.monitorKlineChart.dispose(); state.monitorKlineChart = null; }
-  };
-
   _initHoverKlinePopupEvents();
 
   const dcStart = document.getElementById('dcSyncStart');
@@ -304,115 +291,6 @@ async function init() {
     } finally {
       _btnEnd(btn);
     }
-  };
-
-  document.getElementById('btnAgentRun').onclick = async () => {
-    const btn = document.getElementById('btnAgentRun');
-    _btnStart(btn, '诊断执行中...');
-    setStatus('Hermes 正在采集数据并执行诊断分析...', 'info');
-    try {
-      const payload = await requestJob(
-        '/api/agent/run',
-        { method: 'POST', body: JSON.stringify({ task_type: 'full_diagnosis' }) },
-        { intervalMs: 2000, onProgress: (job) => setStatus(`诊断${_jobProgressText(job)}`, 'info') },
-      );
-      const msg = payload.summary?.message || payload.message || '全面诊断完成';
-      const dailyUsedLLM = payload.summary?.daily?.llm_used;
-      const noticeUsedLLM = payload.summary?.notice?.llm_used;
-      const llmHint = (dailyUsedLLM || noticeUsedLLM) ? '（LLM 分析）' : '（规则诊断）';
-      setStatus(`✅ ${msg} ${llmHint}`, 'success');
-      await loadAgentData();
-    } catch (err) {
-      setStatus(`诊断失败: ${err.message}`, 'error');
-    } finally {
-      _btnEnd(btn);
-    }
-  };
-
-  // ── 智能监控按钮绑定 ──
-  document.getElementById('btnMonitorToggle').onclick = async () => {
-    const btn = document.getElementById('btnMonitorToggle');
-    const isOn = state.monitorConfig && state.monitorConfig.enabled;
-    if (isOn) {
-      _btnStart(btn, '停止中...');
-      try {
-        await request('/api/agent/monitor/stop', { method: 'POST' });
-        state.monitorConfig.enabled = false;
-        _updateMonitorStatusUI(false);
-        setStatus('智能监控已停止', 'success');
-      } catch (err) { setStatus(`停止失败: ${err.message}`, 'error'); }
-      finally { _btnEnd(btn); }
-    } else {
-      _btnStart(btn, '启动中...');
-      try {
-        const interval = parseInt(document.getElementById('monitorInterval').value) || 10;
-        const result = await request('/api/agent/monitor/config', {
-          method: 'POST',
-          body: JSON.stringify({ enabled: true, interval_minutes: interval }),
-        });
-        state.monitorConfig = result;
-        _updateMonitorStatusUI(true);
-        setStatus(`智能监控已启动，每 ${interval} 分钟推送`, 'success');
-      } catch (err) { setStatus(`启动失败: ${err.message}`, 'error'); }
-      finally { _btnEnd(btn); }
-    }
-  };
-
-  document.getElementById('btnMonitorTrigger').onclick = async () => {
-    const btn = document.getElementById('btnMonitorTrigger');
-    _btnStart(btn, '分析中...');
-    setStatus('智能监控手动触发中，请稍候...', 'info');
-    try {
-      const result = await request('/api/agent/monitor/trigger', { method: 'POST' });
-      if (result.success) {
-        setStatus(`智能监控完成 (${result.elapsed_ms || 0}ms)`, 'success');
-      } else {
-        setStatus(`监控执行失败: ${result.message || ''}`, 'error');
-      }
-    } catch (err) {
-      setStatus(`手动触发失败: ${err.message}`, 'error');
-    } finally { _btnEnd(btn); }
-  };
-
-  document.getElementById('btnMonitorPromptToggle').onclick = () => {
-    const wrap = document.getElementById('monitorPromptWrap');
-    wrap.style.display = wrap.style.display === 'none' ? 'block' : 'none';
-  };
-
-  document.getElementById('btnMonitorPromptSave').onclick = async () => {
-    const btn = document.getElementById('btnMonitorPromptSave');
-    const prompt = document.getElementById('monitorPrompt').value.trim();
-    if (!prompt) { setStatus('提示词不能为空', 'error'); return; }
-    _btnStart(btn, '保存中...');
-    try {
-      const result = await request('/api/agent/monitor/config', {
-        method: 'POST', body: JSON.stringify({ system_prompt: prompt }),
-      });
-      state.monitorConfig = result;
-      setStatus('提示词已保存', 'success');
-    } catch (err) { setStatus(`保存失败: ${err.message}`, 'error'); }
-    finally { _btnEnd(btn); }
-  };
-
-  document.getElementById('btnMonitorPromptReset').onclick = async () => {
-    try {
-      const result = await request('/api/agent/monitor/config', {
-        method: 'POST', body: JSON.stringify({ system_prompt: null }),
-      });
-      state.monitorConfig = result;
-      document.getElementById('monitorPrompt').value = result.system_prompt || '';
-      setStatus('提示词已恢复默认', 'success');
-    } catch (err) { setStatus(`恢复失败: ${err.message}`, 'error'); }
-  };
-
-  document.getElementById('monitorInterval').onchange = async () => {
-    const interval = parseInt(document.getElementById('monitorInterval').value) || 10;
-    try {
-      const result = await request('/api/agent/monitor/config', {
-        method: 'POST', body: JSON.stringify({ interval_minutes: interval }),
-      });
-      state.monitorConfig = result;
-    } catch (_) {}
   };
 
   const urlTab = new URLSearchParams(window.location.search).get('tab');

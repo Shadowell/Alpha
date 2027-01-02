@@ -24,16 +24,6 @@ function connectWs() {
         renderFunnel();
         _updateMarketStatus();
         setMeta();
-      } else if (msg.event === 'monitor_update') {
-        _appendMonitorMessage({
-          id: msg.data.message_id || '',
-          content: msg.data.content || '',
-          created_at: msg.data.created_at || '',
-          trigger: msg.data.trigger || 'scheduled',
-        });
-        if (state.activeTab === 'agent') {
-          setStatus('收到智能监控推送', 'success');
-        }
       }
     } catch (err) {
       console.error('ws parse error', err);

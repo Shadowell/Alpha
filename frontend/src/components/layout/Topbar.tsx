@@ -3,12 +3,11 @@ import { useTerminal } from '@/context/TerminalContext';
 import type { WorkspaceTab } from '@/lib/types';
 
 const WORKSPACE_TITLES: Record<WorkspaceTab, { title: string; subtitle: string }> = {
-  market: { title: '市场总览 & 情绪雷达', subtitle: '全市场宽度 · 六阶段周期 · 主力与北向资金' },
-  daban: { title: '打板与游资复盘台', subtitle: '连板天梯 · 涨跌炸板 · 龙虎榜与择时风控' },
-  screening: { title: '选股工作台', subtitle: '自适应策略 · 热门智能 AI · 公告驱动 · 三池协同' },
-  paper: { title: '模拟交易终端', subtitle: '实盘映射风控 · 净值与回撤归因' },
-  agent: { title: 'Hermes AI 监控', subtitle: '主线雷达实时推送 · 自动化诊断任务' },
-  data: { title: '数据与系统运维中心', subtitle: 'PostgreSQL 集群 · 520万K线健康 · 外部源熔断观测' },
+  daban: { title: '打板作战台', subtitle: '一屏实盘 · 同花顺大单与主力 · 东财涨停池与五档盘口' },
+  market: { title: '情绪周期', subtitle: '市场宽度 · 六阶段周期 · 指数与主线' },
+  screening: { title: '短线选股', subtitle: '首板策略 · 热门智能 AI · 公告驱动 · 三池协同' },
+  paper: { title: '模拟打板', subtitle: 'T+1 实盘风控 · 仓位与净值归因' },
+  data: { title: '数据运维中心', subtitle: 'PG 库表健康 · 定时循环 · 外部源熔断观测' },
 };
 
 export function Topbar() {

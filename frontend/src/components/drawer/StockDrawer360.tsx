@@ -23,9 +23,14 @@ import {
   fmtRatioPct,
   fmtSignedAmount,
   fmtSignedPct,
+  formatPriceSource,
   safeUrl,
 } from '@/lib/format';
-import type { StockKlineBar, StockProfileResponse } from '@/lib/types';
+import type {
+  StockKlineBar,
+  StockOrderbookResponse,
+  StockProfileResponse,
+} from '@/lib/types';
 
 type SubChartMode = 'macd' | 'rsi' | 'boll' | 'moneyflow';
 type InfoTab = 'valuation' | 'moneyflow' | 'lhb' | 'limit';
@@ -167,6 +172,16 @@ export function StockDrawer360() {
     retry: 1,
   });
 
+  const orderbookQuery = useQuery({
+    queryKey: ['stock-orderbook', symbol],
+    queryFn: () =>
+      apiRequest<StockOrderbookResponse>(`/api/stock/${encodeURIComponent(symbol)}/orderbook`),
+    enabled: Boolean(symbol),
+    staleTime: marketSession.isOpen ? 4_000 : 30_000,
+    refetchInterval: marketSession.isOpen ? 5_000 : 60_000,
+    retry: 1,
+  });
+
   const enrollMutation = useMutation({
     mutationFn: async () => {
       const name = profileQuery.data?.name || drawerStock?.name || symbol;
@@ -216,6 +231,7 @@ export function StockDrawer360() {
   });
 
   const profile = profileQuery.data;
+  const ob = orderbookQuery.data;
   const kline = profile?.kline ?? [];
 
   const subChartOption = useMemo<EChartsOption>(() => {
@@ -503,6 +519,79 @@ export function StockDrawer360() {
           />
         ) : (
           <>
+            {/* Compact Live Orderbook & Big-Money Strip */}
+            {(ob || orderbookQuery.isLoading) && (
+              <div className="rounded border border-white/[0.07] bg-[#0C0F16] px-2.5 py-2">
+                {ob ? (
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">买一封单</span>
+                        <b className="num font-semibold text-[#F59E0B]">
+                          {ob.bid1_seal_yi != null && ob.bid1_seal_yi > 0
+                            ? `${fmtNum(ob.bid1_seal_yi, 2)}亿`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">主力净额</span>
+                        <b className={`num font-semibold ${chgTextClass(ob.main_net_wan)}`}>
+                          {ob.main_net_wan != null
+                            ? `${ob.main_net_wan > 0 ? '+' : ''}${fmtNum(ob.main_net_wan, 0)}万`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">超大单</span>
+                        <b className={`num font-medium ${chgTextClass(ob.super_large_net_wan)}`}>
+                          {ob.super_large_net_wan != null
+                            ? `${ob.super_large_net_wan > 0 ? '+' : ''}${fmtNum(ob.super_large_net_wan, 0)}万`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">大单</span>
+                        <b className={`num font-medium ${chgTextClass(ob.large_net_wan)}`}>
+                          {ob.large_net_wan != null
+                            ? `${ob.large_net_wan > 0 ? '+' : ''}${fmtNum(ob.large_net_wan, 0)}万`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">委比</span>
+                        <b className={`num font-medium ${chgTextClass(ob.weibi)}`}>
+                          {ob.weibi != null ? `${ob.weibi > 0 ? '+' : ''}${fmtNum(ob.weibi, 1)}%` : '--'}
+                        </b>
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-[#64748B]">距涨停</span>
+                        <b
+                          className={`num font-medium ${
+                            ob.dist_to_limit_pct != null && ob.dist_to_limit_pct <= 0.1
+                              ? 'text-[#F43F5E]'
+                              : 'text-[#F1F5F9]'
+                          }`}
+                        >
+                          {ob.dist_to_limit_pct != null
+                            ? ob.dist_to_limit_pct <= 0.01
+                              ? '已封板'
+                              : `${fmtNum(ob.dist_to_limit_pct, 2)}%`
+                            : '--'}
+                        </b>
+                      </span>
+                    </div>
+                    <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-[#64748B]">
+                      {formatPriceSource(ob.source)}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
+                    <span>正在获取实时盘口与超大单流向...</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Range Selector + Main TradingView K-line */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">

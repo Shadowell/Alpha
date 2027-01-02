@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.routers import agent, paper, predict, strategy
+from app.routers import paper, predict, strategy
 
 
 class FakePaperTrading:
@@ -51,10 +51,9 @@ def client() -> TestClient:
         paper_trading=FakePaperTrading(),
         funnel_service=SimpleNamespace(state_store=FakeStateStore()),
         hot_stock_ai_service=FakeConfigService({"top_n": 20, "tradingagents_enabled": True}),
-        hermes_memory=SimpleNamespace(),
     )
     app = FastAPI()
-    for router in (paper.router, predict.router, strategy.router, agent.router):
+    for router in (paper.router, predict.router, strategy.router):
         app.include_router(router, prefix="/api")
     app.state.container = container
     return TestClient(app)
@@ -231,32 +230,6 @@ def test_quiet_breakout_scan_bounds(client: TestClient, query):
     _assert_422(client.post(f"/api/strategy/quiet-breakout/scan?{query}"))
 
 
-# ── Agent / 监控 ──
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"task_type": "rm -rf"},
-        {"task_type": "daily_review", "params": "not-a-dict"},
-    ],
-)
-def test_agent_run_rejects_invalid_body(client: TestClient, payload):
-    _assert_422(client.post("/api/agent/run", json=payload))
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"interval_minutes": 0},
-        {"interval_minutes": 241},
-        {"enabled": "maybe"},
-    ],
-)
-def test_monitor_config_rejects_invalid(client: TestClient, payload):
-    _assert_422(client.post("/api/agent/monitor/config", json=payload))
-
-
 def test_malformed_json_returns_422(client: TestClient):
     response = client.post(
         "/api/paper/settings",
@@ -278,8 +251,6 @@ def test_openapi_exposes_request_models(client: TestClient):
         "PaperSettingsUpdate",
         "HotStockAIConfigUpdate",
         "CustomStrategyUpsert",
-        "AgentRunRequest",
-        "MonitorConfigUpdate",
     ):
         assert name in components, f"missing schema {name}"
     qty_schema = components["PaperBuyRequest"]["properties"]["qty"]
@@ -292,5 +263,5 @@ def test_openapi_exposes_request_models(client: TestClient):
 
     assert _non_null(settings["commission_rate"])["maximum"] == 1
     assert _non_null(settings["slippage_rate"])["maximum"] == 0.1
-    for path in ("/api/paper/buy", "/api/strategy/custom", "/api/agent/run"):
+    for path in ("/api/paper/buy", "/api/strategy/custom"):
         assert "requestBody" in schema["paths"][path]["post"]

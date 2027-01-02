@@ -351,23 +351,6 @@ class HotStockAIConfigUpdate(BaseModel):
     tradingagents_deep_model: str | None = Field(default=None, max_length=128)
 
 
-class AgentRunRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    task_type: Literal["daily_review", "notice_review", "full_diagnosis"] = (
-        "daily_review"
-    )
-    params: dict[str, Any] = Field(default_factory=dict)
-
-
-class MonitorConfigUpdate(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    system_prompt: str | None = Field(default=None, max_length=20000)
-    interval_minutes: int | None = Field(default=None, ge=1, le=240)
-    enabled: bool | None = None
-
-
 class PaperBuyRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 

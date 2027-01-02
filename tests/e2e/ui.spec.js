@@ -2,7 +2,7 @@
 const { test, expect } = require('@playwright/test');
 
 /**
- * 全站 E2E 测试 — 覆盖全部 7 个 tab + 缩量启动点击 bug 回归
+ * 全站 E2E 测试 — 覆盖全部 6 个 tab + 缩量启动点击 bug 回归
  *
  * 前提：后端必须已启动在 127.0.0.1:18890
  */
@@ -13,7 +13,6 @@ const TABS = [
   { key: 'funnel', label: '策略选股' },
   { key: 'notice', label: '公告选股' },
   { key: 'hotai', label: '热门智能' },
-  { key: 'agent', label: '智能监控' },
   { key: 'paper', label: '模拟盘' },
 ];
 
@@ -162,14 +161,6 @@ test.describe('核心 Tab 数据展示', () => {
         expect(prev.x + prev.width).toBeLessThanOrEqual(cur.x + 2);
       }
     }
-  });
-
-  test('[智能进化] 不再显示提案管理入口', async ({ page }) => {
-    await page.goto('/');
-    await page.click('.sidebar-item[data-tab="agent"]');
-    await page.waitForTimeout(800);
-    const proposalTab = page.locator('.agent-inner-tab[data-subtab="proposal"]');
-    await expect(proposalTab).toHaveCount(0);
   });
 
   test('[模拟盘] summary 卡片渲染', async ({ page }) => {

@@ -8,24 +8,9 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.routers import agent, jobs, strategy
+from app.routers import jobs, strategy
 from app.services.job_store import JobStore
 from app.services.jobs import JobManager
-
-
-class FakeRuntime:
-    def __init__(self, *, success: bool = True, gate: threading.Event | None = None):
-        self.success = success
-        self.gate = gate
-
-    async def run_task(self, task_type, trigger="manual", params=None):
-        if self.gate is not None:
-            import asyncio
-
-            await asyncio.to_thread(self.gate.wait)
-        if not self.success:
-            return {"success": False, "message": "LLM 不可用"}
-        return {"success": True, "task_id": 7, "summary": {"task": task_type}}
 
 
 class FakeStateStore:
@@ -44,8 +29,9 @@ class FakeStateStore:
 
 
 class FakeScanner:
-    def __init__(self, gate: threading.Event | None = None):
+    def __init__(self, gate: threading.Event | None = None, *, fail: bool = False):
         self.gate = gate
+        self.fail = fail
 
     def is_running(self, strategy_id):
         return False
@@ -55,6 +41,8 @@ class FakeScanner:
             import asyncio
 
             await asyncio.to_thread(self.gate.wait)
+        if self.fail:
+            raise RuntimeError("扫描引擎不可用")
         return {
             "strategy_id": strategy.id,
             "job_id": job_id,
@@ -69,14 +57,12 @@ class FakeBacktestLab:
         return {"strategy": f"custom:{strategy.id}", "total_signals": 4, "params": kwargs}
 
 
-def _container(pg_dsn: str, *, runtime=None, scanner=None):
+def _container(pg_dsn: str, *, scanner=None):
     store = JobStore(dsn=pg_dsn)
     manager = JobManager(store)
     container = SimpleNamespace(
         job_manager=manager,
         job_store=store,
-        hermes_runtime=runtime or FakeRuntime(),
-        hermes_memory=None,
         funnel_service=SimpleNamespace(state_store=FakeStateStore()),
         custom_strategy_scanner=scanner or FakeScanner(),
         backtest_lab=FakeBacktestLab(),
@@ -86,7 +72,7 @@ def _container(pg_dsn: str, *, runtime=None, scanner=None):
 
 def _client(container) -> TestClient:
     app = FastAPI()
-    for router in (agent.router, strategy.router, jobs.router):
+    for router in (strategy.router, jobs.router):
         app.include_router(router, prefix="/api")
     app.state.container = container
     return TestClient(app)
@@ -104,63 +90,18 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 3.0) -> dict:
     raise AssertionError(f"job {job_id} did not finish in {timeout}s")
 
 
-def test_agent_run_returns_202_and_poll_succeeds(pg_dsn: str):
-    container = _container(pg_dsn)
-    with _client(container) as client:
-        response = client.post("/api/agent/run", json={"task_type": "daily_review"})
-        assert response.status_code == 202
-        accepted = response.json()
-        assert accepted["status"] == "queued"
-        assert accepted["poll_url"] == f"/api/jobs/{accepted['job_id']}"
-        finished = _wait_job(client, accepted["job_id"])
-        assert finished["status"] == "succeeded"
-        assert finished["result"]["success"] is True
-        assert finished["progress"]["percent"] == 100
-        assert finished["kind"] == "agent_run"
-
-
-def test_duplicate_agent_run_returns_409_with_existing_job_id(pg_dsn: str):
-    gate = threading.Event()
-    container = _container(pg_dsn, runtime=FakeRuntime(gate=gate))
-    with _client(container) as client:
-        first = client.post("/api/agent/run", json={"task_type": "daily_review"})
-        assert first.status_code == 202
-        second = client.post("/api/agent/run", json={"task_type": "daily_review"})
-        assert second.status_code == 409
-        payload = second.json()
-        assert payload["job_id"] == first.json()["job_id"]
-        assert payload["poll_url"].endswith(payload["job_id"])
-        gate.set()
-        assert _wait_job(client, payload["job_id"])["status"] == "succeeded"
-
-
-def test_agent_failure_records_error(pg_dsn: str):
-    container = _container(pg_dsn, runtime=FakeRuntime(success=False))
-    with _client(container) as client:
-        accepted = client.post("/api/agent/run", json={"task_type": "notice_review"}).json()
-        finished = _wait_job(client, accepted["job_id"])
-        assert finished["status"] == "failed"
-        assert "LLM 不可用" in finished["error"]
-
-
-def test_agent_sync_compat_returns_legacy_payload(pg_dsn: str):
-    container = _container(pg_dsn)
-    with _client(container) as client:
-        response = client.post("/api/agent/run?sync=true", json={"task_type": "daily_review"})
-        assert response.status_code == 200
-        assert response.json()["success"] is True
-        # 同步模式不创建任务
-        assert client.get("/api/jobs").json()["items"] == []
-
-
 def test_custom_scan_and_backtest_jobs(pg_dsn: str):
     container = _container(pg_dsn)
     with _client(container) as client:
         scan = client.post("/api/strategy/custom/s1/scan?limit=100")
         assert scan.status_code == 202
-        scan_job = _wait_job(client, scan.json()["job_id"])
+        accepted = scan.json()
+        assert accepted["status"] == "queued"
+        assert accepted["poll_url"] == f"/api/jobs/{accepted['job_id']}"
+        scan_job = _wait_job(client, accepted["job_id"])
         assert scan_job["status"] == "succeeded"
         assert scan_job["result"]["total_hits"] == 2
+        assert scan_job["progress"]["percent"] == 100
         assert scan_job["kind"] == "strategy_scan"
 
         backtest = client.post("/api/strategy/custom/s1/backtest?history_days=60&hold_days=2")
@@ -179,9 +120,20 @@ def test_scan_duplicate_returns_409(pg_dsn: str):
         assert first.status_code == 202
         second = client.post("/api/strategy/custom/s1/scan")
         assert second.status_code == 409
-        assert second.json()["job_id"] == first.json()["job_id"]
+        payload = second.json()
+        assert payload["job_id"] == first.json()["job_id"]
+        assert payload["poll_url"].endswith(payload["job_id"])
         gate.set()
-        _wait_job(client, first.json()["job_id"])
+        assert _wait_job(client, payload["job_id"])["status"] == "succeeded"
+
+
+def test_scan_failure_records_error(pg_dsn: str):
+    container = _container(pg_dsn, scanner=FakeScanner(fail=True))
+    with _client(container) as client:
+        accepted = client.post("/api/strategy/custom/s1/scan?limit=50").json()
+        finished = _wait_job(client, accepted["job_id"])
+        assert finished["status"] == "failed"
+        assert "扫描引擎不可用" in finished["error"]
 
 
 def test_scan_sync_compat_returns_legacy_payload(pg_dsn: str):
@@ -190,14 +142,16 @@ def test_scan_sync_compat_returns_legacy_payload(pg_dsn: str):
         response = client.post("/api/strategy/custom/s1/scan?sync=true&limit=50")
         assert response.status_code == 200
         assert response.json()["total_hits"] == 2
+        # 同步模式不创建任务
+        assert client.get("/api/jobs").json()["items"] == []
 
 
 def test_job_list_filter_and_unknown_job(pg_dsn: str):
     container = _container(pg_dsn)
     with _client(container) as client:
-        accepted = client.post("/api/agent/run", json={"task_type": "daily_review"}).json()
+        accepted = client.post("/api/strategy/custom/s1/scan?limit=50").json()
         _wait_job(client, accepted["job_id"])
-        listing = client.get("/api/jobs?kind=agent_run&limit=10").json()
+        listing = client.get("/api/jobs?kind=strategy_scan&limit=10").json()
         assert listing["total"] == 1
         assert listing["items"][0]["id"] == accepted["job_id"]
         assert client.get("/api/jobs?kind=other").json()["items"] == []

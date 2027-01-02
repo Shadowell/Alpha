@@ -22,8 +22,6 @@ EXPECTED_ORDER = [
     "notice-tab.js",
     "loaders.js",
     "paper.js",
-    "agent.js",
-    "monitor.js",
     "hover.js",
     "predict-modal.js",
     "ws.js",
@@ -357,3 +355,25 @@ def test_no_kronos_or_predict_endpoints_in_frontend():
     assert "function openPredictModal(" in modal
     assert "function closePredictModal(" in modal
     assert "/api/kline/" in modal
+
+
+# ─────────────────── 彻底移除 Hermes Agent 与智能监控 ───────────────────
+
+
+def test_no_hermes_or_agent_endpoints_in_frontend():
+    """全前端静态资源严禁残留 Hermes 或 /api/agent* 调用及智能监控入口。"""
+    forbidden_re = re.compile(
+        r"hermes|/api/agent|data-tab=\"agent\"|id=\"tab-agent\"|monitor_update",
+        re.I,
+    )
+    offenders: list[str] = []
+    for path in sorted(STATIC.rglob("*")):
+        if not path.is_file() or path.suffix not in {".html", ".js", ".css"}:
+            continue
+        rel = path.relative_to(STATIC)
+        if "dist" in rel.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if forbidden_re.search(text):
+            offenders.append(str(rel))
+    assert offenders == [], f"以下前端静态资源仍残留 Hermes/Agent 引用: {offenders}"

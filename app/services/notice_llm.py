@@ -27,7 +27,12 @@ def _resolve_endpoint() -> tuple[str, str, str]:
     """返回 (url, api_key, model)。未正确配置时 api_key 为空。"""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
-    model = os.getenv("HERMES_MODEL", "gpt-4o-mini").strip()
+    model = (
+        os.getenv("ALPHA_LLM_MODEL", "").strip()
+        or os.getenv("OPENAI_MODEL", "").strip()
+        or os.getenv("HERMES_MODEL", "").strip()
+        or "gpt-4o-mini"
+    )
     # 占位 key（如 .env.example 中 Ollama 方案的 "ollama"）视为未配置真实凭据，
     # 但仍允许请求 —— 本地推理服务通常不校验 key。
     return f"{base_url}/responses", api_key, model

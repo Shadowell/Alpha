@@ -22,8 +22,6 @@ from app.services.custom_strategy import (
 from app.services.data_provider import AkshareDataProvider
 from app.services.first_limit_alpha_service import FirstLimitAlphaService
 from app.services.funnel_service import FunnelService
-from app.services.hermes_memory import HermesMemory
-from app.services.hermes_runtime import HermesRuntime
 from app.services.hot_stock_ai_service import HotStockAIService
 from app.services.job_store import JobStore
 from app.services.paths import DATA_DIR
@@ -63,8 +61,6 @@ COMPAT_ALIASES = {
     "first_limit_alpha_service",
     "quiet_breakout_scanner",
     "custom_strategy_scanner",
-    "hermes_memory",
-    "hermes_runtime",
     "backtest_lab",
     "job_manager",
     "job_store",
@@ -89,8 +85,6 @@ LOOP_TASK_KEYS = (
     "ticker_task",
     "kline_cache_task",
     "minute_sync_task",
-    "hermes_task",
-    "monitor_task",
     "hot_stock_ai_task",
 )
 
@@ -128,8 +122,6 @@ class ServiceContainer:
     first_limit_alpha_service: FirstLimitAlphaService
     quiet_breakout_scanner: QuietBreakoutScanner
     custom_strategy_scanner: CustomStrategyScanner
-    hermes_memory: HermesMemory
-    hermes_runtime: HermesRuntime
     backtest_lab: BacktestLab
     job_store: JobStore
     job_manager: JobManager
@@ -387,14 +379,6 @@ def build_container(
     )
     backtest_lab = BacktestLab(kline_store=kline_store, name_lookup=name_lookup)
 
-    hermes_memory = HermesMemory(dsn=dsn)
-    hermes_runtime = HermesRuntime(
-        memory=hermes_memory,
-        funnel_service=funnel_service,
-        notice_service=notice_service,
-        kline_cache_service=kline_cache_service,
-    )
-
     job_store = JobStore(dsn=dsn)
     job_manager = JobManager(job_store)
 
@@ -424,8 +408,6 @@ def build_container(
         first_limit_alpha_service=first_limit_alpha_service,
         quiet_breakout_scanner=quiet_breakout_scanner,
         custom_strategy_scanner=custom_strategy_scanner,
-        hermes_memory=hermes_memory,
-        hermes_runtime=hermes_runtime,
         backtest_lab=backtest_lab,
         job_store=job_store,
         job_manager=job_manager,

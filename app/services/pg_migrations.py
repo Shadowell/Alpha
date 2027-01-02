@@ -2,7 +2,7 @@
 
 设计要点：
 * 统一托管原 SQLite 4 个库的全部表结构与索引：
-  - ``funnel``（11 表，v4）：状态与历史归档、自定义策略、模拟盘、Hermes 记忆与监控；
+  - ``funnel``（11 表，v4）：状态与历史归档、自定义策略、模拟盘、历史任务与监控表；
   - ``market``（20 表，v5）：日线/分钟线、统计缓存、同步任务、Tushare 增强、打板底座、市场情绪；
   - ``jobs``（1 表，v1）：后台异步任务（新增 ``seq`` 自增列替代 SQLite ``rowid``）；
   - ``alt``（2 表，v1）：另类情绪原始条目与日频因子。
@@ -150,7 +150,7 @@ def _migrate_funnel_v2(conn: psycopg.Connection[Any]) -> None:
 
 
 def _migrate_funnel_v3(conn: psycopg.Connection[Any]) -> None:
-    """Hermes Agent 任务与智能监控表。"""
+    """历史 Agent 任务与智能监控表（保留迁移以兼容既有库）。"""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS agent_tasks (

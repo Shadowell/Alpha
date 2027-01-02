@@ -1,6 +1,6 @@
-"""Alpha MCP Server — 将 Alpha 量化选股系统的核心 API 暴露为 MCP 工具。
+"""Alpha MCP Server — 将 Alpha 短线打板量化选股系统的核心 API 暴露为 MCP 工具。
 
-通过 stdio 方式运行，供 Hermes Agent 通过 MCP 协议调用。
+通过 stdio 方式运行，供外部 AI 客户端通过 MCP 协议调用。
 
 Usage:
     python app/mcp_server.py
@@ -23,9 +23,9 @@ _SYMBOL_RE = re.compile(r"^\d{6}$")
 mcp = FastMCP(
     name="alpha-quant",
     instructions=(
-        "Alpha 量化选股系统工具集。提供漏斗状态查询、策略参数读取、"
+        "Alpha 短线打板量化选股系统工具集。提供漏斗状态查询、策略参数读取、"
         "公告筛选数据、个股 360° 全景、K线与市场宽度/情绪周期、"
-        "打板复盘、模拟盘汇总与诊断执行能力。"
+        "打板复盘、盘中打板实时流、盘口五档与模拟盘汇总能力。"
     ),
 )
 
@@ -248,20 +248,36 @@ async def get_paper_summary() -> str:
 
 
 @mcp.tool()
-async def get_agent_status() -> str:
-    """获取 Hermes Agent 运行状态：是否在运行、LLM 可用性、最近任务。"""
-    data = await _get("/api/agent/status")
+async def get_daban_realtime_feed(
+    trade_date: str | None = None,
+    min_big_deal_wan: float = 0.0,
+    only_buy: bool = False,
+) -> str:
+    """获取短线打板实时流（异动大单、封板/炸板脉冲与资金流入明细）。
+
+    Args:
+        trade_date: 交易日期 (YYYY-MM-DD)，缺省为最新交易日
+        min_big_deal_wan: 大单金额下限（万元），默认 0.0
+        only_buy: 是否仅返回主买/扫板方向，默认 False
+    """
+    params: dict[str, object] = {
+        "min_big_deal_wan": min_big_deal_wan,
+        "only_buy": only_buy,
+    }
+    if trade_date:
+        params["trade_date"] = trade_date
+    data = await _get("/api/daban/realtime-feed", params)
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
-async def list_agent_tasks(limit: int = 10) -> str:
-    """列出最近的 Agent 任务执行记录。
+async def get_stock_orderbook(symbol: str) -> str:
+    """获取指定个股的盘口五档挂单与逐笔委比快照。
 
     Args:
-        limit: 返回数量
+        symbol: 6 位股票代码，如 '000001'
     """
-    data = await _get("/api/agent/tasks", {"limit": limit})
+    data = await _get(f"/api/stock/{_check_symbol(symbol)}/orderbook")
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 

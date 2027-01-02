@@ -27,9 +27,6 @@ const state = {
   dcEnrichment: null,
   dcTaskFilter: 'all',
   dcLogsExpanded: false,
-  monitorConfig: null,
-  monitorMessages: [],
-  monitorKlineChart: null,
   paperUpdatedAt: null,
   hotStockAI: null,
   hotStockAIConfig: null,
@@ -210,8 +207,6 @@ function setMeta() {
     if (!state.noticeFunnel) { meta.textContent = '暂无数据'; return; }
     const nf = state.noticeFunnel;
     meta.textContent = `公告日 ${nf.trade_date} · 更新 ${fmtDateTime(nf.updated_at)} · 打分源 ${nf.source}`;
-  } else if (state.activeTab === 'agent') {
-    meta.textContent = '智能监控 / 进化 — 自动追踪市场主线 · 推送投研情报 · 输出诊断建议';
   } else if (state.activeTab === 'paper') {
     const ts = state.paperUpdatedAt || '--';
     meta.textContent = `模拟账户 · 初始资金 ¥1,000,000 · 更新 ${ts}`;

@@ -5,7 +5,7 @@
  *   js/security.js -> js/core.js -> js/summary.js -> js/api.js -> js/polling.js
  *   -> js/navigation.js -> js/funnel.js -> js/data-center.js -> js/charts.js
  *   -> js/stock.js -> js/notice-tab.js -> js/loaders.js -> js/paper.js
- *   -> js/agent.js -> js/monitor.js -> js/hover.js -> js/predict-modal.js
+ *   -> js/hover.js -> js/predict-modal.js
  *   -> js/ws.js -> js/boot-helpers.js -> js/boot.js -> js/predict.js
  *   -> js/strategy.js -> app.js
  *

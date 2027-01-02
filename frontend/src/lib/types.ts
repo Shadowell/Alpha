@@ -1,4 +1,4 @@
-export type WorkspaceTab = 'market' | 'daban' | 'screening' | 'paper' | 'agent' | 'data';
+export type WorkspaceTab = 'daban' | 'market' | 'screening' | 'paper' | 'data';
 export type ScreeningChannel = 'strategy' | 'hotai' | 'notice';
 export type PoolName = 'candidate' | 'focus' | 'buy';
 
@@ -426,6 +426,45 @@ export interface ActiveHotMoneySeat {
   }>;
 }
 
+export interface FollowSignalsSummaryObj {
+  candidates_total?: number;
+  accepted?: number;
+  rejected?: number;
+  avoided?: number;
+  entry_scene?: string;
+  exit_scene?: string;
+  hold_days?: number;
+  pit_note?: string;
+  profile_summary?: Record<string, unknown> | string | null;
+  disclaimer?: string;
+  [key: string]: unknown;
+}
+
+export interface FollowCandidate {
+  symbol: string;
+  name?: string;
+  signal_date?: string;
+  follow_score?: number | null;
+  score?: number | null;
+  reasons?: string[] | string;
+  reason?: string;
+  seats?: Array<string | { seat_name?: string; hot_money_label?: string; net_amount?: number | null }>;
+  seat_name?: string;
+  factors?: Record<string, unknown> | null;
+  net_amount?: number | null;
+  [key: string]: unknown;
+}
+
+export interface FollowAvoidedItem {
+  symbol: string;
+  name?: string;
+  signal_date?: string;
+  reasons?: string[] | string;
+  reason?: string;
+  seats?: Array<string | { seat_name?: string; hot_money_label?: string }>;
+  [key: string]: unknown;
+}
+
 export interface HotMoneySummaryResponse {
   trade_date?: string;
   seat_directory_count?: number;
@@ -439,21 +478,10 @@ export interface HotMoneySummaryResponse {
   active_seats: ActiveHotMoneySeat[];
   follow_signals?: {
     as_of_date?: string;
-    accepted?: Array<{
-      symbol: string;
-      name?: string;
-      seat_name?: string;
-      score?: number | null;
-      reason?: string;
-      net_amount?: number | null;
-    }>;
-    avoided?: Array<{
-      symbol: string;
-      name?: string;
-      reason?: string;
-    }>;
+    accepted?: FollowCandidate[];
+    avoided?: FollowAvoidedItem[];
     rejected_count?: number;
-    summary?: string;
+    summary?: string | FollowSignalsSummaryObj | null;
     disclaimer?: string;
   } | null;
   coverage?: {
@@ -462,6 +490,175 @@ export interface HotMoneySummaryResponse {
     hot_money_seat_rows?: number;
     status?: string;
   } | null;
+}
+
+/* ── Realtime WarRoom Feed (THS + Eastmoney) ── */
+
+export interface RealtimeFeedSources {
+  ths_big_deals?: string | boolean | null;
+  ths_stock_flows?: string | boolean | null;
+  ths_concept_flows?: string | boolean | null;
+  ths_industry_flows?: string | boolean | null;
+  live_pools?: string | boolean | null;
+  intraday_alerts?: string | boolean | null;
+  [key: string]: unknown;
+}
+
+export interface WarroomMetrics {
+  limit_up_count?: number;
+  broken_board_count?: number;
+  limit_down_count?: number;
+  strong_count?: number;
+  seal_rate_pct?: number | null;
+  max_board_height?: number | null;
+  big_deal_buy_ratio_pct?: number | null;
+  big_deal_buy_amount_wan?: number | null;
+  big_deal_sell_amount_wan?: number | null;
+  sentiment_score?: number | null;
+  regime?: string | null;
+  max_total_position_pct?: number | null;
+  max_single_position_pct?: number | null;
+  allow_new_positions?: boolean | null;
+  max_board_height_limit?: number | null;
+  risk_level?: string | null;
+  advice?: string | null;
+}
+
+export interface ThsConceptFlowItem {
+  name: string;
+  pct_chg?: number | null;
+  inflow_yi?: number | null;
+  outflow_yi?: number | null;
+  net_yi?: number | null;
+  company_num?: number | null;
+  leader?: string | null;
+  leader_pct_chg?: number | null;
+  zt_num?: number | null;
+}
+
+export interface ThsIndustryFlowItem {
+  name: string;
+  pct_chg?: number | null;
+  inflow_yi?: number | null;
+  outflow_yi?: number | null;
+  net_yi?: number | null;
+  company_num?: number | null;
+  leader?: string | null;
+  leader_pct_chg?: number | null;
+}
+
+export interface ThsStockFlowItem {
+  rank?: number | null;
+  symbol: string;
+  name?: string | null;
+  price?: number | null;
+  pct_chg?: number | null;
+  turnover_rate?: number | null;
+  inflow_yi?: number | null;
+  outflow_yi?: number | null;
+  net_yi?: number | null;
+  amount_yi?: number | null;
+  is_limit_up?: boolean | null;
+}
+
+export interface ThsBigDealItem {
+  time?: string | null;
+  full_time?: string | null;
+  symbol: string;
+  name?: string | null;
+  price?: number | null;
+  volume?: number | null;
+  amount_wan?: number | null;
+  side?: string | null;
+  side_label?: string | null;
+  pct_chg?: number | null;
+}
+
+export interface LivePoolStockItem {
+  symbol: string;
+  name?: string | null;
+  price?: number | null;
+  pct_chg?: number | null;
+  amount_yi?: number | null;
+  float_mv_yi?: number | null;
+  turnover_rate?: number | null;
+  limit_times?: number | null;
+  first_time?: string | null;
+  last_time?: string | null;
+  open_times?: number | null;
+  fd_amount_yi?: number | null;
+  seal_to_amount_pct?: number | null;
+  seal_to_mv_pct?: number | null;
+  industry?: string | null;
+  theme?: string | null;
+  zt_stat?: string | null;
+  ths_net_yi?: number | null;
+  big_deal_hits?: number | null;
+}
+
+export interface IntradayAlertItem {
+  time?: string | null;
+  symbol: string;
+  name?: string | null;
+  type_code?: string | null;
+  type_label?: string | null;
+  sentiment?: 'bullish' | 'bearish' | 'neutral' | string | null;
+  info?: string | null;
+}
+
+export interface RealtimeDabanFeedResponse {
+  trade_date?: string;
+  server_time?: string;
+  market_session?: string | null;
+  is_live?: boolean;
+  sources?: RealtimeFeedSources | null;
+  warroom_metrics?: WarroomMetrics | null;
+  ths_concept_flows?: ThsConceptFlowItem[];
+  ths_industry_flows?: ThsIndustryFlowItem[];
+  ths_stock_flows?: ThsStockFlowItem[];
+  ths_big_deals?: ThsBigDealItem[];
+  live_pools?: {
+    zt?: LivePoolStockItem[];
+    zb?: LivePoolStockItem[];
+    qs?: LivePoolStockItem[];
+    dt?: LivePoolStockItem[];
+  } | null;
+  intraday_alerts?: IntradayAlertItem[];
+}
+
+export interface OrderbookLevel {
+  level: number;
+  price?: number | null;
+  vol?: number | null;
+}
+
+export interface StockOrderbookResponse {
+  symbol: string;
+  name?: string | null;
+  source?: string | null;
+  price?: number | null;
+  prev_close?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  pct_chg?: number | null;
+  up_limit?: number | null;
+  down_limit?: number | null;
+  dist_to_limit_pct?: number | null;
+  turnover_rate?: number | null;
+  volume_ratio?: number | null;
+  amount_yi?: number | null;
+  outer_vol?: number | null;
+  inner_vol?: number | null;
+  weibi?: number | null;
+  weicha?: number | null;
+  bid1_seal_yi?: number | null;
+  main_net_wan?: number | null;
+  main_net_pct?: number | null;
+  super_large_net_wan?: number | null;
+  large_net_wan?: number | null;
+  asks?: OrderbookLevel[];
+  bids?: OrderbookLevel[];
 }
 
 export interface DabanOverviewResponse {
@@ -747,45 +944,6 @@ export interface PaperTrade {
   fee: number;
   created_at: string;
   note?: string;
-}
-
-/* ── Hermes AI Agent Workspace ── */
-
-export interface AgentStatus {
-  running?: boolean;
-  llm_available?: boolean;
-  hermes_agent_available?: boolean;
-  last_run?: {
-    finished_at?: string;
-    status?: string;
-    task_type?: string;
-  } | null;
-}
-
-export interface AgentTaskItem {
-  id?: string;
-  task_type: string;
-  status: string;
-  started_at?: string;
-  finished_at?: string;
-  elapsed_ms?: number;
-  trigger?: string;
-  error?: string;
-  summary?: string;
-}
-
-export interface MonitorConfig {
-  enabled: boolean;
-  interval_minutes: number;
-  system_prompt: string;
-}
-
-export interface MonitorMessage {
-  id?: string | number;
-  message_id?: string | number;
-  content: string;
-  created_at: string;
-  trigger?: string;
 }
 
 /* ── Data & System Operations Center ── */

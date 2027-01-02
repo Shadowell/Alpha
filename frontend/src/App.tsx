@@ -7,7 +7,6 @@ import { StockDrawer360 } from '@/components/drawer/StockDrawer360';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Topbar } from '@/components/layout/Topbar';
 import { TerminalProvider, useTerminal } from '@/context/TerminalContext';
-import { AgentWorkspace } from '@/workspaces/agent/AgentWorkspace';
 import { DabanWorkspace } from '@/workspaces/daban/DabanWorkspace';
 import { DataWorkspace } from '@/workspaces/data/DataWorkspace';
 import { MarketWorkspace } from '@/workspaces/market/MarketWorkspace';
@@ -64,11 +63,10 @@ function TerminalShell() {
         <main className="flex-1 overflow-y-auto p-3.5">
           <div className="mx-auto max-w-[1840px]">
             <WorkspaceBoundary resetKey={activeTab}>
-              {activeTab === 'market' && <MarketWorkspace />}
               {activeTab === 'daban' && <DabanWorkspace />}
+              {activeTab === 'market' && <MarketWorkspace />}
               {activeTab === 'screening' && <ScreeningWorkspace />}
               {activeTab === 'paper' && <PaperWorkspace />}
-              {activeTab === 'agent' && <AgentWorkspace />}
               {activeTab === 'data' && <DataWorkspace />}
             </WorkspaceBoundary>
           </div>

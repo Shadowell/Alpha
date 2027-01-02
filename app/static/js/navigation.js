@@ -2,7 +2,7 @@
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
 
-const TAB_TITLES = { market: '大盘', data: '数据中心', funnel: '策略选股', notice: '公告选股', hotai: '热门智能', agent: '智能监控 / 进化', paper: '模拟盘' };
+const TAB_TITLES = { market: '大盘', data: '数据中心', funnel: '策略选股', notice: '公告选股', hotai: '热门智能', paper: '模拟盘' };
 
 function switchTab(tab) {
   state.activeTab = tab;
@@ -40,9 +40,6 @@ function switchTab(tab) {
   if (tab === 'notice') {
     loadNoticeKeywords();
     if (!state.noticeFunnel) reloadNotice();
-  }
-  if (tab === 'agent') {
-    loadAgentData();
   }
   if (tab === 'paper') {
     loadPaperData();

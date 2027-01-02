@@ -14,7 +14,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -41,6 +41,14 @@ from app.services.market_enrichment_service import (
 )
 from app.services.market_session import resolve_market_session
 from app.services.pg_pool import active_search_path, resolve_database_url
+from app.services.realtime_daban_service import (
+    fetch_stock_orderbook,
+    fetch_ths_big_deals,
+    fetch_ths_concept_flows,
+    fetch_ths_industry_flows,
+    fetch_ths_stock_flows,
+    get_realtime_daban_feed,
+)
 from app.services.sentiment_factors import normalize_symbol
 from app.services.time_utils import now_cn
 
@@ -450,6 +458,128 @@ async def api_daban_factors_for_symbol(
             status_code=500,
             logger=log,
             context="daban symbol factors failed",
+        )
+
+
+# ─── 实时打板作战台与同花顺资金流 API ─────────────────────────────
+
+
+@router.get("/daban/realtime-feed")
+async def api_daban_realtime_feed(
+    trade_date: str | None = Query(None, description="交易日 YYYY-MM-DD 或 YYYYMMDD，默认最新"),
+    min_big_deal_wan: float = Query(0.0, ge=0, description="大单过滤下限（万元），仅影响返回列表"),
+    only_buy: bool = Query(False, description="仅返回买盘大单（仅影响返回列表）"),
+    container: ServiceContainer = Depends(get_container),
+) -> Any:
+    """短线打板一屏作战台实时聚合（同花顺资金流/大单 + 东财四池/异动 + 择时情绪）。"""
+    norm_date = _validate_optional_date(trade_date, "trade_date")
+    dsn = _resolve_dsn(container)
+
+    async def _safe_timing() -> dict[str, Any] | None:
+        try:
+            return await asyncio.to_thread(get_daban_timing_plan, dsn, norm_date)
+        except Exception as exc:  # noqa: BLE001 — 局部降级隔离
+            log.warning("realtime feed timing_plan degraded: %s", type(exc).__name__)
+            return None
+
+    async def _safe_sentiment_latest() -> dict[str, Any] | None:
+        try:
+            res = await asyncio.to_thread(get_market_sentiment_summary, dsn, history_days=30)
+            latest = res.get("latest") if isinstance(res, Mapping) else None
+            return dict(latest) if isinstance(latest, Mapping) else None
+        except Exception as exc:  # noqa: BLE001 — 局部降级隔离
+            log.warning("realtime feed sentiment degraded: %s", type(exc).__name__)
+            return None
+
+    try:
+        timing_plan, sentiment_latest = await asyncio.gather(
+            _safe_timing(),
+            _safe_sentiment_latest(),
+        )
+        return await get_realtime_daban_feed(
+            dsn,
+            trade_date=norm_date,
+            min_big_deal_wan=min_big_deal_wan,
+            only_buy=only_buy,
+            timing_plan=timing_plan,
+            sentiment_latest=sentiment_latest,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return error_detail(
+            "实时打板作战台数据暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="daban realtime feed failed",
+        )
+
+
+@router.get("/daban/ths-flows")
+async def api_daban_ths_flows(
+    kind: Literal["stock", "concept", "industry", "big_deal"] = Query(
+        "stock", description="数据类型：stock / concept / industry / big_deal"
+    ),
+    limit: int = Query(50, ge=1, le=100, description="返回条数上限"),
+    container: ServiceContainer = Depends(get_container),
+) -> Any:
+    """同花顺实时资金流与大单追踪直查接口（支持 Tushare 与本地 PG 降级）。"""
+    dsn = _resolve_dsn(container)
+    try:
+        if kind == "big_deal":
+            result = await fetch_ths_big_deals(limit=limit, dsn=dsn)
+        elif kind == "concept":
+            result = await fetch_ths_concept_flows(limit=limit, dsn=dsn)
+        elif kind == "industry":
+            result = await fetch_ths_industry_flows(limit=limit, dsn=dsn)
+        else:
+            result = await fetch_ths_stock_flows(limit=limit, dsn=dsn)
+        items = result.get("items") or []
+        return {
+            "kind": kind,
+            "source": str(result.get("source") or "empty"),
+            "count": len(items),
+            "items": items,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return error_detail(
+            "同花顺资金流数据暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="daban ths flows failed",
+        )
+
+
+@router.get("/stock/{symbol}/orderbook")
+async def api_stock_orderbook(
+    symbol: str,
+    container: ServiceContainer = Depends(get_container),
+) -> Any:
+    """获取个股实时五档盘口与主力/超大单净流入快照（严格 6 位代码校验）。"""
+    clean = str(symbol or "").strip()
+    if not _SYMBOL_6_RE.fullmatch(clean):
+        raise HTTPException(
+            status_code=400,
+            detail="symbol 需为 6 位数字股票代码",
+        )
+    dsn = _resolve_dsn(container)
+    try:
+        return await fetch_stock_orderbook(clean, dsn)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:  # noqa: BLE001
+        return error_detail(
+            "个股五档盘口数据暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="stock orderbook failed",
         )
 
 

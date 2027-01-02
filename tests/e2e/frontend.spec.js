@@ -62,7 +62,7 @@ test('轮询调度器随 Tab 切换暂停/恢复任务', async ({ page }) => {
 
 test('requestJob 兼容 202 + /api/jobs/{id} 轮询并展示进度', async ({ page }) => {
   let polls = 0;
-  await page.route('**/api/agent/run', (route) => route.fulfill({
+  await page.route('**/api/strategy/custom/s1/scan', (route) => route.fulfill({
     status: 202,
     contentType: 'application/json',
     body: JSON.stringify({ job_id: 'job-1', status: 'queued', poll_url: '/api/jobs/job-1' }),
@@ -79,7 +79,7 @@ test('requestJob 兼容 202 + /api/jobs/{id} 轮询并展示进度', async ({ pa
   const result = await page.evaluate(async () => {
     const progress = [];
     const payload = await window.requestJob(
-      '/api/agent/run',
+      '/api/strategy/custom/s1/scan',
       { method: 'POST', body: JSON.stringify({ task_type: 'full_diagnosis' }) },
       { intervalMs: 30, onProgress: (job) => progress.push(`${job.status}:${job.progress?.message || ''}`) },
     );
@@ -93,18 +93,18 @@ test('requestJob 兼容 202 + /api/jobs/{id} 轮询并展示进度', async ({ pa
 });
 
 test('requestJob 兼容旧版同步响应（无 job_id）', async ({ page }) => {
-  await page.route('**/api/agent/run', (route) => route.fulfill({
+  await page.route('**/api/strategy/custom/s1/scan', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({ success: true, summary: { message: '同步完成' } }),
   }));
   await page.goto('/');
-  const payload = await page.evaluate(() => window.requestJob('/api/agent/run', { method: 'POST' }));
+  const payload = await page.evaluate(() => window.requestJob('/api/strategy/custom/s1/scan', { method: 'POST' }));
   expect(payload.summary.message).toBe('同步完成');
 });
 
 test('requestJob 兼容运行中重复提交的 409 + 现有 job_id', async ({ page }) => {
-  await page.route('**/api/agent/run', (route) => route.fulfill({
+  await page.route('**/api/strategy/custom/s1/scan', (route) => route.fulfill({
     status: 409,
     contentType: 'application/json',
     body: JSON.stringify({ detail: '任务已在运行中', job_id: 'job-409', status: 'running' }),
@@ -115,7 +115,7 @@ test('requestJob 兼容运行中重复提交的 409 + 现有 job_id', async ({ p
     body: JSON.stringify({ id: 'job-409', status: 'succeeded', result: { summary: { message: '复用运行中任务' } } }),
   }));
   await page.goto('/');
-  const payload = await page.evaluate(() => window.requestJob('/api/agent/run', { method: 'POST' }, { intervalMs: 20 }));
+  const payload = await page.evaluate(() => window.requestJob('/api/strategy/custom/s1/scan', { method: 'POST' }, { intervalMs: 20 }));
   expect(payload.summary.message).toBe('复用运行中任务');
   expect(payload.job_id).toBe('job-409');
 });

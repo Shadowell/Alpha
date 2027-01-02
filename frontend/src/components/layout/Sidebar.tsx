@@ -1,6 +1,5 @@
 import {
   Activity,
-  Bot,
   ChevronLeft,
   ChevronRight,
   Database,
@@ -19,12 +18,11 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'market', label: '市场总览', shortDesc: '情绪雷达与宽度', icon: Activity },
-  { id: 'daban', label: '打板复盘', shortDesc: '连板天梯与游资', icon: Flame },
-  { id: 'screening', label: '选股工作台', shortDesc: '策略 / AI / 公告', icon: Filter },
-  { id: 'paper', label: '模拟交易', shortDesc: '仓位与净值终端', icon: LineChart },
-  { id: 'agent', label: 'Hermes 监控', shortDesc: '主线雷达与诊断', icon: Bot },
-  { id: 'data', label: '数据运维', shortDesc: '库表健康与任务', icon: Database },
+  { id: 'daban', label: '打板作战台', shortDesc: '一屏实盘 · 大单与涨停', icon: Flame },
+  { id: 'market', label: '情绪周期', shortDesc: '市场宽度 · 指数与主线', icon: Activity },
+  { id: 'screening', label: '短线选股', shortDesc: '首板策略 · 热门AI · 公告', icon: Filter },
+  { id: 'paper', label: '模拟打板', shortDesc: 'T+1风控 · 仓位与净值', icon: LineChart },
+  { id: 'data', label: '数据运维', shortDesc: 'PG库表 · 循环与熔断', icon: Database },
 ];
 
 export function Sidebar() {

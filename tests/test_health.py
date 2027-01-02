@@ -39,8 +39,6 @@ def _running_tasks(**overrides: bool | None) -> dict[str, bool | None]:
         "ticker_task",
         "kline_cache_task",
         "minute_sync_task",
-        "hermes_task",
-        "monitor_task",
         "hot_stock_ai_task",
     )
     states: dict[str, bool | None] = {key: False for key in keys}
@@ -68,7 +66,7 @@ def test_health_ok(pg_dsn: str):
     assert payload["checks"]["database"]["latency_ms"] >= 0.0
     assert payload["checks"]["database"]["error"] == ""
     assert payload["checks"]["background_tasks"]["status"] == "ok"
-    assert len(payload["checks"]["background_tasks"]["tasks"]) == 6
+    assert len(payload["checks"]["background_tasks"]["tasks"]) == 4
     assert payload["checks"]["background_tasks"]["tasks"]["分钟线同步"] == "running"
     assert payload["checks"]["kline_data"]["status"] == "ok"
     assert set(payload["checks"]) == {
@@ -181,8 +179,6 @@ def _health_app(dsn: str) -> TestClient:
         "ticker_task",
         "kline_cache_task",
         "minute_sync_task",
-        "hermes_task",
-        "monitor_task",
         "hot_stock_ai_task",
     ):
         setattr(app.state, key, _FakeTask(key == "ticker_task"))
@@ -246,7 +242,7 @@ def test_full_app_health_and_request_id(monkeypatch, tmp_path: Path, pg_dsn: str
         assert payload["checks"]["database"]["status"] == "ok"
         assert payload["checks"]["database"]["dsn"] == redact_dsn(pg_dsn)
         assert payload["checks"]["database"]["latency_ms"] >= 0.0
-        assert len(payload["checks"]["background_tasks"]["tasks"]) == 6
+        assert len(payload["checks"]["background_tasks"]["tasks"]) == 4
         assert "分钟线同步" in payload["checks"]["background_tasks"]["tasks"]
         assert set(payload["checks"]) == {
             "database",
@@ -255,13 +251,13 @@ def test_full_app_health_and_request_id(monkeypatch, tmp_path: Path, pg_dsn: str
             "jobs",
         }
         assert "supervisor" in payload
-        assert len(payload["supervisor"]["loops"]) == 6
+        assert len(payload["supervisor"]["loops"]) == 4
         assert payload["supervisor"]["restarts_total"] == 0
         metrics_resp = client.get("/api/metrics")
         assert metrics_resp.status_code == 200
         metrics_body = metrics_resp.json()
         assert metrics_body["pg_pools"]["pool_count"] >= 1
-        assert len(metrics_body["loops"]) == 6
+        assert len(metrics_body["loops"]) == 4
         custom_header = client.get(
             "/api/health", headers={"X-Request-ID": "trace-123"}
         )

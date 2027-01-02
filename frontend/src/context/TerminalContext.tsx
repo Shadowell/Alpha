@@ -17,7 +17,7 @@ import {
   normalizeSymbol,
   resolveMarketSessionInfo,
 } from '@/lib/format';
-import type { MonitorMessage, ScreeningChannel, WorkspaceTab } from '@/lib/types';
+import type { ScreeningChannel, WorkspaceTab } from '@/lib/types';
 import { useRealtimeWebSocket, WsConnectionState, WsRealtimeMessage } from '@/lib/ws';
 
 export interface ToastItem {
@@ -50,7 +50,6 @@ interface TerminalContextValue {
   marketSession: MarketSessionInfo;
   updateServerSession: (session?: string | null, clock?: string | null) => void;
   wsStatus: WsConnectionState;
-  liveMonitorMessages: MonitorMessage[];
 }
 
 const TerminalContext = createContext<TerminalContextValue | null>(null);
@@ -58,14 +57,14 @@ const TerminalContext = createContext<TerminalContextValue | null>(null);
 function parseInitialRoute(): { tab: WorkspaceTab; channel: ScreeningChannel } {
   const params = new URLSearchParams(window.location.search);
   const raw = (params.get('tab') || '').toLowerCase();
-  if (raw === 'daban') return { tab: 'daban', channel: 'strategy' };
+  if (raw === 'daban' || raw === 'warroom' || raw === 'agent') return { tab: 'daban', channel: 'strategy' };
+  if (raw === 'market') return { tab: 'market', channel: 'strategy' };
   if (raw === 'screening' || raw === 'funnel') return { tab: 'screening', channel: 'strategy' };
   if (raw === 'hotai') return { tab: 'screening', channel: 'hotai' };
   if (raw === 'notice') return { tab: 'screening', channel: 'notice' };
   if (raw === 'paper') return { tab: 'paper', channel: 'strategy' };
-  if (raw === 'agent') return { tab: 'agent', channel: 'strategy' };
   if (raw === 'data') return { tab: 'data', channel: 'strategy' };
-  return { tab: 'market', channel: 'strategy' };
+  return { tab: 'daban', channel: 'strategy' };
 }
 
 export function TerminalProvider({ children }: { children: React.ReactNode }) {
@@ -86,7 +85,6 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
     clock?: string | null;
   }>({});
   const [clockTick, setClockTick] = useState(0);
-  const [liveMonitorMessages, setLiveMonitorMessages] = useState<MonitorMessage[]>([]);
 
   const pushToast = useCallback(
     (message: string, variant: ToastItem['variant'] = 'info') => {
@@ -210,14 +208,9 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
         if (snap.hot_stocks) {
           queryClient.setQueryData(['hot-stocks'], snap.hot_stocks);
         }
-      } else if (msg.event === 'monitor_update' && msg.data && typeof msg.data === 'object') {
-        const item = msg.data as MonitorMessage;
-        setLiveMonitorMessages((prev) => [item, ...prev].slice(0, 50));
-        queryClient.invalidateQueries({ queryKey: ['agent-monitor-messages'] });
-        pushToast('Hermes 主线雷达收到新推送', 'info');
       }
     },
-    [queryClient, updateServerSession, pushToast],
+    [queryClient, updateServerSession],
   );
 
   const { status: wsStatus } = useRealtimeWebSocket(handleWsMessage);
@@ -252,7 +245,6 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       marketSession,
       updateServerSession,
       wsStatus,
-      liveMonitorMessages,
     }),
     [
       activeTab,
@@ -276,7 +268,6 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       marketSession,
       updateServerSession,
       wsStatus,
-      liveMonitorMessages,
     ],
   );
 
