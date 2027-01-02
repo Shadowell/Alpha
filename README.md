@@ -1,8 +1,8 @@
 # Alpha — Self-Evolving Quantitative Stock Screening
 
 <p align="center">
-  <strong>A-share quant screening · Kronos K-line foundation model · Hermes Agent self-evolution loop</strong><br>
-  <em>A 股量化选股 · Kronos K线预测模型 · Hermes Agent 自进化闭环</em>
+  <strong>A-share quant screening · Three-pool funnel &amp; strategy center · Hermes Agent self-evolution loop</strong><br>
+  <em>A 股量化选股 · 三池漏斗与自适应策略中心 · Hermes Agent 自进化闭环</em>
 </p>
 
 <p align="center">
@@ -25,15 +25,15 @@
 
 ## English Overview
 
-**Alpha** is an open-source, self-evolving quantitative stock screening system for the Chinese A-share market. It combines the **[Kronos](https://arxiv.org/abs/2508.02739) financial K-line foundation model** with a **Hermes Agent** loop so the system can observe the market, reason about themes, validate signals, and improve over time.
+**Alpha** is an open-source, self-evolving quantitative stock screening system for the Chinese A-share market. It combines a **PostgreSQL-backed local market data pipeline**, an **adaptive strategy center & three-pool funnel**, and a **Hermes Agent** loop so the system can observe the market, reason about themes, validate signals, and improve over time.
 
 | Capability | What you get |
 |---|---|
 | Three-pool funnel screening | Intraday scoring + promotion / demotion rules for candidate stocks |
-| Kronos prediction | K-line forecast inference integrated into the research UI and APIs |
+| Hot Stock AI + TradingAgents | Top-20 hot stock scoring, freshness guard, and multi-agent discussion |
 | Hermes Agent + MCP | Scheduled post-market review, announcement review, and live monitoring |
 | Paper trading | Simulated execution for strategy validation without live capital |
-| FastAPI + Web UI | 105 REST endpoints, WebSocket snapshots, and an 8-tab dark dashboard |
+| FastAPI + Web UI | 99 REST endpoints, WebSocket snapshots, and a 7-tab dark dashboard |
 
 **Why it matters for the OSS ecosystem:** most open quant stacks are US/crypto-centric. Alpha fills a practical gap for A-share research—local data pipelines, LLM-agent workflows, and reproducible screening loops that researchers and builders can fork, audit, and extend under MIT.
 
@@ -53,7 +53,7 @@ Full install options, API map, and architecture details are below. Contributions
 
 ## 中文简介
 
-Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只是一个筛选工具——通过集成 **[Kronos](https://arxiv.org/abs/2508.02739) 金融 K 线基础模型**和 **Hermes Agent 自进化智能体**，Alpha 能够自主观察市场、分析主线、输出结构化诊断与交易建议，形成**观察 → 思考 → 校验 → 进化**的持续优化闭环。
+Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只是一个筛选工具——通过集成**全市场本地 K 线缓存与自适应策略中心**、**TradingAgents 多代理热门股分析**和 **Hermes Agent 自进化智能体**，Alpha 能够自主观察市场、分析主线、输出结构化诊断与交易建议，形成**观察 → 思考 → 校验 → 进化**的持续优化闭环。
 
 欢迎通过 [Issue](https://github.com/Shadowell/Alpha/issues/new/choose) / [PR](https://github.com/Shadowell/Alpha/pulls) 参与贡献，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -75,32 +75,28 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 │  │             │    │  NoticeService        公告抓取+双引擎打分     │  │
 │  └─────────────┘    │  FunnelService        三池漏斗状态管理       │  │
 │                     │  PaperTradingService   模拟交易引擎           │  │
-│  ┌─────────────┐    │  KronosPredictService  K线预测推理           │  │
-│  │  存储层      │    │  HotStockAIService     热门股智能分析        │  │
-│  │             │    │  HermesRuntime         Agent调度+LLM推理     │  │
-│  │  PostgreSQL │◀──▶│  HermesMemory          任务/监控记忆持久化  │  │
-│  │  16 (4Schema│    │  JobStore/Manager      长任务队列与进度       │  │
-│  │  market /   │    │  LimitBoard/AltSent    打板数据与另类情绪     │  │
+│  ┌─────────────┐    │  HotStockAIService     热门股智能分析        │  │
+│  │  存储层      │    │  HermesRuntime         Agent调度+LLM推理     │  │
+│  │             │    │  HermesMemory          任务/监控记忆持久化  │  │
+│  │  PostgreSQL │◀──▶│  JobStore/Manager      长任务队列与进度       │  │
+│  │  16 (4Schema│    │  LimitBoard/AltSent    打板数据与另类情绪     │  │
+│  │  market /   │    │                                             │  │
 │  │  funnel /   │    │                                             │  │
 │  │  jobs / alt)│    │                                             │  │
 │  └─────────────┘    └───────────────┬─────────────────────────────┘  │
 │                                     │                                │
 │  ┌─────────────┐    ┌───────────────▼─────────────────────────────┐  │
-│  │  Kronos     │    │               接口层                         │  │
-│  │  (102.3M)   │    │                                             │  │
-│  │  K线基础    │◀──▶│  FastAPI REST API（105 条路由，领域 Router）   │  │
-│  │  模型       │    │  /api/health + /api/metrics + 请求 ID        │  │
-│  └─────────────┘    │  WS /ws/realtime · MCP Server (16 tools)     │  │
-│                     │                                             │  │
-│  ┌─────────────┐    └───────────────┬─────────────────────────────┘  │
-│  │  Hermes     │                    │                                │
-│  │  Agent      │◀──MCP协议──────────┘                                │
-│  │  (LLM)      │                                                     │
-│  └─────────────┘    ┌─────────────────────────────────────────────┐  │
+│  │  Hermes     │    │               接口层                         │  │
+│  │  Agent      │◀──▶│  FastAPI REST API（99 条路由，领域 Router）    │  │
+│  │  (LLM / MCP)│    │  /api/health + /api/metrics + 请求 ID        │  │
+│  └─────────────┘    │  WS /ws/realtime · MCP Server (15 tools)     │  │
+│                     └───────────────┬─────────────────────────────┘  │
+│                                     │                                │
+│                     ┌───────────────▼─────────────────────────────┐  │
 │                     │               前端层                         │  │
 │  ┌─────────────┐    │                                             │  │
 │  │  飞书通知    │◀───│  原生HTML/CSS/JS + ECharts 5                 │  │
-│  │  Webhook    │    │  8 Tab 单页应用 · Glassmorphism 暗色主题      │  │
+│  │  Webhook    │    │  7 Tab 单页应用 · Glassmorphism 暗色主题      │  │
 │  └─────────────┘    │  10s 实时轮询 + WebSocket 双通道推送          │  │
 │                     └─────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘
@@ -108,17 +104,16 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 
 ### 后台调度引擎
 
-系统启动后由服务容器统一管理 7 个后台循环和 1 个启动回填任务（`/api/health` 会逐项检查其存活状态）：
+系统启动后由服务容器统一管理 6 个后台循环和 1 个启动回填任务（`/api/health` 会逐项检查其存活状态）：
 
 | 循环 | 频率 | 职责 |
 |------|------|------|
 | **启动回填** | 一次性 | 补齐缺失的股票名称并刷新本地 symbol name cache |
-| **Ticker Loop** | 60s | 调用 `FunnelService.tick()` 刷新漏斗评分，变更时 WebSocket 广播快照 |
+| **Ticker Loop** | 60s | 调用 `FunnelService.tick()` 无锁刷新热门股/概念与漏斗评分，变更时 WebSocket 广播快照 |
 | **K线同步 Loop** | 每日 15:20 / 20:00 | 自动检测是否需要同步，仅补最新交易日缺口；每日 20 点后执行 `pg_dump -Fc` 热备（保留最近 7 份） |
 | **分钟线 Loop** | 60s | 基于交易日历（识别法定节假日）仅在开盘时段为买入池标的同步 1 分钟 K 线，非交易时段空转 |
 | **Hermes 调度 Loop** | 300s | 仅交易日执行：15:30 盘后复盘 · 21:00 公告复盘 |
 | **智能监控 Loop** | 30s | 仅交易日盘中按配置间隔（5~30min）执行 LLM 监控 tick，结果 WebSocket 推送 |
-| **预测选股 Loop** | 300s 检查 | 仅交易日 16:15 自动触发预测选股扫描，同日只跑一次 |
 | **热门智能 Loop** | 60s 检查 / 5min 执行 | 检查热门股票智能分析是否过期，按配置自动刷新 Top20 个股，并对前排标的触发 TradingAgents 多代理讨论 |
 
 ---
@@ -133,7 +128,7 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 
 - **市场情绪面板**：上涨概念占比、龙头股涨幅、市场情绪等级（偏强/中性/偏弱）
 - **热门概念 Top10**：按热度排序，展示涨停/上涨/下跌家数、领涨个股、漏斗入选数
-- **热门个股 Top30**：展示最新价、当日涨幅和 10 日累计涨幅，点击可弹出 K 线 + Kronos 预测叠加图
+- **热门个股 Top30**：展示最新价、当日涨幅和 10 日累计涨幅，点击可查看 30 日历史日 K（自动合并当日实时柱）+ 成交量图；外部实时源不可用时自动降级本地 PostgreSQL 最新交易日榜单
 - **实时双通道**：10s 轮询 + WebSocket 服务端主动推送
 
 ### 2. 数据中心
@@ -166,7 +161,9 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 | 分钟线 | Tushare `rt_min` | Tushare `realtime_quote` 单点兜底 | PostgreSQL `market.kline_minute`：仅买入池，1 分钟 bar |
 | 实时行情 | 东方财富 spot | 业务层既有降级路径 | Pandas DataFrame 中文列名；FastAPI 对外返回 JSON |
 
-Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.amount` 以“千元”为单位，写入 Alpha 前乘以 1000，统一为人民币“元”。`daily_basic.total_mv/circ_mv` 与资金流字段以“万元”为单位，写入前乘以 10000。`rt_min` 直接返回股数与人民币。策略产物仍按各模块使用 CSV / JSON，Kronos 输入使用英文 OHLCVA DataFrame。
+Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.amount` 以“千元”为单位，写入 Alpha 前乘以 1000，统一为人民币“元”。`daily_basic.total_mv/circ_mv` 与资金流字段以“万元”为单位，写入前乘以 10000。`rt_min` 直接返回股数与人民币。策略产物仍按各模块使用 CSV / JSON。
+
+> **国内行情直连（NO_PROXY）**：`start.sh` 与 `AkshareDataProvider` 默认启用 `ALPHA_MARKET_NO_PROXY=1`，自动将东财/新浪/同花顺/Tushare/腾讯国内行情域名合并到进程 `NO_PROXY`/`no_proxy` 直连，同时完整保留 `HTTP_PROXY`/`HTTPS_PROXY` 供外网 LLM API 使用；当连接/代理故障连续触发阈值时自动熔断并快速降级本地 PostgreSQL 快照。
 
 ### 3. 策略选股
 
@@ -186,11 +183,11 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
   - **规则采用 AND 组合**：所有启用规则全部命中才入选；合成分数 = 匹配率 + 量能/振幅等连续指标加权
   - **一键扫描全 A 股**：约 30 秒扫完 5000 只，结果快照按策略持久化到 PostgreSQL `funnel.kv_store`；重启后仍可读取，并返回 `stale` / `latest_data_date` 以标识数据已落后最新 K 线日期
   - **一键 180 天回测**：复用 `BacktestLab.run_custom_strategy`，返回信号数 / 胜率 / 累计收益 / 最大回撤
-  - **点击命中卡片**：直接弹出 Kronos 预测 modal（无跳转 / 无刷新 / 无 `window.open`）
+  - **点击命中卡片**：直接弹出 30 日 K 线详情弹窗（无跳转 / 无刷新 / 无 `window.open`）
   - **布局重排**：策略中心放在策略页上半区；扫描命中结果并入第一个“复合候选池”，下半区继续展示三池
   - 旧 `/api/strategy/quiet-breakout` 端点保留兼容，供 Hermes Agent 工具链和回归用例复用
 - **概念筛选**：按板块过滤候选池，聚焦特定赛道
-- **右侧面板**：点击个股展示 30 日 K 线 + Kronos 预测叠加
+- **右侧面板**：点击个股展示 30 日历史日 K（自动合并当日实时行情）+ 均线与成交量
 
 ### 4. 公告选股
 
@@ -203,23 +200,23 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 - **LLM 打分**（可选）：大模型深度理解公告内容，覆盖规则分数
 - **关键词标签**：业绩预增 · 高额分红 · 股份回购 · 重大合同 · 资产重组 · 融资获批 · 产品突破
 - **三池管理**：≥ 80 入买入池，≥ 65 入重点池，其余候选
-- **右侧 K 线**：嵌入 30 日 K 线 + Kronos 预测
+- **右侧 K 线**：嵌入 30 日历史日 K + 当日实时行情与成交量
 
 ### 5. 热门股票智能分析
 
 > 以实时热门股 Top20 为输入，逐股打分并拆成三池，专门服务情绪龙头和高热度主线。
 
 - **实时输入**：直接复用 `/api/market/hot-stocks` 的实时热门股接口，默认取前 20
-- **逐股分析**：结合热度排名、当日涨幅、趋势位置、20 日量额比和 `Kronos` 三日预测
+- **逐股分析**：结合热度排名、当日涨幅、趋势位置与 20 日量额比进行四维基础打分
 - **深度讨论**：对命中的热门股调用 [TradingAgents](https://github.com/Shadowell/TradingAgents) 项目，通过 `DeepSeek API` 产出多代理讨论结论，再映射为加减分
 - **命令行调用方式**：Alpha 通过 `uv run python -m cli.main analyze --ticker ... --date ... --provider deepseek --quick-model deepseek-chat --deep-model deepseek-reasoner` 调用 `TradingAgents`，不再直接 import 图对象
 - **解释性评分**：每只股票都输出分数组成、风险扣分、标签和一段摘要分析
 - **数据新鲜度防线**：评分禁止实时价与陈旧 K 线混算——K 线恰好缺决策当日且实时价昨收口径可对账（偏差 ≤2%）时追加当日实时 bar 统一计算均线/振幅；落后超过容忍交易日窗口或对账失败的标的整只跳过并计入 `meta.skipped_stale`；快照暴露 `meta.realtime_trade_date` / `meta.kline_max_date` / `meta.stale_kline_count`，逐股暴露 `kline_max_date` / `stale_kline` / `realtime_bar_appended` / `amount_base_date`
 - **候选池评价**：`TradingAgents` 返回结果会落到第一池候选池展示，并明确给出 `买入 / 卖出 / 观望` 评价
-- **三池拆分**：默认阈值 `8 / 11.5 / 14.5` 分，对应候选 / 重点关注 / 买入候选；当本次运行完全没有 Kronos 预测分量（未加载 / 未启用 / 全部预测失败）时自动改用「排名分位数（买入 top 10%、重点 top 30%，候选阈值为下限）」的降级分层，`meta.prediction_enabled` / `prediction_available` / `pred_missing_count` / `pool_tier_mode` 标明分层模式与原因，不再静默空池
+- **三池拆分**：默认阈值 `6.5 / 9.0 / 11.0` 分，对应候选 / 重点关注 / 买入候选（基于四维基础分分布校准）
 - **手动迁池与同日保留**：候选池卡片复用普通候选池样式，迁池与策略池/公告池共用逐级晋升与买入池容量限制（`max_buy_pool_size`）；同日 5 分钟自动刷新会保留用户当日手动迁池结果（超买入池上限时自动降回重点池），讨论缓存自动按 7 天窗口与 200 条上限裁剪
-- **自动刷新**：默认每 5 分钟自动扫描一次；为保证站点响应，后台自动任务走轻量模式（缩小样本并跳过 `TradingAgents` / `Kronos`），页面手动触发仍执行完整分析
-- **点击个股**：直接弹出历史 K 线 + `Kronos` 三日预测详情
+- **自动刷新**：默认每 5 分钟自动扫描一次；为保证站点响应，后台自动任务走轻量模式（缩小样本并跳过 `TradingAgents`），页面手动触发仍执行完整分析
+- **点击个股**：直接弹出 30 日历史 K 线 + 当日实时行情详情弹窗
 
 ### 6. 智能监控 / 进化
 
@@ -231,7 +228,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
   - 可配置间隔（5/10/15/30 分钟），盘中定时 LLM 分析市场主线
   - 消息按主线分框展示（如"医药链共振"、"电力设备链"），含确信度等级
   - 每条主线下列出关注个股及操作建议
-  - 个股标签支持悬停 K 线预览（含 Kronos 预测）
+  - 个股标签支持悬停 30 日 K 线预览（自动合并当日实时行情）
   - 支持手动触发和编辑系统提示词
 - **运行记录**：
   - 监控页直接展示最近任务执行结果和状态
@@ -251,20 +248,6 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 - **实时价格**：下单 / 持仓刷新均走东财 spot（失败自动降级新浪 spot），响应字段附带 `price_source`（`em_live` / `db_fallback` / `stale_cache`）
 - **读取降级**：持仓 / 汇总接口优先返回本地模拟盘记录，实时行情超时只影响价格刷新，不阻塞历史持仓和成交记录展示
 - **自动刷新**：盘中 30s 轮询，盘后 10min 轮询；页面隐藏时暂停、回到前台自动恢复
-
-### 9. K 线 + Kronos 预测（重点展示）
-
-> **AI 预测与历史 K 线深度融合**，一眼识别未来 3 日走势预判。
-
-![K线预测](docs/screenshots/07-predict.png)
-
-- **统一展示窗口**：全站 K 线（大盘/策略/公告/预测/Hermes 监控悬停）均展示最近 **30 根历史 K 线 + 3 根 Kronos 预测**，前端通过 `_sliceMergedForDisplay` 在渲染前截断；Kronos 模型推理仍使用 180 天历史作为输入，不影响预测质量
-- **醒目预测区标识**：图表右侧预测段落顶部以**黄底黑字"预 测"**标签带（800 字重 + 黄色辉光）悬浮标注，远距离可辨
-- **黄色虚线框圈定**：预测区整体以 `rgba(250,204,21,.14)` 淡黄底色 + 0.75 alpha 虚线边框圈出，与历史 K 线段清晰分界
-- **分界竖线**：预测起点处绘制 1.5px 黄色虚线，标识"当前 / 未来"时间分割点
-- **信息栏联动**：图表标题旁实时显示「`预测3日 X%` · `实际 X%`」，方便比对 Kronos 预判与真实走势
-- **预测 vs 实际叠加**：预测日期真实走出后，系统自动在同一根 K 线位置叠加"实际"蜡烛（legend 可切换），盘中实时偏差一目了然
-- **多处一致**：策略选股 / 公告选股 / 大盘热门股弹窗 / Hermes 监控悬停浮窗等所有图表统一使用该 UI 规范
 
 ---
 
@@ -295,22 +278,20 @@ Hermes Agent 支持两种运行模式，自动探测并切换：
 
 1. 热门概念 Top10 + 热门个股 → 板块动向
 2. 漏斗池所有个股的评分和实时行情 → 持仓视角
-3. 买入/重点池个股的 **Kronos 预测**（未来 3 日 OHLC）→ AI 走势预判
-4. 公告漏斗关键词和入池个股 → 事件驱动信号
-5. K 线缓存健康状态 → 数据完备性确认
+3. 公告漏斗关键词和入池个股 → 事件驱动信号
+4. K 线缓存健康状态 → 数据完备性确认
 
 采集数据 + 系统提示词 → LLM → 结构化市场主线分析 → WebSocket 推送前端。
 
 ### MCP 工具集
 
-Alpha MCP Server（`mcp_server.py`）通过 stdio 协议暴露 16 个工具，确保 Agent **只能基于真实数据分析，禁止编造**：
+Alpha MCP Server（`mcp_server.py`）通过 stdio 协议暴露 15 个工具，确保 Agent **只能基于真实数据分析，禁止编造**：
 
 | 类别 | 工具 | 说明 |
 |------|------|------|
 | **漏斗** | `get_funnel_snapshot` · `get_strategy_profile` | 三池状态 + 策略参数快照 |
 | **行情** | `get_hot_concepts` · `get_hot_stocks` · `get_stock_detail` · `get_stock_realtime` | 概念/个股/详情/实时 |
 | **K 线** | `get_kline` · `get_kline_sync_status` · `get_kline_cache_stats` | 历史 K 线 + 数据健康 |
-| **预测** | `predict_kronos` | 调用 Kronos 模型预测并格式化摘要 |
 | **公告** | `get_notice_funnel` · `get_notice_keywords` · `get_notice_detail` | 公告筛选数据 |
 | **执行** | `get_agent_status` · `list_agent_tasks` · `trigger_notice_screen` | 查询 Agent 状态 / 最近任务 / 主动触发公告筛选 |
 
@@ -345,81 +326,6 @@ Alpha MCP Server（`mcp_server.py`）通过 stdio 协议暴露 16 个工具，�
    │          └──────────▶ 反馈到 ① ─────────────┘
    │
    └────────────────────────────────────────────┘
-```
-
----
-
-## Kronos 金融预测模型
-
-### 关于 Kronos
-
-[Kronos](https://huggingface.co/NeoQuasar/Kronos-base) 是首个开源的金融 K 线基础模型（Foundation Model），由清华大学团队发布（[论文](https://arxiv.org/abs/2508.02739)），在全球 45 个交易所超过 120 亿条 K 线数据上预训练。它将连续的 OHLCV 金融数据视为一种"语言"，通过专用 Tokenizer 将 K 线量化为离散 token 序列，再用自回归 Transformer 学习时间序列的深层模式。
-
-```
-历史 K 线 ──Tokenizer──▶ 离散 token 序列 ──Transformer 自回归──▶ 未来 token ──Decoder──▶ 预测 K 线
-  (OHLCV)    (量化编码)      (上下文建模)           (逐步生成)    (反量化)     (OHLC)
-```
-
-### 在 Alpha 中的全链路集成
-
-Kronos 不是孤立的预测接口，而是**深度嵌入系统每个环节**：
-
-| 场景 | 触发方式 | 说明 |
-|------|---------|------|
-| **策略选股右侧面板** | 点击个股卡片 | 30 日历史 K 线 + 未来 3 日预测叠加 |
-| **公告选股右侧面板** | 点击公告个股 | 事件驱动选股 + AI 走势叠加判断 |
-| **大盘热门个股弹窗** | 点击热门个股 | K 线 + Kronos 预测 + 实时行情对比 |
-| **监控消息悬停浮窗** | Hover 个股标签 | 轻量级 K 线 + 3 日预测及涨跌预判 |
-| **Hermes Agent** | MCP `predict_kronos` | Agent 监控 tick 时获取关注池股票的 AI 走势预判 |
-| **预测 vs 实际** | 盘中自动叠加 | 预测 K 线区间叠加实时数据，直观验证准确度 |
-
-预测 K 线在图表中以**黄色半透明虚线框**展示，与历史 K 线无缝衔接。预测区顶部有醒目的**黄底黑字"预 测"标签带**（800 字重 + 黄色辉光），分界处绘制黄色虚线，标题栏同步显示"预测3日 X% · 实际 X%"。完整 UI 效果见 [界面预览 · K 线 + Kronos 预测](#7-k-线--kronos-预测重点展示)。
-
-### 集成架构
-
-```
-用户点击 / Hermes Agent MCP 调用 / 监控 tick 数据采集
-       │
-       ▼
-GET /api/predict/{symbol}/kronos?lookback=30&horizon=3
-       │
-       ▼
-KronosPredictService
-  ├── asyncio.Lock 串行推理（避免 GPU 竞争）
-  ├── 惰性加载模型（首次请求时从 HuggingFace 下载）
-  ├── 设备自适应（CUDA → MPS → CPU）
-  ├── K 线缓存读取历史 OHLCV
-  ├── AkShare 交易日历推算未来交易日
-  ├── Tokenizer → Transformer 自回归 → Decoder
-  └── 返回 history_kline + predicted_kline + merged_kline
-       │
-       ▼
-前端 ECharts（历史实线 + 预测黄色虚线框 + 盘中实时对比线）
-```
-
-### 模型系列
-
-| 模型 | 参数量 | 上下文 | HuggingFace |
-|------|--------|--------|-------------|
-| Kronos-mini | 4.1M | 2048 | [NeoQuasar/Kronos-mini](https://huggingface.co/NeoQuasar/Kronos-mini) |
-| Kronos-small | 24.7M | 512 | [NeoQuasar/Kronos-small](https://huggingface.co/NeoQuasar/Kronos-small) |
-| **Kronos-base** | **102.3M** | **512** | [NeoQuasar/Kronos-base](https://huggingface.co/NeoQuasar/Kronos-base) |
-| Kronos-large | 499.2M | 512 | 尚未公开 |
-
-Alpha 默认使用 **Kronos-base**（102.3M），推理参数：T=1.0, top_p=0.9, sample_count=100。
-
-### Benchmark（Apple M4 Pro, MPS）
-
-| 模型 | SC=1 | SC=20 | SC=100 |
-|------|------|-------|--------|
-| **Kronos-mini** (4.1M) | **0.15s** | 0.80s | 0.65s |
-| **Kronos-small** (24.7M) | 0.18s | 0.59s | 0.71s |
-| **Kronos-base** (102.3M) | 0.27s | 0.76s | 1.34s |
-
-推荐：快速预览 → mini+SC1 · 日常使用 → base+SC20 · 高精度 → base+SC100
-
-```bash
-python -m tests.benchmark_kronos  # 复现测试
 ```
 
 ---
@@ -478,7 +384,6 @@ python -m tests.benchmark_kronos  # 复现测试
 
 | 场景 | 触发 | 卡片样式 |
 |------|------|---------|
-| **预测选股 Top 10** | 预测选股任务完成 | 🟣 紫色 · 板块×股票扫描数 · Top 10 个股列表（含预测高/收 % + 板块）|
 | **周报** | 周五 15:30 或手动触发 | 🔵 靛蓝 · 标题 + 市场/系统概述 + 热门概念 + 下周关注清单 + 风险提示 |
 
 K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在通知函数源头直接跳过，不再推送飞书，避免盘后补缺任务产生过多通知。
@@ -492,13 +397,12 @@ K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在�
 | 层级 | 技术 |
 |------|------|
 | **后端** | Python 3.11+ · FastAPI · Uvicorn · asyncio |
-| **预测模型** | [Kronos-base](https://huggingface.co/NeoQuasar/Kronos-base) 102.3M · PyTorch · HuggingFace Hub |
-| **策略建模** | FirstLimit Alpha · LightGBM · scikit-learn · GRU |
+| **策略建模** | FirstLimit Alpha · LightGBM · scikit-learn · GRU（可选 PyTorch 序列训练） |
 | **智能体** | Hermes Agent（CLI `hermes chat -q` / HTTP API）· MCP 协议 · OpenAI 兼容 LLM |
-| **数据源** | Tushare Pro（股票主数据 / 交易日历 / 日线 / 估值 / 涨跌停 / 复权 / 资金流 / 北向 / 指数 / 分钟线）· 东财 async HTTP（实时行情与降级 K 线）· 新浪（交易日历降级）· AkShare / 同花顺（公告、概念等业务路径） |
+| **数据源** | Tushare Pro（股票主数据 / 交易日历 / 日线 / 估值 / 涨跌停 / 复权 / 资金流 / 北向 / 指数 / 分钟线）· 东财 async HTTP（实时行情与降级 K 线）· 新浪（交易日历降级）· AkShare / 同花顺（公告、概念等业务路径）；国内行情默认 `NO_PROXY` 直连 |
 | **存储** | PostgreSQL 16（`psycopg3` + `psycopg-pool`），4 个业务 Schema 共 32 张表：`market`（19 表：K 线、增强数据与打板/情绪表）+ `funnel`（10 表：漏斗/公告/持仓/费用配置/Agent 记忆）+ `jobs`（1 表：长任务状态）+ `alt`（2 表：另类情绪因子）；支持启动版本化迁移（`schema_migrations`）、连接池平滑关闭与每日 20 点 `pg_dump -Fc` 热备 |
 | **前端** | 原生 HTML/CSS/JS（无构建 classic modules）· ECharts 5 · CSP · Glassmorphism 暗色主题 · WebSocket 实时推送 |
-| **通知** | 飞书 Webhook **交互式卡片**（K 线同步 / 预测选股 / 周报） |
+| **通知** | 飞书 Webhook **交互式卡片**（周报） |
 
 ## 项目结构
 
@@ -511,10 +415,10 @@ Alpha/
 │   ├── logging_config.py              # 结构化文本/JSON 日志与 request ID
 │   ├── config.py                      # StrategyConfig 盘中评分/迁池参数（19 项）
 │   ├── models.py                      # Pydantic 请求/响应与写接口边界
-│   ├── mcp_server.py                  # Alpha MCP Server（16 个工具 → Hermes Agent）
+│   ├── mcp_server.py                  # Alpha MCP Server（15 个工具 → Hermes Agent）
 │   ├── routers/
 │   │   ├── market.py                  # 漏斗、热点概念/个股、个股详情、实时行情、交易时段、入池/移出
-│   │   ├── predict.py                 # Kronos 预测、预测选股、热门股票 AI
+│   │   ├── predict.py                 # 热门股票智能分析 API 路由
 │   │   ├── strategy.py                # 规则目录、自定义策略、扫描、回测
 │   │   ├── notice.py                  # 公告漏斗、关键词、筛选与迁池
 │   │   ├── agent.py                   # Hermes Agent、监控配置/消息/触发
@@ -535,13 +439,10 @@ Alpha/
 │       ├── limit_up_backtest.py       # 打板可成交性与容量约束回测引擎
 │       ├── alt_sentiment/             # 另类情绪因子采集、归一化、存储（PG alt Schema）与报告
 │       ├── market_session.py          # 交易日历与 A 股盘中/休市/节假日会话解析
-│       ├── kronos_predict_service.py  # Kronos 预测（惰性加载·TTL/LRU 缓存·可配置采样·专用推理池）
-│       ├── kronos_model/              # Kronos 模型实现（Tokenizer + Transformer）
 │       ├── hermes_runtime.py          # Agent 调度（双模式·熔断·定时任务·监控tick）
 │       ├── hermes_memory.py           # Agent PostgreSQL 持久化（funnel Schema）
-│       ├── funnel_service.py          # 三池漏斗核心（状态管理·tick·迁池）
-│       ├── predict_funnel_service.py  # 预测选股（概念板块×Kronos；东财重试+同花顺降级）
-│       ├── hot_stock_ai_service.py    # 热门股智能分析（Top20·基础评分·TradingAgents讨论·三池拆分·K线新鲜度校验/降级分层）
+│       ├── funnel_service.py          # 三池漏斗核心（无锁 single-flight 行情刷新·状态管理·tick·迁池）
+│       ├── hot_stock_ai_service.py    # 热门股智能分析（Top20·四维基础评分·TradingAgents讨论·三池拆分·K线新鲜度校验）
 │       ├── trading_day_utils.py       # ★ 交易日窗口计算（K线新鲜度判定；日历缺失回退工作日近似）
 │       ├── pool_transition.py         # ★ 策略池/公告池共享手动迁池层级校验（逐级晋升·统一4xx文案）
 │       ├── tradingagents_adapter.py   # TradingAgents 适配层（A股代码映射 / 讨论结果抽取）
@@ -557,8 +458,8 @@ Alpha/
 │       ├── kline_store.py             # K 线 + 增强数据 PostgreSQL 存储（market Schema）
 │       ├── market_data_client.py      # 东财/新浪 async HTTP 客户端（硬超时·有限重试）
 │       ├── tushare_market_data_client.py # Tushare 主源 + 显式东财/新浪降级与格式规范化
-│       ├── data_provider.py           # 多数据源适配（同花顺/新浪/AkShare）
-│       ├── blocking_io.py             # 外部阻塞调用统一超时、熔断、独立线程池与降级计数
+│       ├── data_provider.py           # 多数据源适配（国内行情 NO_PROXY 直连·同花顺/新浪/AkShare·PG 热门股降级）
+│       ├── blocking_io.py             # 外部阻塞调用统一超时、网络/代理故障熔断、独立线程池与降级计数
 │       ├── job_store.py               # 通用任务 PostgreSQL 持久化（jobs Schema）
 │       ├── jobs.py                    # 任务提交、去重、进度、超时与重启恢复
 │       ├── observability.py           # 请求/任务/外部降级内存指标与 PostgreSQL 健康探活
@@ -572,14 +473,13 @@ Alpha/
 │       ├── time_utils.py              # 交易日/时段/CST aware 时间工具
 │       └── feishu_notify.py           # 飞书 Webhook（交互式卡片 + CardBuilder 构建器）
 ├── app/static/
-│   ├── index.html                     # 8 Tab 单页应用（CSP + 模块化脚本）
+│   ├── index.html                     # 7 Tab 单页应用（CSP + 模块化脚本）
 │   ├── app.js                         # 启动入口（实际渲染逻辑拆分至 js/）
 │   ├── js/                            # security/core/api/polling/render 等 22 个前端模块
 │   └── styles.css                     # Glassmorphism 暗色主题
 ├── docs/screenshots/                  # 界面截图
 ├── tests/
-│   ├── e2e/                           # Playwright：UI、前端模块与安全回归
-│   └── benchmark_kronos.py            # Kronos 性能 benchmark
+│   └── e2e/                           # Playwright：UI、前端模块与安全回归
 ├── data/                              # pg_dump 热备与策略产物目录（运行时生成，Git 忽略）
 ├── scripts/
 │   ├── migrate_sqlite_to_pg.py        # 历史 SQLite 4 库 → PostgreSQL 16 高速 COPY 迁移与三层校验工具
@@ -613,7 +513,7 @@ Alpha/
 ├── Dockerfile                         # 非 root 容器镜像（entrypoint + gosu + postgresql-client）
 ├── docker-compose.yml                 # 一键部署（alpha + postgres:16-alpine 内网通信 + healthcheck）
 ├── .dockerignore                      # 镜像构建排除（.git/data/logs/tests 等）
-└── requirements.txt                   # 分档依赖（基础/Kronos/MCP/训练）
+└── requirements.txt                   # 分档依赖（基础/MCP/训练）
 ```
 
 ## 快速开始
@@ -621,7 +521,7 @@ Alpha/
 ### 安装依赖
 
 ```bash
-# 完整安装：基础 API / 数据源 + Kronos + MCP + 训练后端
+# 完整安装：基础 API / 数据源 + MCP + 训练后端
 pip3 install -r requirements.txt
 ```
 
@@ -629,13 +529,12 @@ pip3 install -r requirements.txt
 
 | 安装档位 | 命令 | 用途 |
 |----------|------|------|
-| 基础运行 | `pip3 install -r requirements-base.txt` | FastAPI、行情数据、策略与本地缓存；Kronos / MCP 保持惰性可选 |
-| Kronos | `pip3 install -r requirements-base.txt -r requirements-kronos.txt` | 增加 Torch、Hugging Face 与 Kronos 推理能力 |
+| 基础运行 | `pip3 install -r requirements-base.txt` | FastAPI、行情数据、策略与本地缓存；MCP / 训练后端保持惰性可选 |
 | MCP | `pip3 install -r requirements-base.txt -r requirements-mcp.txt` | 增加独立 MCP Server |
 | 策略训练 | `pip3 install -r requirements-base.txt -r requirements-training.txt` | 增加 FirstLimit Alpha 首选的 LightGBM 训练后端；未安装时自动使用 RandomForest |
 | 完整功能 | `pip3 install -r requirements.txt` | 安装上述全部能力 |
 
-CI 使用 `requirements-ci.txt` 执行基础单元/API 回归；只有模型代码或模型依赖变化时，才运行独立的 Kronos 导入与 Torch 序列训练测试。模型权重仍在第一次真实预测时按需下载，不进入仓库或 CI 缓存。
+CI 使用 `requirements-ci.txt` 执行基础单元/API 回归；只有 FirstLimit Alpha 时序模型代码或依赖变化时，才运行独立的 CPU Torch 序列训练测试。
 
 ### 启动服务
 
@@ -649,18 +548,17 @@ CI 使用 `requirements-ci.txt` 执行基础单元/API 回归；只有模型代�
 
 ```bash
 cp .env.example .env    # 按需填入 POSTGRES_PASSWORD / Token / LLM 配置（其余可留空）
-docker compose up -d    # 启动 postgres:16-alpine + 构建并启动 alpha（CPU 版 Torch）
+docker compose up -d    # 启动 postgres:16-alpine + 构建并启动轻量 alpha 镜像
 docker compose logs -f  # 查看启动日志
 ```
 
-访问 http://127.0.0.1:18888。默认仅映射 `alpha` 的本机回环端口 `127.0.0.1:18888`；`alpha-postgres` 容器**不映射宿主机 5432 端口**（避免与本机或服务器原生 PostgreSQL 冲突），应用与数据库仅通过 Docker Compose 内网 `postgres:5432` 通信（亦可在 `.env` 中配置 `DATABASE_URL` 指向外部 PostgreSQL 实例）。Kronos 权重首次预测时自动下载到 `alpha_hf_cache` 卷。
+访问 http://127.0.0.1:18888。默认仅映射 `alpha` 的本机回环端口 `127.0.0.1:18888`；`alpha-postgres` 容器**不映射宿主机 5432 端口**（避免与本机或服务器原生 PostgreSQL 冲突），应用与数据库仅通过 Docker Compose 内网 `postgres:5432` 通信（亦可在 `.env` 中配置 `DATABASE_URL` 指向外部 PostgreSQL 实例）。
 
 **数据卷与 PostgreSQL 4 Schema 说明**：
 - `alpha_pg_data`：持久化 PostgreSQL 16 主数据，应用启动时由 `app/services/pg_migrations.py` 自动完成 4 个业务 Schema 共 32 张表的版本化迁移（`market` 19 表、`funnel` 10 表、`jobs` 1 表、`alt` 2 表）；
-- `alpha_data`：挂载至 `/app/data`，存放模型产物、每日 `pg_dump -Fc` 热备（`/app/data/backups/alpha-*.dump`）以及历史 SQLite 只读迁移源；
-- `alpha_hf_cache`：持久化 HuggingFace / Kronos 模型权重缓存。
+- `alpha_data`：挂载至 `/app/data`，存放模型产物、每日 `pg_dump -Fc` 热备（`/app/data/backups/alpha-*.dump`）以及历史 SQLite 只读迁移源。
 
-**自动热备与健康检查**：每天 20 点后自动通过 `pg_dump -Fc --no-owner --no-acl` 执行 PostgreSQL 热备到 `<ALPHA_DATA_DIR>/backups/`（默认 `data/backups/alpha-YYYYMMDD-HHMMSS.dump`），保留最近 7 份，DSN 密码通过 `PGPASSWORD` 传递避免暴露在进程命令行中。容器健康检查与部署探针均使用 `/api/health`，同时检查 PostgreSQL 连通性（返回脱敏 DSN 与延迟）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度与任务队列状态。
+**自动热备与健康检查**：每天 20 点后自动通过 `pg_dump -Fc --no-owner --no-acl` 执行 PostgreSQL 热备到 `<ALPHA_DATA_DIR>/backups/`（默认 `data/backups/alpha-YYYYMMDD-HHMMSS.dump`），保留最近 7 份，DSN 密码通过 `PGPASSWORD` 传递避免暴露在进程命令行中。容器健康检查与部署探针均使用 `/api/health`，同时检查 PostgreSQL 连通性（返回脱敏 DSN 与延迟）、6 个后台循环（含 `minute_sync_task` 分钟线同步）、K 线新鲜度与任务队列状态。
 
 **历史 SQLite 数据迁移（从旧版本升级）**：仓库提供一次性高速迁移工具 `scripts/migrate_sqlite_to_pg.py`（只读打开历史 4 个 `.db` 文件，不改动原件，经 `COPY ... FROM STDIN` 批量导入并重置自增序列，内置 32 表行数、`kline_daily` 按年聚合与核心状态小表逐行三层强校验）：
 
@@ -682,9 +580,8 @@ docker compose run --rm alpha \
 | 全空 | 三池漏斗选股、K线缓存同步、数据中心、模拟盘、Web UI | LLM 公告打分、Hermes 复盘与监控、Tushare 兜底源 |
 | + Ollama（本地免费） | 公告 LLM 打分、Hermes 复盘/监控（降级模式） | — |
 | + Tushare Token | 日线主源 + 日频增强、资金流、北向、基准指数、买入池分钟线 | — |
-| + Kronos（首次预测自动下载权重） | 预测选股、单股 K 线预测 | — |
 
-首次使用建议：打开「数据中心」Tab，空库时会出现**一键初始化**引导卡；初始化完成前，「策略选股」「预测选股」页会显示去初始化的引导横幅。
+首次使用建议：打开「数据中心」Tab，空库时会出现**一键初始化**引导卡；初始化完成前，「策略选股」页会显示去初始化的引导横幅。
 
 ### 环境变量
 
@@ -723,11 +620,10 @@ docker compose run --rm alpha \
 | `ALPHA_LOG_FORMAT` | `text` | `text` 或 `json`；JSON 包含 request_id、task、symbol、duration_ms |
 | `ALPHA_EXTERNAL_TIMEOUT_SECONDS` | `12` | AkShare/Tushare 等外部阻塞调用默认超时；实时快照上限 8s |
 | `ALPHA_EXTERNAL_MAX_WORKERS` | `8` | 外部数据源专用有界线程池 worker 数 |
-| `ALPHA_EXTERNAL_BREAKER_THRESHOLD` | `3` | 连续失败达到阈值后打开对应数据源熔断 |
+| `ALPHA_EXTERNAL_BREAKER_THRESHOLD` | `3` | 连续超时或代理/连接类网络故障达到阈值后打开对应数据源熔断 |
 | `ALPHA_EXTERNAL_BREAKER_COOLDOWN_SECONDS` | `60` | 熔断冷却时间 |
-| `KRONOS_SAMPLE_COUNT` | CPU 50 / GPU 100 | Kronos 推理采样次数；CPU 环境可下调以降低延迟 |
-| `KRONOS_CACHE_TTL_SECONDS` | `900` | Kronos 预测结果缓存有效期 |
-| `KRONOS_CACHE_MAX_ENTRIES` | `128` | Kronos 预测结果 LRU 最大条目数 |
+| `ALPHA_MARKET_NO_PROXY` | `1` | 国内行情域名（东财/同花顺/新浪/Tushare/腾讯）默认追加到 `NO_PROXY`/`no_proxy` 直连，避免被本机外网代理阻断，同时保留外网 LLM API 代理 |
+| `ALPHA_FOREGROUND_REFRESH_TIMEOUT_SECONDS` | `4` | 热门概念/热门个股前台单飞刷新的紧凑超时预算；超时立即降级返回缓存或空结构并在后台继续完成 |
 
 ### 安全提示
 
@@ -836,17 +732,6 @@ python3 scripts/repair_market_cache.py
 | POST | `/api/notice/pool/move` | 公告迁池（与 `/api/pool/move` 同一层级校验、容量口径与 4xx 文案） |
 | GET | `/api/notice/{symbol}/detail` | 公告个股详情 |
 
-### Kronos 预测
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/predict/kronos/status` | Kronos 模型加载状态（`loaded` / `loading`，前端徽标数据源） |
-| GET | `/api/predict/{symbol}/kronos` | K 线预测（`lookback`=30, `horizon`=3） |
-| GET | `/api/predict-funnel` | 预测选股快照（概念板块→成分股→Kronos；东财接口带重试，仍失败时降级同花顺概念名，见 `meta.concept_board_source`：`em` / `ths_names`） |
-| POST | `/api/predict-funnel/trigger` | 手动触发预测选股任务 |
-| GET | `/api/predict-funnel/config` | 读取预测选股配置 |
-| POST | `/api/predict-funnel/config` | 更新预测选股配置 |
-
 ### K 线缓存
 
 | 方法 | 路径 | 说明 |
@@ -922,8 +807,8 @@ python3 scripts/repair_market_cache.py
 |------|------|------|
 | GET | `/api/jobs` | 最近任务列表（`kind`、`limit`） |
 | GET | `/api/jobs/{job_id}` | 任务状态/进度/结果；重启后运行中任务标记 interrupted |
-| GET | `/api/health` | PostgreSQL 16 连通性与延迟（脱敏 DSN）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
-| GET | `/api/metrics` | 请求、外部超时/降级、任务失败、Kronos 缓存命中计数与 `external_io` 外部调用熔断/线程池统计 |
+| GET | `/api/health` | PostgreSQL 16 连通性与延迟（脱敏 DSN）、6 个后台循环（含 `minute_sync_task` 分钟线同步）、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
+| GET | `/api/metrics` | 请求、外部超时/降级、任务失败计数与 `external_io` 外部调用熔断/线程池统计 |
 | POST | `/api/admin/shutdown-prepare` | 停服前检查 PostgreSQL 连通性并准备优雅停服 |
 
 ### 实时推送
@@ -939,9 +824,9 @@ python3 scripts/repair_market_cache.py
 
 ### 1. 后端回归（pytest + httpx）
 
-- `tests/test_api_regression.py`：84 个端点/契约用例，覆盖静态页面、行情、策略、Kronos、K 线增强、公告、Agent、模拟盘、任务 API、已移除接口和性能巡检。
-- 其余单元测试：覆盖 PostgreSQL 4 Schema 32 表迁移与「零 SQLite」架构守卫、部署安全、外部调用超时/熔断、任务生命周期、参数校验、健康检查、前端模块结构、Kronos 缓存、策略规则与 SQLite→PG 迁移校验。
-- 当前集成验证：`1106` 个非 API 单元测试通过，API 回归 `84/84` 通过（合计 `1190` passed）。
+- `tests/test_api_regression.py`：80 个端点/契约用例，覆盖静态页面、行情、策略、热门智能、K 线增强、公告、Agent、模拟盘、任务 API、已移除接口和性能巡检。
+- 其余单元测试：覆盖 PostgreSQL 4 Schema 32 表迁移与「零 SQLite」架构守卫、部署安全、无锁漏斗并发与国内行情 `NO_PROXY`、外部调用超时/网络故障熔断、任务生命周期、参数校验、健康检查、前端模块结构与零 Kronos 守卫、策略规则与 SQLite→PG 迁移校验。
+- 当前集成验证：`1098` 个非 API 单元测试通过，API 回归 `80/80` 通过（合计 `1178` passed）。
 
 启动本地 API（连接 PostgreSQL）后运行：
 
@@ -958,7 +843,7 @@ DATABASE_URL=postgresql://alpha:alpha@127.0.0.1:5432/alpha_test \
 
 `tests/e2e` 共 26 个用例，覆盖：
 
-- 8 个 sidebar tab 切换、核心数据渲染和全站关键 JS 错误巡检
+- 7 个 sidebar tab 切换、核心数据渲染和全站关键 JS 错误巡检
 - 存储型 XSS 回归：恶意公告标题/板块名/个股名不创建可执行节点，`javascript:` 链接不生成可点击 href
 - CSP 实际阻断内联脚本
 - 前端模块完整性、统一轮询调度器、WebSocket 页面稳定性
@@ -975,8 +860,8 @@ ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 npx playwright test
 ### 3. CI 质量门禁
 
 - `ruff check app strategy scripts tests`：覆盖 `app/`、`strategy/`、`scripts/`、`tests/` 全库 lint，并在 `push` / `pull_request`（main）自动触发。
-- `ruff format --check`：PostgreSQL 底座、迁移、部署、Kronos、模拟盘等已规范化模块。
-- `mypy`：models/config 与 PostgreSQL 底座、部署、存储、预测模块的 scoped 类型门禁。
+- `ruff format --check`：PostgreSQL 底座、迁移、部署、模拟盘等已规范化模块。
+- `mypy`：models/config 与 PostgreSQL 底座、部署、存储模块的 scoped 类型门禁。
 - `pytest --cov=app --cov-fail-under=45`：连接 CI `postgres:16-alpine` 服务容器并按单测独立 Schema 隔离执行，覆盖率 XML 作为 artifact 上传。
 - 自动部署门禁（`Deploy Alpha`）：仅在 `main` 分支的 `Python Tests` 通过后经 `workflow_run` 自动触发（校验 `head_branch == main`、同仓库且拒绝 `pull_request` 事件，保留 `workflow_dispatch` 手动入口）；服务器脚本与部署冒烟均校验 `/api/health` HTTP 200 且状态非 `error`。
 - E2E workflow：每日定时 + `workflow_dispatch`，带 `run-e2e` label 的 PR 可手动触发。
