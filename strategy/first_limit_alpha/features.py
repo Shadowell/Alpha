@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from app.services.pg_reader import open_readonly, query_frame, resolve_dsn, table_exists
 
 from .feature_store import ensure_dir, write_dataframe, write_json
 from .microstructure_features import (
@@ -27,17 +28,18 @@ __all__ = [
 ]
 
 
-def _read_kline(db_path: str | Path) -> pd.DataFrame:
-    conn = sqlite3.connect(str(db_path))
-    frame = pd.read_sql_query(
-        """
-        SELECT symbol, trade_date, open, high, low, close, volume, amount
-        FROM kline_daily
-        ORDER BY symbol ASC, trade_date ASC
-        """,
-        conn,
-    )
-    conn.close()
+def _read_kline(db_path: str | Path | None) -> pd.DataFrame:
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
+        if not table_exists(conn, "kline_daily"):
+            return pd.DataFrame()
+        frame = query_frame(
+            conn,
+            """
+            SELECT symbol, trade_date, open, high, low, close, volume, amount
+            FROM kline_daily
+            ORDER BY symbol ASC, trade_date ASC
+            """,
+        )
     if frame.empty:
         return frame
     for col in ["open", "high", "low", "close", "volume", "amount"]:
@@ -175,8 +177,8 @@ def _build_symbol_feature_frame(group: pd.DataFrame) -> pd.DataFrame:
 
 
 class FirstLimitFeatureBuilder:
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None) -> None:
+        self.db_path = resolve_dsn(db_path)
 
     def transform_samples(
         self,

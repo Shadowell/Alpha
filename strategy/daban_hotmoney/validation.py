@@ -33,13 +33,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import sqlite3
 import statistics
-import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from app.services.pg_reader import resolve_dsn
 from strategy.daban_hotmoney.factors import HotMoneyFactorConfig, build_hot_money_factors
 from strategy.daban_hotmoney.follow import (
     FollowConfig,
@@ -53,6 +52,7 @@ from strategy.daban_hotmoney.source import (
     compute_event_outcome,
     data_availability,
     open_readonly,
+    table_exists,
 )
 
 ACCEPTANCE_ITEMS: tuple[str, ...] = (
@@ -120,7 +120,7 @@ class ReleaseDecision:
 def build_factor_panel(
     db_path: str | Path | None = None,
     *,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
     dates: Sequence[str],
     factor_name: str = "hot_money_alpha_score",
     profile_config: SeatProfileConfig | None = None,
@@ -170,8 +170,8 @@ def build_factor_panel(
 
 
 def _acquire(
-    db_path: str | Path | None, conn: sqlite3.Connection | None
-) -> tuple[sqlite3.Connection, bool]:
+    db_path: str | Path | None, conn: Any | None
+) -> tuple[Any, bool]:
     if conn is not None:
         return conn, False
     if db_path is None:
@@ -486,7 +486,7 @@ def _coverage_from_events(normalization: dict[str, Any]) -> float | None:
 
 
 def collect_follow_signals(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     dates: Sequence[str],
     config: FollowConfig | None = None,
@@ -680,10 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    db = Path(args.db)
-    if not db.exists():
-        print(f"数据库不存在: {db}", file=sys.stderr)
-        return 2
+    db = resolve_dsn(args.db)
     as_of = args.as_of
     with open_readonly(db) as conn:
         if args.command == "profiles":
@@ -751,14 +748,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:  # validate
             with open_readonly(db) as inner:
-                calendar = [
-                    str(row["trade_date"])
-                    for row in inner.execute(
-                        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= ? "
-                        "ORDER BY trade_date ASC",
-                        (as_of,),
-                    ).fetchall()
-                ]
+                if table_exists(inner, "kline_daily"):
+                    calendar = [
+                        str(row["trade_date"])
+                        for row in inner.execute(
+                            "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= %s "
+                            "ORDER BY trade_date ASC",
+                            (as_of,),
+                        ).fetchall()
+                    ]
+                else:
+                    calendar = []
             dates = calendar[-args.dates_from :] if args.dates_from > 0 else calendar
             decision = evaluate_hot_money_release(
                 db,

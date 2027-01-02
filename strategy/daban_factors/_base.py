@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import math
-import sqlite3
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +26,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+import psycopg
+
+from app.services.pg_reader import (
+    open_readonly as _pg_open_readonly,
+    query_frame as _pg_query_frame,
+    table_exists as _pg_table_exists,
+)
 
 # ─── 因子注册表 ──────────────────────────────────────────────────────
 
@@ -417,21 +424,54 @@ def consecutive_count(flags: Iterable[bool | None]) -> int | None:
 # ─── 只读取数 ────────────────────────────────────────────────────────
 
 
-def ro_connection(db_path: str | Path) -> sqlite3.Connection:
-    """以 **只读** 模式打开 SQLite（绝不写仓库 ``data/*.db``）。"""
-    path = Path(db_path)
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+class _ReadOnlyConnection:
+    """只读 PostgreSQL 连接包装器，同时兼容直接调用、``with`` 与 ``contextlib.closing``。"""
+
+    def __init__(self, cm: AbstractContextManager[psycopg.Connection[Any]]) -> None:
+        self._cm = cm
+        self._conn = cm.__enter__()
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cm.__exit__(None, None, None)
+
+    def __enter__(self) -> psycopg.Connection[Any]:
+        return self._conn
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cm.__exit__(exc_type, exc, tb)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
-def query_frame(
-    conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()
-) -> pd.DataFrame:
+def ro_connection(db_path: str | Path | None) -> _ReadOnlyConnection:
+    """以 **只读** 模式打开 PostgreSQL 连接（``autocommit=True`` + ``READ ONLY``）。"""
+    return _ReadOnlyConnection(_pg_open_readonly(db_path, dict_rows=True))
+
+
+def table_exists(conn: Any, table_name: str) -> bool:
+    """检查目标表在当前连接 ``search_path`` 下是否存在。"""
+    raw_conn = getattr(conn, "_conn", conn)
+    return _pg_table_exists(raw_conn, table_name)
+
+
+def query_frame(conn: Any, sql: str, params: Sequence[Any] = ()) -> pd.DataFrame:
     """执行只读查询并返回 DataFrame；表不存在时返回空表（不抛，由覆盖率报告说明）。"""
+    raw_conn = getattr(conn, "_conn", conn)
     try:
-        return pd.read_sql_query(sql, conn, params=list(params))
-    except sqlite3.Error:
+        return _pg_query_frame(raw_conn, sql, list(params) if params else None)
+    except psycopg.errors.UndefinedTable:
         return pd.DataFrame()
 
 

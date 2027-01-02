@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 
 import numpy as np
 import pandas as pd
+
+from app.services.pg_reader import open_readonly, query_frame, resolve_dsn, table_exists
 
 from .feature_store import ensure_dir, write_dataframe, write_json
 from .labeling import LABEL_SOURCE_PROXY, compute_sample_labels
@@ -31,8 +32,8 @@ def normalize_amount(frame: pd.DataFrame) -> pd.Series:
 
 
 class FirstLimitAlphaDataBuilder:
-    def __init__(self, db_path: str | Path, name_map: dict[str, str] | None = None) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None, name_map: dict[str, str] | None = None) -> None:
+        self.db_path = resolve_dsn(db_path)
         self.name_map = name_map or {}
 
     def _load_kline_frame(
@@ -41,7 +42,6 @@ class FirstLimitAlphaDataBuilder:
         end_date: str | None = None,
         symbols: Iterable[str] | None = None,
     ) -> pd.DataFrame:
-        conn = sqlite3.connect(str(self.db_path))
         query = """
             SELECT symbol, trade_date, open, high, low, close, volume, amount
             FROM kline_daily
@@ -49,19 +49,21 @@ class FirstLimitAlphaDataBuilder:
         """
         params: list[Any] = []
         if start_date:
-            query += " AND trade_date >= ?"
+            query += " AND trade_date >= %s"
             params.append(start_date)
         if end_date:
-            query += " AND trade_date <= ?"
+            query += " AND trade_date <= %s"
             params.append(end_date)
         if symbols:
             symbols = list(symbols)
-            placeholders = ",".join("?" for _ in symbols)
+            placeholders = ",".join("%s" for _ in symbols)
             query += f" AND symbol IN ({placeholders})"
             params.extend(symbols)
         query += " ORDER BY symbol ASC, trade_date ASC"
-        frame = pd.read_sql_query(query, conn, params=params)
-        conn.close()
+        with open_readonly(self.db_path, dict_rows=False) as conn:
+            if not table_exists(conn, "kline_daily"):
+                return pd.DataFrame()
+            frame = query_frame(conn, query, params if params else None)
         if frame.empty:
             return frame
         numeric_cols = ["open", "high", "low", "close", "volume", "amount"]

@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import json
 import math
-import sqlite3
 
 import numpy as np
 import pandas as pd
+import psycopg
 import pytest
 
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
 from strategy.daban_factors import capital_flow as cf
 from strategy.daban_factors._base import parse_ts
 
@@ -700,62 +703,207 @@ def test_build_with_no_symbols_returns_empty_schema():
     assert list(frame.columns) == cf.capital_flow_output_columns()
 
 
-# ─── 只读取数（tmp_path 独立库；绝不碰仓库 data/*.db）─────────────
+# ─── 只读取数（PostgreSQL 隔离 Schema）─────────────
 
 
-def _write_fixture_db(tmp_path):
-    from app.services.kline_store import KlineSQLiteStore
+def _clean_val(val):
+    return None if pd.isna(val) else val
 
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+
+def _clean_int(val):
+    return None if pd.isna(val) else int(round(float(val)))
+
+
+def _write_fixture_db(pg_dsn: str):
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
     inputs = _base_inputs()
-    assert store.upsert_moneyflow(
-        inputs.moneyflow.to_dict("records"), f"{T_DAY} 16:00:00"
-    )
-    assert store.upsert_limit_board_daily(
-        inputs.board.to_dict("records"), f"{T_DAY} 16:30:00"
-    )
-    assert store.update_limit_board_theme(
-        [
-            {"symbol": "600111", "trade_date": T_DAY, "theme": "AI应用"},
-            {"symbol": "000222", "trade_date": T_DAY, "theme": None},
-        ],
-        f"{T_DAY} 16:40:00",
-    )
-    assert store.upsert_dragon_tiger(inputs.lhb.to_dict("records"), f"{T_DAY} 19:30:00")
-    assert store.upsert_dragon_tiger_seats(
-        inputs.lhb_seats.to_dict("records"), f"{T_DAY} 19:30:00"
-    )
-    assert store.upsert_hot_money_seats(
-        inputs.hot_money_seats.to_dict("records"), f"{T_DAY} 19:30:00"
-    )
-    assert store.upsert_hsgt_top10(
-        inputs.hsgt_top10.to_dict("records"), f"{T_DAY} 18:30:00"
-    )
-    assert store.upsert_daily_extras(
-        inputs.extras.to_dict("records"), f"{T_DAY} 17:00:00"
-    )
-    for symbol in SYMBOLS:
-        rows = [
-            {
-                "trade_date": day,
-                "open": 10.0,
-                "high": 10.0,
-                "low": 10.0,
-                "close": 10.0,
-                "volume": 1.0e5,
-                "amount": 5.0e8,
-                "source": "unit_test",
-            }
-            for day in CALENDAR
-        ]
-        store.upsert_symbol_klines(symbol, rows, f"{T_DAY} 17:00:00")
-    return store, inputs
+    with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO moneyflow_daily(
+                symbol, trade_date, buy_sm_amount, sell_sm_amount,
+                buy_md_amount, sell_md_amount, buy_lg_amount, sell_lg_amount,
+                buy_elg_amount, sell_elg_amount, net_mf_amount, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["symbol"],
+                    r["trade_date"],
+                    _clean_val(r["buy_sm_amount"]),
+                    _clean_val(r["sell_sm_amount"]),
+                    _clean_val(r["buy_md_amount"]),
+                    _clean_val(r["sell_md_amount"]),
+                    _clean_val(r["buy_lg_amount"]),
+                    _clean_val(r["sell_lg_amount"]),
+                    _clean_val(r["buy_elg_amount"]),
+                    _clean_val(r["sell_elg_amount"]),
+                    _clean_val(r["net_mf_amount"]),
+                    f"{T_DAY} 16:00:00",
+                )
+                for r in inputs.moneyflow.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO limit_board_daily(
+                symbol, trade_date, limit_flag, limit_times, first_time,
+                fd_amount, amount, float_mv, theme, source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["symbol"],
+                    r["trade_date"],
+                    _clean_val(r["limit_flag"]),
+                    _clean_int(r["limit_times"]),
+                    _clean_val(r["first_time"]),
+                    _clean_val(r["fd_amount"]),
+                    _clean_val(r["amount"]),
+                    _clean_val(r["float_mv"]),
+                    _clean_val(r.get("theme")),
+                    "tushare.limit_list_d",
+                    f"{T_DAY} 16:40:00",
+                )
+                for r in inputs.board.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO dragon_tiger_daily(
+                symbol, trade_date, reason, amount, l_buy, l_sell, net_amount,
+                source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["symbol"],
+                    r["trade_date"],
+                    r["reason"],
+                    _clean_val(r["amount"]),
+                    _clean_val(r["l_buy"]),
+                    _clean_val(r["l_sell"]),
+                    _clean_val(r["net_amount"]),
+                    "tushare.top_list",
+                    f"{T_DAY} 19:30:00",
+                )
+                for r in inputs.lhb.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO dragon_tiger_seat_daily(
+                trade_date, symbol, seat_name, side, reason,
+                buy_amount, sell_amount, net_amount, seat_count, source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["trade_date"],
+                    r["symbol"],
+                    r["seat_name"],
+                    r["side"],
+                    "",
+                    _clean_val(r["buy_amount"]),
+                    _clean_val(r["sell_amount"]),
+                    _clean_val(r["net_amount"]),
+                    int(r.get("seat_count") or 1),
+                    "tushare.top_inst",
+                    f"{T_DAY} 19:30:00",
+                )
+                for r in inputs.lhb_seats.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO hot_money_seat(
+                seat_name, org_code, category, orgs_json, appear_count, source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["seat_name"],
+                    str(r.get("org_code") or ""),
+                    _clean_val(r.get("category")),
+                    json.dumps([], ensure_ascii=False),
+                    0,
+                    "tushare.hm_list",
+                    f"{T_DAY} 19:30:00",
+                )
+                for r in inputs.hot_money_seats.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO hsgt_top10_daily(
+                trade_date, symbol, market_type, amount, net_amount,
+                buy_amount, sell_amount, source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["trade_date"],
+                    r["symbol"],
+                    str(r["market_type"]),
+                    _clean_val(r["amount"]),
+                    _clean_val(r["net_amount"]),
+                    _clean_val(r["buy_amount"]),
+                    _clean_val(r["sell_amount"]),
+                    "tushare.hsgt_top10",
+                    f"{T_DAY} 18:30:00",
+                )
+                for r in inputs.hsgt_top10.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO kline_daily_extras(
+                symbol, trade_date, turnover_rate, volume_ratio, updated_at
+            ) VALUES (%s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    r["symbol"],
+                    r["trade_date"],
+                    _clean_val(r["turnover_rate"]),
+                    _clean_val(r["volume_ratio"]),
+                    f"{T_DAY} 17:00:00",
+                )
+                for r in inputs.extras.to_dict("records")
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO kline_daily(
+                symbol, trade_date, open, high, low, close, volume, amount,
+                source, fallback_reason, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    symbol,
+                    day,
+                    10.0,
+                    10.0,
+                    10.0,
+                    10.0,
+                    1.0e5,
+                    5.0e8,
+                    "unit_test",
+                    "",
+                    f"{T_DAY} 17:00:00",
+                )
+                for symbol in SYMBOLS
+                for day in CALENDAR
+            ],
+        )
+    return pg_dsn, inputs
 
 
-def test_build_from_db_matches_injected_frame_result(tmp_path):
-    store, inputs = _write_fixture_db(tmp_path)
+def test_build_from_db_matches_injected_frame_result(pg_dsn):
+    dsn, inputs = _write_fixture_db(pg_dsn)
     db_frame = cf.build_capital_flow_features(
-        store.db_path, SYMBOLS, T_DAY, as_of_time=f"{T_DAY} 20:00:00"
+        dsn, SYMBOLS, T_DAY, as_of_time=f"{T_DAY} 20:00:00"
     )
     injected = _build(inputs)
     pd.testing.assert_frame_equal(
@@ -767,10 +915,10 @@ def test_build_from_db_matches_injected_frame_result(tmp_path):
     assert row["context_amount"] == pytest.approx(5.0e8)
 
 
-def test_build_from_db_with_date_only_decision_time_has_no_leak(tmp_path):
-    store, _inputs = _write_fixture_db(tmp_path)
+def test_build_from_db_with_date_only_decision_time_has_no_leak(pg_dsn):
+    dsn, _inputs = _write_fixture_db(pg_dsn)
     frame = cf.build_capital_flow_features(
-        store.db_path, ["600111"], T_DAY, as_of_time=T_DAY
+        dsn, ["600111"], T_DAY, as_of_time=T_DAY
     )
     assert frame["as_of_time_source"].iloc[0] == cf.SOURCE_DATE_ONLY
     assert np.isnan(frame["main_net_inflow"].iloc[0])
@@ -778,22 +926,20 @@ def test_build_from_db_with_date_only_decision_time_has_no_leak(tmp_path):
     assert cf.pit_audit(frame)["status"] == "pass"
 
 
-def test_build_from_empty_db_reports_partially_missing(tmp_path):
-    from app.services.kline_store import KlineSQLiteStore
-
-    store = KlineSQLiteStore(str(tmp_path / "empty_market_kline.db"))
-    frame = cf.build_capital_flow_features(store.db_path, ["600111"], T_DAY)
+def test_build_from_empty_db_reports_partially_missing(pg_dsn):
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+    frame = cf.build_capital_flow_features(pg_dsn, ["600111"], T_DAY)
     assert list(frame.columns) == cf.capital_flow_output_columns()
     report = cf.capital_flow_report_from_frame(frame)
     assert report["row_coverage"]["moneyflow"] == 0.0
     assert "PARTIAL" in report["coverage_acceptance"]
 
 
-def test_ro_connection_is_read_only(tmp_path):
-    store, _inputs = _write_fixture_db(tmp_path)
-    conn = cf.ro_connection(store.db_path)
+def test_ro_connection_is_read_only(pg_dsn):
+    dsn, _inputs = _write_fixture_db(pg_dsn)
+    conn = cf.ro_connection(dsn)
     try:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
             conn.execute("UPDATE moneyflow_daily SET net_mf_amount = 0")
     finally:
         conn.close()

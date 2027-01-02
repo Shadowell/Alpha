@@ -27,13 +27,15 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
+import psycopg
+
+from app.services.pg_reader import open_readonly, query_frame, resolve_dsn, table_exists
 
 # ─── 常量 ────────────────────────────────────────────────────────────
 
@@ -129,37 +131,35 @@ _BOARD_COLUMNS = (
 _BOARD_COL_LIST = [part.strip() for part in _BOARD_COLUMNS.replace("\n", " ").split(",")]
 
 
-def _connect_ro(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def _chunks(items: list[str], size: int = 400) -> Iterable[list[str]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
 
 
-def _load_trading_calendar(conn: sqlite3.Connection, as_of_date: str) -> list[str]:
+def _load_trading_calendar(conn: psycopg.Connection[Any], as_of_date: str) -> list[str]:
+    if not table_exists(conn, "kline_daily"):
+        return []
     rows = conn.execute(
-        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= ? ORDER BY trade_date ASC",
+        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= %s ORDER BY trade_date ASC",
         (as_of_date,),
     ).fetchall()
     return [str(r["trade_date"]) for r in rows]
 
 
 def _load_board_frame(
-    conn: sqlite3.Connection, symbols: list[str], start_date: str, end_date: str
+    conn: psycopg.Connection[Any], symbols: list[str], start_date: str, end_date: str
 ) -> pd.DataFrame:
+    if not table_exists(conn, "limit_board_daily"):
+        return pd.DataFrame(columns=_BOARD_COL_LIST)
     frames = []
     for chunk in _chunks(symbols):
-        marks = ",".join("?" for _ in chunk)
+        marks = ",".join("%s" for _ in chunk)
         frames.append(
-            pd.read_sql_query(
-                f"SELECT {_BOARD_COLUMNS} FROM limit_board_daily "
-                f"WHERE symbol IN ({marks}) AND trade_date >= ? AND trade_date <= ?",
+            query_frame(
                 conn,
-                params=[*chunk, start_date, end_date],
+                f"SELECT {_BOARD_COLUMNS} FROM limit_board_daily "
+                f"WHERE symbol IN ({marks}) AND trade_date >= %s AND trade_date <= %s",
+                [*chunk, start_date, end_date],
             )
         )
     if not frames:
@@ -168,17 +168,21 @@ def _load_board_frame(
 
 
 def _load_kline_frame(
-    conn: sqlite3.Connection, symbols: list[str], start_date: str, end_date: str
+    conn: psycopg.Connection[Any], symbols: list[str], start_date: str, end_date: str
 ) -> pd.DataFrame:
+    if not table_exists(conn, "kline_daily"):
+        return pd.DataFrame(
+            columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]
+        )
     frames = []
     for chunk in _chunks(symbols):
-        marks = ",".join("?" for _ in chunk)
+        marks = ",".join("%s" for _ in chunk)
         frames.append(
-            pd.read_sql_query(
-                "SELECT symbol, trade_date, open, high, low, close, volume, amount "
-                f"FROM kline_daily WHERE symbol IN ({marks}) AND trade_date >= ? AND trade_date <= ?",
+            query_frame(
                 conn,
-                params=[*chunk, start_date, end_date],
+                "SELECT symbol, trade_date, open, high, low, close, volume, amount "
+                f"FROM kline_daily WHERE symbol IN ({marks}) AND trade_date >= %s AND trade_date <= %s",
+                [*chunk, start_date, end_date],
             )
         )
     if not frames:
@@ -447,14 +451,16 @@ def _bucket(value: float | None, edges: tuple[float, ...]) -> int | None:
 # ─── 市场截面（regime / 题材热度）────────────────────────────────────
 
 
-def _market_regime_map(conn: sqlite3.Connection, as_of_date: str) -> dict[str, float]:
+def _market_regime_map(conn: psycopg.Connection[Any], as_of_date: str) -> dict[str, float]:
     """trade_date -> 全市场涨停数 / "之前 20 个交易日"均值（clip 0..3）。
 
     对任意 d<=as_of_date，均值窗口 [d-20, d-1] 严格早于 d，PIT 安全。
     """
+    if not table_exists(conn, "limit_board_daily"):
+        return {}
     rows = conn.execute(
         "SELECT trade_date, COUNT(*) AS cnt FROM limit_board_daily "
-        "WHERE limit_flag = 'U' AND trade_date <= ? GROUP BY trade_date",
+        "WHERE limit_flag = 'U' AND trade_date <= %s GROUP BY trade_date",
         (as_of_date,),
     ).fetchall()
     counts = {str(r["trade_date"]): float(r["cnt"]) for r in rows}
@@ -475,10 +481,12 @@ def _market_regime_map(conn: sqlite3.Connection, as_of_date: str) -> dict[str, f
     return regime
 
 
-def _theme_heat_map(conn: sqlite3.Connection, trade_date: str) -> dict[str, int]:
+def _theme_heat_map(conn: psycopg.Connection[Any], trade_date: str) -> dict[str, int]:
+    if not table_exists(conn, "limit_board_daily"):
+        return {}
     rows = conn.execute(
         "SELECT theme, COUNT(*) AS cnt FROM limit_board_daily "
-        "WHERE trade_date = ? AND limit_flag = 'U' AND theme IS NOT NULL AND TRIM(theme) <> '' "
+        "WHERE trade_date = %s AND limit_flag = 'U' AND theme IS NOT NULL AND TRIM(theme) <> '' "
         "GROUP BY theme",
         (trade_date,),
     ).fetchall()
@@ -486,7 +494,7 @@ def _theme_heat_map(conn: sqlite3.Connection, trade_date: str) -> dict[str, int]
 
 
 def _bucket_cross_section(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection[Any],
     start_date: str,
     prev_date: str,
 ) -> tuple[dict[int, float], dict[int, float]]:
@@ -501,11 +509,16 @@ def _bucket_cross_section(
     """
     if not prev_date:
         return {}, {}
-    limit_hist = pd.read_sql_query(
-        "SELECT symbol, trade_date, limit_flag, float_mv FROM limit_board_daily "
-        "WHERE trade_date >= ? AND trade_date <= ?",
-        conn,
-        params=(start_date, prev_date),
+    has_board = table_exists(conn, "limit_board_daily")
+    limit_hist = (
+        query_frame(
+            conn,
+            "SELECT symbol, trade_date, limit_flag, float_mv FROM limit_board_daily "
+            "WHERE trade_date >= %s AND trade_date <= %s",
+            (start_date, prev_date),
+        )
+        if has_board
+        else pd.DataFrame()
     )
     mv_rate: dict[int, float] = {}
     if not limit_hist.empty:
@@ -525,17 +538,25 @@ def _bucket_cross_section(
         for bucket, part in valid.groupby("bucket"):
             mv_rate[int(bucket)] = float(part["freq"].mean())
 
-    prev_kline = pd.read_sql_query(
-        "SELECT symbol, close FROM kline_daily WHERE trade_date = ?",
-        conn,
-        params=(prev_date or "",),
+    prev_kline = (
+        query_frame(
+            conn,
+            "SELECT symbol, close FROM kline_daily WHERE trade_date = %s",
+            (prev_date or "",),
+        )
+        if table_exists(conn, "kline_daily")
+        else pd.DataFrame()
     )
     price_rate: dict[int, float] = {}
     if not prev_kline.empty:
-        up_symbols = pd.read_sql_query(
-            "SELECT DISTINCT symbol FROM limit_board_daily WHERE limit_flag = 'U' AND trade_date >= ? AND trade_date <= ?",
-            conn,
-            params=(start_date, prev_date),
+        up_symbols = (
+            query_frame(
+                conn,
+                "SELECT DISTINCT symbol FROM limit_board_daily WHERE limit_flag = 'U' AND trade_date >= %s AND trade_date <= %s",
+                (start_date, prev_date),
+            )
+            if has_board
+            else pd.DataFrame()
         )
         up_set = set(up_symbols["symbol"].astype(str)) if not up_symbols.empty else set()
         prev_kline["close"] = pd.to_numeric(prev_kline["close"], errors="coerce")
@@ -554,7 +575,7 @@ MIN_HISTORY_OBS = 5  # 股性因子最少观察天数，低于此视为新股/�
 
 
 def build_microstructure_features(
-    db_path: str | Path,
+    db_path: str | Path | None,
     symbols: Iterable[str],
     as_of_date: str,
     lookback: int = DEFAULT_LOOKBACK_DAYS,
@@ -571,8 +592,7 @@ def build_microstructure_features(
     if not symbol_list:
         return pd.DataFrame(columns=_all_output_columns())
 
-    conn = _connect_ro(db_path)
-    try:
+    with open_readonly(resolve_dsn(db_path)) as conn:
         calendar = _load_trading_calendar(conn, as_of_date)
         if not calendar:
             return pd.DataFrame(columns=_all_output_columns())
@@ -613,8 +633,6 @@ def build_microstructure_features(
                 )
             )
         frame = pd.DataFrame(records)
-    finally:
-        conn.close()
     for column in _all_output_columns():
         if column not in frame.columns:
             frame[column] = np.nan

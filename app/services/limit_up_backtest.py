@@ -39,11 +39,16 @@ import hashlib
 import json
 import math
 import random
-import sqlite3
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+import psycopg
+
+from app.services.pg_pool import redact_dsn
+from app.services.pg_reader import open_readonly, resolve_dsn, table_exists
 
 # ──────────────────────────── 配置（全部可配置并写进报告） ────────────────────────────
 
@@ -126,26 +131,23 @@ TRADING_DAYS_PER_YEAR = 242
 
 
 class MarketDataView:
-    """对 market_kline.db 的只读、point-in-time 视图。
+    """对市场库（PostgreSQL ``market`` schema）的只读、point-in-time 视图。
 
-    直接开 sqlite 只读连接，不实例化 KlineSQLiteStore，避免对生产库文件
-    触发迁移副作用。
+    使用独立的只读连接（``autocommit=True`` + ``READ ONLY``），避免对生产库
+    触发迁移或写入副作用。
     """
 
-    def __init__(self, db_path: str | Path, as_of: str | None = None) -> None:
-        self.db_path = Path(db_path)
-        if not self.db_path.exists():
-            raise FileNotFoundError(f"市场数据库不存在: {self.db_path}")
+    def __init__(self, db_path: str | Path | None, as_of: str | None = None) -> None:
+        self.dsn = resolve_dsn(db_path)
+        self.db_path = self.dsn
         self.as_of = as_of
         self._calendar: list[str] | None = None
         self._kline_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._extras_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._board_cache: dict[str, dict[str, dict[str, Any]]] = {}
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self) -> AbstractContextManager[psycopg.Connection[Any]]:
+        return open_readonly(self.dsn)
 
     # -- 交易日历 -------------------------------------------------------
 
@@ -154,10 +156,12 @@ class MarketDataView:
         """kline_daily 中的全部交易日（升序，受 as_of 截断）。"""
         if self._calendar is None:
             with self._connect() as conn:
-                if self.as_of:
+                if not table_exists(conn, "kline_daily"):
+                    rows = []
+                elif self.as_of:
                     rows = conn.execute(
                         "SELECT DISTINCT trade_date FROM kline_daily "
-                        "WHERE trade_date <= ? ORDER BY trade_date ASC",
+                        "WHERE trade_date <= %s ORDER BY trade_date ASC",
                         (self.as_of,),
                     ).fetchall()
                 else:
@@ -181,17 +185,19 @@ class MarketDataView:
     def kline(self, symbol: str) -> dict[str, dict[str, Any]]:
         if symbol not in self._kline_cache:
             with self._connect() as conn:
-                if self.as_of:
+                if not table_exists(conn, "kline_daily"):
+                    rows = []
+                elif self.as_of:
                     rows = conn.execute(
                         "SELECT trade_date, open, high, low, close, volume, amount "
-                        "FROM kline_daily WHERE symbol = ? AND trade_date <= ? "
+                        "FROM kline_daily WHERE symbol = %s AND trade_date <= %s "
                         "ORDER BY trade_date ASC",
                         (symbol, self.as_of),
                     ).fetchall()
                 else:
                     rows = conn.execute(
                         "SELECT trade_date, open, high, low, close, volume, amount "
-                        "FROM kline_daily WHERE symbol = ? ORDER BY trade_date ASC",
+                        "FROM kline_daily WHERE symbol = %s ORDER BY trade_date ASC",
                         (symbol,),
                     ).fetchall()
             self._kline_cache[symbol] = {r["trade_date"]: dict(r) for r in rows}
@@ -200,68 +206,65 @@ class MarketDataView:
     def extras(self, symbol: str) -> dict[str, dict[str, Any]]:
         if symbol not in self._extras_cache:
             with self._connect() as conn:
-                try:
-                    if self.as_of:
-                        rows = conn.execute(
-                            "SELECT trade_date, turnover_rate, total_mv, circ_mv, "
-                            "up_limit, down_limit, adj_factor FROM kline_daily_extras "
-                            "WHERE symbol = ? AND trade_date <= ? ORDER BY trade_date ASC",
-                            (symbol, self.as_of),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            "SELECT trade_date, turnover_rate, total_mv, circ_mv, "
-                            "up_limit, down_limit, adj_factor FROM kline_daily_extras "
-                            "WHERE symbol = ? ORDER BY trade_date ASC",
-                            (symbol,),
-                        ).fetchall()
-                except sqlite3.OperationalError:
+                if not table_exists(conn, "kline_daily_extras"):
                     rows = []
+                elif self.as_of:
+                    rows = conn.execute(
+                        "SELECT trade_date, turnover_rate, total_mv, circ_mv, "
+                        "up_limit, down_limit, adj_factor FROM kline_daily_extras "
+                        "WHERE symbol = %s AND trade_date <= %s ORDER BY trade_date ASC",
+                        (symbol, self.as_of),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT trade_date, turnover_rate, total_mv, circ_mv, "
+                        "up_limit, down_limit, adj_factor FROM kline_daily_extras "
+                        "WHERE symbol = %s ORDER BY trade_date ASC",
+                        (symbol,),
+                    ).fetchall()
             self._extras_cache[symbol] = {r["trade_date"]: dict(r) for r in rows}
         return self._extras_cache[symbol]
 
     def board(self, symbol: str) -> dict[str, dict[str, Any]]:
         if symbol not in self._board_cache:
             with self._connect() as conn:
-                try:
-                    if self.as_of:
-                        rows = conn.execute(
-                            "SELECT * FROM limit_board_daily "
-                            "WHERE symbol = ? AND trade_date <= ? ORDER BY trade_date ASC",
-                            (symbol, self.as_of),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            "SELECT * FROM limit_board_daily WHERE symbol = ? "
-                            "ORDER BY trade_date ASC",
-                            (symbol,),
-                        ).fetchall()
-                except sqlite3.OperationalError:
+                if not table_exists(conn, "limit_board_daily"):
                     rows = []
+                elif self.as_of:
+                    rows = conn.execute(
+                        "SELECT * FROM limit_board_daily "
+                        "WHERE symbol = %s AND trade_date <= %s ORDER BY trade_date ASC",
+                        (symbol, self.as_of),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM limit_board_daily WHERE symbol = %s "
+                        "ORDER BY trade_date ASC",
+                        (symbol,),
+                    ).fetchall()
             self._board_cache[symbol] = {r["trade_date"]: dict(r) for r in rows}
         return self._board_cache[symbol]
 
     def index_daily(self, ts_code: str) -> dict[str, dict[str, Any]]:
         with self._connect() as conn:
-            try:
-                if self.as_of:
-                    rows = conn.execute(
-                        "SELECT trade_date, close, pct_chg FROM index_daily "
-                        "WHERE ts_code = ? AND trade_date <= ? ORDER BY trade_date ASC",
-                        (ts_code, self.as_of),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT trade_date, close, pct_chg FROM index_daily "
-                        "WHERE ts_code = ? ORDER BY trade_date ASC",
-                        (ts_code,),
-                    ).fetchall()
-            except sqlite3.OperationalError:
+            if not table_exists(conn, "index_daily"):
                 rows = []
+            elif self.as_of:
+                rows = conn.execute(
+                    "SELECT trade_date, close, pct_chg FROM index_daily "
+                    "WHERE ts_code = %s AND trade_date <= %s ORDER BY trade_date ASC",
+                    (ts_code, self.as_of),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT trade_date, close, pct_chg FROM index_daily "
+                    "WHERE ts_code = %s ORDER BY trade_date ASC",
+                    (ts_code,),
+                ).fetchall()
         return {r["trade_date"]: dict(r) for r in rows}
 
     def equal_weight_returns(self, start: str, end: str | None) -> dict[str, float]:
-        """等权全市场基准：每交易日所有股票 pct 收益均值（SQLite 窗口函数）。
+        """等权全市场基准：每交易日所有股票 pct 收益均值（PostgreSQL 窗口函数）。
 
         LAG 取数窗口向 start 前多取一个交易日做 warm-up，避免首日收益全为空。
         """
@@ -273,30 +276,23 @@ class MarketDataView:
         sql = """
             WITH r AS (
                 SELECT trade_date,
-                       close / LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date) - 1.0 AS ret
+                       close / NULLIF(LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date), 0) - 1.0 AS ret
                 FROM kline_daily
-                WHERE trade_date >= ? AND trade_date <= ?
+                WHERE trade_date >= %s AND trade_date <= %s
             )
             SELECT trade_date, AVG(ret) AS eq_ret FROM r
-            WHERE ret IS NOT NULL AND ret BETWEEN -0.35 AND 0.35 AND trade_date >= ?
+            WHERE ret IS NOT NULL AND ret BETWEEN -0.35 AND 0.35 AND trade_date >= %s
             GROUP BY trade_date ORDER BY trade_date ASC
         """
         with self._connect() as conn:
-            try:
-                rows = conn.execute(sql, (warm_start, end, start)).fetchall()
-            except sqlite3.OperationalError:
+            if not table_exists(conn, "kline_daily"):
                 return {}
+            rows = conn.execute(sql, (warm_start, end, start)).fetchall()
         return {r["trade_date"]: float(r["eq_ret"]) for r in rows}
 
     def data_watermark(self) -> dict[str, Any]:
         """数据版本快照：各表最大日期 + 行数，供结果复现。"""
-        out: dict[str, Any] = {"db": str(self.db_path), "as_of": self.as_of}
-        try:
-            stat = self.db_path.stat()
-            out["db_size"] = stat.st_size
-            out["db_mtime"] = int(stat.st_mtime)
-        except OSError:
-            pass
+        out: dict[str, Any] = {"db": redact_dsn(self.dsn), "as_of": self.as_of}
         with self._connect() as conn:
             for table, date_col in (
                 ("kline_daily", "trade_date"),
@@ -304,14 +300,15 @@ class MarketDataView:
                 ("kline_daily_extras", "trade_date"),
                 ("index_daily", "trade_date"),
             ):
-                try:
-                    row = conn.execute(
-                        f"SELECT COUNT(*) AS n, MAX({date_col}) AS mx FROM {table}"  # noqa: S608
-                    ).fetchone()
-                    out[f"{table}_rows"] = int(row["n"])
-                    out[f"{table}_max_date"] = row["mx"]
-                except sqlite3.OperationalError:
+                if not table_exists(conn, table):
                     out[f"{table}_rows"] = None
+                    out[f"{table}_max_date"] = None
+                    continue
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS n, MAX({date_col}) AS mx FROM {table}"  # noqa: S608
+                ).fetchone()
+                out[f"{table}_rows"] = int(row["n"]) if row else 0
+                out[f"{table}_max_date"] = row["mx"] if row else None
         return out
 
 

@@ -48,16 +48,15 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 import statistics
 from bisect import bisect_left
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
+import psycopg
 
 from app.services.market_regime import (
     RegimeRule,
@@ -65,6 +64,7 @@ from app.services.market_regime import (
     compute_sentiment_score,
     num_field,
 )
+from app.services.pg_reader import open_readonly, query_frame, resolve_dsn, table_exists
 
 INTRADAY_PREFIX = "intraday_"
 
@@ -305,31 +305,27 @@ class _Dataset:
     calendar_index: dict[str, int] = field(default_factory=dict)
 
 
-def _connect_ro(db_path: str | Path) -> sqlite3.Connection:
-    path = Path(db_path).expanduser().resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"database not found: {path}")
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def _fetch(
-    conn: sqlite3.Connection, dataset: _Dataset, sql: str, params: tuple, table: str
-) -> list[sqlite3.Row]:
-    try:
-        return conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError as exc:
-        # 表不存在（旧库/未同步）按缺失处理，不抛异常。
-        if "no such table" in str(exc):
-            dataset.missing_tables.add(table)
-        else:
-            raise
+    conn: psycopg.Connection[Any],
+    dataset: _Dataset,
+    sql: str,
+    params: tuple[Any, ...],
+    table: str,
+) -> list[dict[str, Any]]:
+    if not table_exists(conn, table):
+        dataset.missing_tables.add(table)
         return []
+    frame = query_frame(conn, sql, params if params else None)
+    if frame.empty:
+        return []
+    return [
+        {k: (None if pd.isna(v) else v) for k, v in rec.items()}
+        for rec in frame.to_dict("records")
+    ]
 
 
 def _load_dataset(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection[Any],
     *,
     window_start: str,
     window_end: str,
@@ -346,7 +342,7 @@ def _load_dataset(
         """
         SELECT symbol, trade_date, open, high, low, close, volume, amount
         FROM kline_daily
-        WHERE trade_date >= ? AND trade_date <= ?
+        WHERE trade_date >= %s AND trade_date <= %s
         ORDER BY symbol ASC, trade_date ASC
         """,
         (window_start, window_end),
@@ -376,7 +372,7 @@ def _load_dataset(
         SELECT symbol, trade_date, limit_flag, limit_times, close, name,
                pct_chg, open_times, fd_amount, theme
         FROM limit_board_daily
-        WHERE trade_date >= ? AND trade_date <= ?
+        WHERE trade_date >= %s AND trade_date <= %s
         ORDER BY trade_date ASC, symbol ASC
         """,
         (window_start, window_end),
@@ -410,7 +406,7 @@ def _load_dataset(
         """
         SELECT trade_date, open, high, low, close, pre_close, pct_chg
         FROM index_daily
-        WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+        WHERE ts_code = %s AND trade_date >= %s AND trade_date <= %s
         ORDER BY trade_date ASC
         """,
         (index_ts_code, window_start, window_end),
@@ -424,7 +420,7 @@ def _load_dataset(
         """
         SELECT trade_date, hgt, sgt, north_money, south_money
         FROM market_capital_flow
-        WHERE trade_date >= ? AND trade_date <= ?
+        WHERE trade_date >= %s AND trade_date <= %s
         ORDER BY trade_date ASC
         """,
         (window_start, window_end),
@@ -450,7 +446,7 @@ def _load_dataset(
             """
             SELECT symbol, bar_time, open, high, low, close, volume, amount
             FROM kline_minute
-            WHERE trade_date = ? AND bar_time <= ?
+            WHERE trade_date = %s AND bar_time <= %s
             ORDER BY symbol ASC, bar_time ASC
             """,
             (trade_date_for_minutes, minute_cutoff),
@@ -1064,7 +1060,7 @@ def compute_sentiment_frame(
     if start_date > end_date:
         raise ValueError("start_date must be <= end_date")
     window_start = _shift_date(start_date, -abs(lookback_days))
-    with closing(_connect_ro(db_path)) as conn:
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
         dataset = _load_dataset(
             conn,
             window_start=window_start,
@@ -1185,7 +1181,7 @@ def compute_intraday_estimates(
     _validate_scope(market_scope)
     cutoff = _normalize_as_of(trade_date, as_of_time)
     window_start = _shift_date(trade_date, -abs(lookback_days))
-    with closing(_connect_ro(db_path)) as conn:
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
         dataset = _load_dataset(
             conn,
             window_start=window_start,

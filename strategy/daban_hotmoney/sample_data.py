@@ -22,11 +22,17 @@
 
 from __future__ import annotations
 
+import json
+import math
 import random
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
+from app.services.pg_reader import resolve_dsn
 
 CN_TZ = timezone(timedelta(hours=8))
 SYNC_AT = "2026-01-01T17:00:00+08:00"
@@ -269,26 +275,310 @@ def _pick_seats(
     return chosen
 
 
-def write_fixture_db(
-    path: str | Path, rows: FixtureRows, *, synced_at: str = SYNC_AT
-) -> str:
-    """把合成数据写进调用方指定的**新**数据库（通常是 ``tmp_path``），返回路径。"""
-    from app.services.kline_store import KlineSQLiteStore
+def _opt_float(row: dict[str, Any], key: str) -> float | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(number) else number
 
-    store = KlineSQLiteStore(str(Path(path)))
-    for ticker, bars in rows.klines.items():
-        store.upsert_symbol_klines(ticker, bars, synced_at)
-    if rows.boards:
-        store.upsert_limit_board_daily(rows.boards, synced_at)
-    if rows.themes:
-        store.update_limit_board_theme(rows.themes, synced_at)
-    if rows.dragon_tiger:
-        store.upsert_dragon_tiger(rows.dragon_tiger, synced_at)
-    if rows.seats:
-        store.upsert_dragon_tiger_seats(rows.seats, synced_at)
-    if rows.hot_money_seats:
-        store.upsert_hot_money_seats(rows.hot_money_seats, synced_at)
-    return str(store.db_path)
+
+def _opt_int(row: dict[str, Any], key: str) -> int | None:
+    number = _opt_float(row, key)
+    return None if number is None else int(round(number))
+
+
+def _opt_text(row: dict[str, Any], key: str) -> str | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "nat"}:
+        return None
+    return text
+
+
+def write_fixture_db(
+    path: str | Path | None, rows: FixtureRows, *, synced_at: str = SYNC_AT
+) -> str:
+    """把合成数据写进调用方指定的 PostgreSQL DSN（测试隔离 Schema），返回 DSN。"""
+    dsn = resolve_dsn(path)
+    migrate_namespace(dsn, "market", MARKET_PG_MIGRATIONS)
+    with pg_connection(dsn) as conn, conn.cursor() as cur:
+        kline_payload = [
+            (
+                str(ticker),
+                str(bar["trade_date"]),
+                float(bar["open"]),
+                float(bar["high"]),
+                float(bar["low"]),
+                float(bar["close"]),
+                float(bar["volume"]),
+                float(bar["amount"]),
+                str(bar.get("source") or "fixture"),
+                str(bar.get("fallback_reason") or ""),
+                synced_at,
+            )
+            for ticker, bars in rows.klines.items()
+            for bar in bars
+        ]
+        if kline_payload:
+            cur.executemany(
+                """
+                INSERT INTO kline_daily(
+                    symbol, trade_date, open, high, low, close, volume, amount,
+                    source, fallback_reason, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    open=excluded.open,
+                    high=excluded.high,
+                    low=excluded.low,
+                    close=excluded.close,
+                    volume=excluded.volume,
+                    amount=excluded.amount,
+                    source=excluded.source,
+                    fallback_reason=excluded.fallback_reason,
+                    updated_at=excluded.updated_at
+                """,
+                kline_payload,
+            )
+
+        if rows.boards:
+            board_payload = [
+                (
+                    str(row.get("symbol") or "").strip(),
+                    str(row.get("trade_date") or "").strip(),
+                    _opt_text(row, "ts_code"),
+                    _opt_text(row, "name"),
+                    _opt_text(row, "industry"),
+                    _opt_text(row, "limit") or _opt_text(row, "limit_flag"),
+                    _opt_text(row, "first_time"),
+                    _opt_text(row, "last_time"),
+                    _opt_int(row, "open_times"),
+                    _opt_int(row, "limit_times"),
+                    _opt_text(row, "up_stat"),
+                    _opt_float(row, "fd_amount"),
+                    _opt_float(row, "amount"),
+                    _opt_float(row, "limit_amount"),
+                    _opt_float(row, "turnover_ratio"),
+                    _opt_float(row, "float_mv"),
+                    _opt_float(row, "total_mv"),
+                    _opt_float(row, "close"),
+                    _opt_float(row, "pct_chg"),
+                    str(row.get("source") or "tushare.limit_list_d"),
+                    synced_at,
+                )
+                for row in rows.boards
+                if str(row.get("symbol") or "").strip()
+                and str(row.get("trade_date") or "").strip()
+            ]
+            if board_payload:
+                cur.executemany(
+                    """
+                    INSERT INTO limit_board_daily(
+                        symbol, trade_date, ts_code, name, industry, limit_flag,
+                        first_time, last_time, open_times, limit_times, up_stat,
+                        fd_amount, amount, limit_amount, turnover_ratio, float_mv,
+                        total_mv, close, pct_chg, source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, limit_board_daily.ts_code),
+                        name=COALESCE(excluded.name, limit_board_daily.name),
+                        industry=COALESCE(excluded.industry, limit_board_daily.industry),
+                        limit_flag=COALESCE(excluded.limit_flag, limit_board_daily.limit_flag),
+                        first_time=COALESCE(excluded.first_time, limit_board_daily.first_time),
+                        last_time=COALESCE(excluded.last_time, limit_board_daily.last_time),
+                        open_times=COALESCE(excluded.open_times, limit_board_daily.open_times),
+                        limit_times=COALESCE(excluded.limit_times, limit_board_daily.limit_times),
+                        up_stat=COALESCE(excluded.up_stat, limit_board_daily.up_stat),
+                        fd_amount=COALESCE(excluded.fd_amount, limit_board_daily.fd_amount),
+                        amount=COALESCE(excluded.amount, limit_board_daily.amount),
+                        limit_amount=COALESCE(excluded.limit_amount, limit_board_daily.limit_amount),
+                        turnover_ratio=COALESCE(excluded.turnover_ratio, limit_board_daily.turnover_ratio),
+                        float_mv=COALESCE(excluded.float_mv, limit_board_daily.float_mv),
+                        total_mv=COALESCE(excluded.total_mv, limit_board_daily.total_mv),
+                        close=COALESCE(excluded.close, limit_board_daily.close),
+                        pct_chg=COALESCE(excluded.pct_chg, limit_board_daily.pct_chg),
+                        source=COALESCE(excluded.source, limit_board_daily.source),
+                        synced_at=excluded.synced_at
+                    """,
+                    board_payload,
+                )
+
+        if rows.themes:
+            theme_payload = [
+                (
+                    _opt_text(row, "board_type"),
+                    _opt_text(row, "theme"),
+                    _opt_text(row, "limit_reason"),
+                    synced_at,
+                    str(row.get("symbol") or "").strip(),
+                    str(row.get("trade_date") or "").strip(),
+                )
+                for row in rows.themes
+                if str(row.get("symbol") or "").strip()
+                and str(row.get("trade_date") or "").strip()
+            ]
+            if theme_payload:
+                cur.executemany(
+                    """
+                    UPDATE limit_board_daily
+                    SET board_type = COALESCE(%s, board_type),
+                        theme = COALESCE(%s, theme),
+                        limit_reason = COALESCE(%s, limit_reason),
+                        synced_at = %s
+                    WHERE symbol = %s AND trade_date = %s
+                    """,
+                    theme_payload,
+                )
+
+        if rows.dragon_tiger:
+            lhb_payload = [
+                (
+                    str(row.get("symbol") or "").strip(),
+                    str(row.get("trade_date") or "").strip(),
+                    str(row.get("reason") or "").strip(),
+                    _opt_text(row, "ts_code"),
+                    _opt_text(row, "name"),
+                    _opt_float(row, "close"),
+                    _opt_float(row, "pct_change"),
+                    _opt_float(row, "turnover_rate"),
+                    _opt_float(row, "amount"),
+                    _opt_float(row, "l_buy"),
+                    _opt_float(row, "l_sell"),
+                    _opt_float(row, "l_amount"),
+                    _opt_float(row, "net_amount"),
+                    _opt_float(row, "net_rate"),
+                    _opt_float(row, "amount_rate"),
+                    _opt_float(row, "float_values"),
+                    str(row.get("source") or "tushare.top_list"),
+                    synced_at,
+                )
+                for row in rows.dragon_tiger
+                if str(row.get("symbol") or "").strip()
+                and str(row.get("trade_date") or "").strip()
+            ]
+            if lhb_payload:
+                cur.executemany(
+                    """
+                    INSERT INTO dragon_tiger_daily(
+                        symbol, trade_date, reason, ts_code, name, close, pct_change,
+                        turnover_rate, amount, l_buy, l_sell, l_amount, net_amount,
+                        net_rate, amount_rate, float_values, source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, dragon_tiger_daily.ts_code),
+                        name=COALESCE(excluded.name, dragon_tiger_daily.name),
+                        close=COALESCE(excluded.close, dragon_tiger_daily.close),
+                        pct_change=COALESCE(excluded.pct_change, dragon_tiger_daily.pct_change),
+                        turnover_rate=COALESCE(excluded.turnover_rate, dragon_tiger_daily.turnover_rate),
+                        amount=COALESCE(excluded.amount, dragon_tiger_daily.amount),
+                        l_buy=COALESCE(excluded.l_buy, dragon_tiger_daily.l_buy),
+                        l_sell=COALESCE(excluded.l_sell, dragon_tiger_daily.l_sell),
+                        l_amount=COALESCE(excluded.l_amount, dragon_tiger_daily.l_amount),
+                        net_amount=COALESCE(excluded.net_amount, dragon_tiger_daily.net_amount),
+                        net_rate=COALESCE(excluded.net_rate, dragon_tiger_daily.net_rate),
+                        amount_rate=COALESCE(excluded.amount_rate, dragon_tiger_daily.amount_rate),
+                        float_values=COALESCE(excluded.float_values, dragon_tiger_daily.float_values),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    lhb_payload,
+                )
+
+        if rows.seats:
+            seat_payload = [
+                (
+                    str(row.get("trade_date") or "").strip(),
+                    str(row.get("symbol") or "").strip(),
+                    str(row.get("seat_name") or "").strip(),
+                    str(row.get("side") or "").strip(),
+                    str(row.get("reason") or "").strip(),
+                    _opt_text(row, "ts_code"),
+                    _opt_text(row, "stock_name"),
+                    _opt_float(row, "buy_amount"),
+                    _opt_float(row, "buy_rate"),
+                    _opt_float(row, "sell_amount"),
+                    _opt_float(row, "sell_rate"),
+                    _opt_float(row, "net_amount"),
+                    int(row.get("seat_count") or 1),
+                    str(row.get("source") or "tushare.top_inst"),
+                    synced_at,
+                )
+                for row in rows.seats
+                if str(row.get("symbol") or "").strip()
+                and str(row.get("trade_date") or "").strip()
+                and str(row.get("seat_name") or "").strip()
+                and str(row.get("side") or "").strip()
+            ]
+            if seat_payload:
+                cur.executemany(
+                    """
+                    INSERT INTO dragon_tiger_seat_daily(
+                        trade_date, symbol, seat_name, side, reason, ts_code, stock_name,
+                        buy_amount, buy_rate, sell_amount, sell_rate, net_amount,
+                        seat_count, source, synced_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(trade_date, symbol, seat_name, side, reason) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, dragon_tiger_seat_daily.ts_code),
+                        stock_name=COALESCE(excluded.stock_name, dragon_tiger_seat_daily.stock_name),
+                        buy_amount=COALESCE(excluded.buy_amount, dragon_tiger_seat_daily.buy_amount),
+                        buy_rate=COALESCE(excluded.buy_rate, dragon_tiger_seat_daily.buy_rate),
+                        sell_amount=COALESCE(excluded.sell_amount, dragon_tiger_seat_daily.sell_amount),
+                        sell_rate=COALESCE(excluded.sell_rate, dragon_tiger_seat_daily.sell_rate),
+                        net_amount=COALESCE(excluded.net_amount, dragon_tiger_seat_daily.net_amount),
+                        seat_count=excluded.seat_count,
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    seat_payload,
+                )
+
+        if rows.hot_money_seats:
+            hm_payload = [
+                (
+                    str(row.get("seat_name") or "").strip(),
+                    str(row.get("org_code") or "").strip(),
+                    _opt_text(row, "category"),
+                    _opt_text(row, "description"),
+                    json.dumps(row.get("orgs") or [], ensure_ascii=False),
+                    int(row.get("appear_count") or 0),
+                    _opt_text(row, "last_trade_date"),
+                    str(row.get("source") or "tushare.hm_list"),
+                    synced_at,
+                )
+                for row in rows.hot_money_seats
+                if str(row.get("seat_name") or "").strip()
+            ]
+            if hm_payload:
+                cur.executemany(
+                    """
+                    INSERT INTO hot_money_seat(
+                        seat_name, org_code, category, description, orgs_json,
+                        appear_count, last_trade_date, source, synced_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(seat_name, org_code) DO UPDATE SET
+                        category=COALESCE(excluded.category, hot_money_seat.category),
+                        description=COALESCE(excluded.description, hot_money_seat.description),
+                        orgs_json=excluded.orgs_json,
+                        appear_count=CASE WHEN excluded.appear_count > 0
+                            THEN excluded.appear_count ELSE hot_money_seat.appear_count END,
+                        last_trade_date=COALESCE(excluded.last_trade_date, hot_money_seat.last_trade_date),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    hm_payload,
+                )
+    return dsn
 
 
 __all__ = [

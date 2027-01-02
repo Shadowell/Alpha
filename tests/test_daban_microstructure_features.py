@@ -8,14 +8,14 @@ Fixture 日历：60 个交易日（bdate），``dates[59]`` 为 T 日。所有�
 from __future__ import annotations
 
 import random
-import sqlite3
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from psycopg import sql as pg_sql
 import pytest
 
-from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
 from strategy.first_limit_alpha.microstructure_features import (
     FACTOR_SPECS,
     PROXY_FACTORS,
@@ -25,6 +25,7 @@ from strategy.first_limit_alpha.microstructure_features import (
     microstructure_quality_report,
     session_minutes,
 )
+from tests.conftest import drop_isolated_schema, ensure_isolated_schema
 
 SYNC_AT = "2026-04-01T17:00:00+08:00"
 N_DAYS = 60
@@ -96,10 +97,133 @@ def _board(
     }
 
 
-def build_fixture_db(tmp_path: Path) -> tuple[str, list[str]]:
-    """构造确定性打板数据库。返回 (db_path, dates)。"""
+def _upsert_klines(pg_dsn: str, klines: dict[str, list[dict]], synced_at: str) -> None:
+    payload = [
+        (
+            symbol,
+            row["trade_date"],
+            float(row["open"]),
+            float(row["high"]),
+            float(row["low"]),
+            float(row["close"]),
+            float(row["volume"]),
+            float(row["amount"]),
+            "test",
+            "",
+            synced_at,
+        )
+        for symbol, rows in klines.items()
+        for row in rows
+    ]
+    if not payload:
+        return
+    with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO kline_daily(
+                symbol, trade_date, open, high, low, close, volume, amount,
+                source, fallback_reason, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                open=excluded.open,
+                high=excluded.high,
+                low=excluded.low,
+                close=excluded.close,
+                volume=excluded.volume,
+                amount=excluded.amount,
+                updated_at=excluded.updated_at
+            """,
+            payload,
+        )
+
+
+def _upsert_boards(pg_dsn: str, boards: list[dict], synced_at: str) -> int:
+    payload = [
+        (
+            b["symbol"],
+            b["trade_date"],
+            b["limit_flag"],
+            b["first_time"],
+            b["last_time"],
+            b["open_times"],
+            b["limit_times"],
+            b["up_stat"],
+            b["fd_amount"],
+            b["amount"],
+            b["limit_amount"],
+            b["turnover_ratio"],
+            b["float_mv"],
+            b["total_mv"],
+            b["close"],
+            b["pct_chg"],
+            "tushare.limit_list_d",
+            synced_at,
+        )
+        for b in boards
+    ]
+    if not payload:
+        return 0
+    with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO limit_board_daily(
+                symbol, trade_date, limit_flag, first_time, last_time, open_times,
+                limit_times, up_stat, fd_amount, amount, limit_amount, turnover_ratio,
+                float_mv, total_mv, close, pct_chg, source, synced_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                limit_flag=COALESCE(excluded.limit_flag, limit_board_daily.limit_flag),
+                first_time=COALESCE(excluded.first_time, limit_board_daily.first_time),
+                last_time=COALESCE(excluded.last_time, limit_board_daily.last_time),
+                open_times=COALESCE(excluded.open_times, limit_board_daily.open_times),
+                limit_times=COALESCE(excluded.limit_times, limit_board_daily.limit_times),
+                up_stat=COALESCE(excluded.up_stat, limit_board_daily.up_stat),
+                fd_amount=COALESCE(excluded.fd_amount, limit_board_daily.fd_amount),
+                amount=COALESCE(excluded.amount, limit_board_daily.amount),
+                limit_amount=COALESCE(excluded.limit_amount, limit_board_daily.limit_amount),
+                turnover_ratio=COALESCE(excluded.turnover_ratio, limit_board_daily.turnover_ratio),
+                float_mv=COALESCE(excluded.float_mv, limit_board_daily.float_mv),
+                total_mv=COALESCE(excluded.total_mv, limit_board_daily.total_mv),
+                close=COALESCE(excluded.close, limit_board_daily.close),
+                pct_chg=COALESCE(excluded.pct_chg, limit_board_daily.pct_chg),
+                synced_at=excluded.synced_at
+            """,
+            payload,
+        )
+    return len(payload)
+
+
+def _update_themes(pg_dsn: str, themes: list[dict], synced_at: str) -> int:
+    payload = [
+        (
+            t.get("board_type"),
+            t.get("theme"),
+            t.get("limit_reason"),
+            synced_at,
+            t["symbol"],
+            t["trade_date"],
+        )
+        for t in themes
+    ]
+    with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+        cur.executemany(
+            """
+            UPDATE limit_board_daily
+            SET board_type = COALESCE(%s, board_type),
+                theme = COALESCE(%s, theme),
+                limit_reason = COALESCE(%s, limit_reason),
+                synced_at = %s
+            WHERE symbol = %s AND trade_date = %s
+            """,
+            payload,
+        )
+    return len(payload)
+
+
+def build_fixture_db(pg_dsn: str) -> tuple[str, list[str]]:
+    """构造确定性打板数据库。返回 (pg_dsn, dates)。"""
     dates = _dates()
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
 
     klines: dict[str, list[dict]] = {s: [_drift_row(d) for d in dates] for s in UNIVERSE}
 
@@ -186,10 +310,10 @@ def build_fixture_db(tmp_path: Path) -> tuple[str, list[str]]:
                first_time="13:40:00", last_time="13:40:00", open_times=0),
     ]
 
-    for symbol, rows in klines.items():
-        store.upsert_symbol_klines(symbol, rows, SYNC_AT)
-    assert store.upsert_limit_board_daily(boards, SYNC_AT) == len(boards)
-    assert store.update_limit_board_theme(
+    _upsert_klines(pg_dsn, klines, SYNC_AT)
+    assert _upsert_boards(pg_dsn, boards, SYNC_AT) == len(boards)
+    assert _update_themes(
+        pg_dsn,
         [
             {"symbol": "000222", "trade_date": dates[59], "theme": "AI算力", "board_type": "T字板",
              "limit_reason": "算力租赁"},
@@ -198,7 +322,7 @@ def build_fixture_db(tmp_path: Path) -> tuple[str, list[str]]:
         ],
         SYNC_AT,
     )
-    return str(store.db_path), dates
+    return pg_dsn, dates
 
 
 def _row(frame: pd.DataFrame, symbol: str) -> pd.Series:
@@ -228,8 +352,8 @@ def test_session_minutes_parsing():
 # ─── 封板强度 / 板型 ─────────────────────────────────────────────────
 
 
-def test_one_word_consecutive_board(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_one_word_consecutive_board(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "600111")
     assert row["has_limit_row"] == 1
@@ -278,8 +402,8 @@ def test_one_word_consecutive_board(tmp_path: Path):
     assert row["first_seal_time_x_market_regime_is_proxy"] == 1
 
 
-def test_t_word_board_and_theme_interaction(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_t_word_board_and_theme_interaction(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "000222")
     assert row["limit_flag"] == "U"
@@ -306,8 +430,8 @@ def test_t_word_board_and_theme_interaction(tmp_path: Path):
     assert row["open_times_x_continuation_rate"] == pytest.approx(0.0)
 
 
-def test_broken_board(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_broken_board(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "300333")
     assert row["limit_flag"] == "Z"
@@ -330,8 +454,8 @@ def test_broken_board(tmp_path: Path):
     assert row["broken_board_rate"] == pytest.approx(0.0)  # 窗口内 <T 无炸板记录
 
 
-def test_no_seal_order_data(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_no_seal_order_data(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "600444")
     # 无封单额/无首封时间：真实字段缺失，指示列=1，绝不填 0
@@ -352,8 +476,8 @@ def test_no_seal_order_data(tmp_path: Path):
     assert row["board_position_code"] == 1
 
 
-def test_missing_limit_row_daily_proxy(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_missing_limit_row_daily_proxy(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "000888")
     assert row["has_limit_row"] == 0
@@ -370,8 +494,8 @@ def test_missing_limit_row_daily_proxy(tmp_path: Path):
     assert row["hist_days_observed"] == 59
 
 
-def test_suspended_stock(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_suspended_stock(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "600555")
     assert row["has_limit_row"] == 0
@@ -390,8 +514,8 @@ def test_suspended_stock(tmp_path: Path):
     assert row["up_stat_raw_is_missing"] == 1
 
 
-def test_new_stock_no_fake_history(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_new_stock_no_fake_history(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "688777")
     # 上市 2 天：封板强度用真实字段，股性一律缺失（禁止用极短历史造数）
@@ -413,10 +537,10 @@ def test_new_stock_no_fake_history(tmp_path: Path):
         assert np.isnan(row[name]) and row[f"{name}_is_missing"] == 1, name
 
 
-def test_exright_premium_is_finite_and_flagged_as_limitation(tmp_path: Path):
+def test_exright_premium_is_finite_and_flagged_as_limitation(pg_dsn: str):
     """除权场景：次日溢价用原始收盘价比值（idx19 首板 11.0 -> idx20 除权 5.0），
     因子须有限、不崩溃；精确复权口径限制已写入 FACTOR_CATALOG（依赖复权因子表）。"""
-    db, dates = build_fixture_db(tmp_path)
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59], lookback=250)
     row = _row(frame, "600555")
     premium = row["first_board_next_day_premium_avg"]
@@ -427,8 +551,8 @@ def test_exright_premium_is_finite_and_flagged_as_limitation(tmp_path: Path):
 # ─── 输出 schema / 缺失指示 ──────────────────────────────────────────
 
 
-def test_output_schema_and_indicators(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_output_schema_and_indicators(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59])
     assert list(frame.columns) == microstructure_output_columns()
     assert len(frame) == len(UNIVERSE)
@@ -444,8 +568,8 @@ def test_output_schema_and_indicators(tmp_path: Path):
         assert f"{name}_is_proxy" in frame.columns, name
 
 
-def test_missing_never_zero_filled(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_missing_never_zero_filled(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, UNIVERSE, dates[59])
     row = _row(frame, "600444")
     for name in ("fd_amount", "fd_ratio_float_mv", "fd_ratio_amount", "fd_ratio_volume"):
@@ -453,8 +577,8 @@ def test_missing_never_zero_filled(tmp_path: Path):
         assert row[f"{name}_is_missing"] == 1, name
 
 
-def test_empty_symbols_returns_empty_frame(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_empty_symbols_returns_empty_frame(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     frame = build_microstructure_features(db, [], dates[59])
     assert frame.empty
     assert list(frame.columns) == microstructure_output_columns()
@@ -465,21 +589,20 @@ def test_empty_symbols_returns_empty_frame(tmp_path: Path):
 CHARACTER_COLUMNS = [s.name for s in FACTOR_SPECS if s.group == "stock_character"]
 
 
-def test_pit_future_rows_cannot_change_features(tmp_path: Path):
+def test_pit_future_rows_cannot_change_features(pg_dsn: str):
     """在 T 日之前任一时点 M 计算特征后，改动 M 之后的所有数据，特征必须不变。"""
-    db, dates = build_fixture_db(tmp_path)
+    db, dates = build_fixture_db(pg_dsn)
     mid = dates[49]  # T-10
     before = build_microstructure_features(db, UNIVERSE, mid, lookback=250)
 
-    store = KlineSQLiteStore(db)
     tampered = [
         _board("000999", dates[51], limit_times=1, fd_amount=9.9e8, amount=1e9, limit_amount=1e9,
                float_mv=1e10, close=11.0, pct_chg=10.0, first_time="09:30:00", last_time="09:30:00"),
         _board("600555", dates[55], limit_times=2, fd_amount=8.8e8, amount=1e9, limit_amount=1e9,
                float_mv=3e9, close=11.0, pct_chg=10.0, first_time="09:25:00", last_time="09:25:00"),
     ]
-    store.upsert_limit_board_daily(tampered, SYNC_AT)
-    store.upsert_symbol_klines("000999", [_flat_row(dates[i], 99.0) for i in range(50, 60)], SYNC_AT)
+    _upsert_boards(db, tampered, SYNC_AT)
+    _upsert_klines(db, {"000999": [_flat_row(dates[i], 99.0) for i in range(50, 60)]}, SYNC_AT)
 
     after = build_microstructure_features(db, UNIVERSE, mid, lookback=250)
     pd.testing.assert_frame_equal(
@@ -489,10 +612,10 @@ def test_pit_future_rows_cannot_change_features(tmp_path: Path):
     )
 
 
-def test_pit_random_spot_check(tmp_path: Path):
+def test_pit_random_spot_check(pg_dsn: str, pg_schema: str, monkeypatch):
     """随机抽查（固定 seed）：对每个 (symbol, as_of) 样本，用截断到 as_of 的
-    副本数据库重算，股性列（严格 <T）必须与全量库一致 -> 无 T+1 泄漏。"""
-    db, dates = build_fixture_db(tmp_path)
+    独立 Schema 重算，股性列（严格 <T）必须与全量库一致 -> 无 T+1 泄漏。"""
+    db, dates = build_fixture_db(pg_dsn)
     rng = random.Random(20261024)
     samples = []
     for _ in range(30):
@@ -500,48 +623,58 @@ def test_pit_random_spot_check(tmp_path: Path):
         symbol = rng.choice(UNIVERSE)
         samples.append((symbol, dates[idx]))
 
-    truncated_dir = tmp_path / "truncated"
-    truncated_dir.mkdir()
     cache: dict[str, pd.DataFrame] = {}
+    cut_schemas: dict[str, str] = {}
     checked = 0
-    for symbol, as_of in samples:
-        if as_of not in cache:
-            cache[as_of] = build_microstructure_features(db, UNIVERSE, as_of, lookback=250)
-        expected = cache[as_of]
+    try:
+        for symbol, as_of in samples:
+            monkeypatch.setenv("ALPHA_PG_SCHEMA", pg_schema)
+            if as_of not in cache:
+                cache[as_of] = build_microstructure_features(db, UNIVERSE, as_of, lookback=250)
+            expected = cache[as_of]
 
-        cut_db = str(truncated_dir / f"cut_{as_of}.db")
-        if not Path(cut_db).exists():
-            # 用 backup API 拿一致快照（含 WAL 中未落盘页），再物理截断
-            src = sqlite3.connect(db)
-            dst = sqlite3.connect(cut_db)
-            src.backup(dst)
-            src.close()
-            dst.close()
-            conn = sqlite3.connect(cut_db)
-            conn.execute("DELETE FROM limit_board_daily WHERE trade_date > ?", (as_of,))
-            conn.execute("DELETE FROM kline_daily WHERE trade_date > ?", (as_of,))
-            conn.commit()
-            conn.close()
-
-        actual = build_microstructure_features(cut_db, [symbol], as_of, lookback=250)
-        for col in CHARACTER_COLUMNS:
-            left = _row(expected, symbol)[col]
-            right = _row(actual, symbol)[col]
-            if isinstance(left, float) and np.isnan(left):
-                assert isinstance(right, float) and np.isnan(right), (symbol, as_of, col)
-            elif isinstance(left, str) or isinstance(right, str):
-                assert left == right, (symbol, as_of, col)
+            if as_of not in cut_schemas:
+                cut_schema = ensure_isolated_schema(pg_dsn, prefix="test_pit_")
+                cut_schemas[as_of] = cut_schema
+                monkeypatch.setenv("ALPHA_PG_SCHEMA", cut_schema)
+                migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+                with pg_connection(pg_dsn) as conn:
+                    for table in ("kline_daily", "limit_board_daily"):
+                        conn.execute(
+                            pg_sql.SQL(
+                                "INSERT INTO {dst} SELECT * FROM {src} WHERE trade_date <= %s"
+                            ).format(
+                                dst=pg_sql.Identifier(cut_schema, table),
+                                src=pg_sql.Identifier(pg_schema, table),
+                            ),
+                            (as_of,),
+                        )
             else:
-                assert float(left) == pytest.approx(float(right)), (symbol, as_of, col)
-        checked += 1
-    assert checked == len(samples)
+                monkeypatch.setenv("ALPHA_PG_SCHEMA", cut_schemas[as_of])
+
+            actual = build_microstructure_features(db, [symbol], as_of, lookback=250)
+            for col in CHARACTER_COLUMNS:
+                left = _row(expected, symbol)[col]
+                right = _row(actual, symbol)[col]
+                if isinstance(left, float) and np.isnan(left):
+                    assert isinstance(right, float) and np.isnan(right), (symbol, as_of, col)
+                elif isinstance(left, str) or isinstance(right, str):
+                    assert left == right, (symbol, as_of, col)
+                else:
+                    assert float(left) == pytest.approx(float(right)), (symbol, as_of, col)
+            checked += 1
+        assert checked == len(samples)
+    finally:
+        monkeypatch.setenv("ALPHA_PG_SCHEMA", pg_schema)
+        for cut_schema in cut_schemas.values():
+            drop_isolated_schema(pg_dsn, cut_schema)
 
 
 # ─── 质量报告 ────────────────────────────────────────────────────────
 
 
-def test_quality_report(tmp_path: Path):
-    db, dates = build_fixture_db(tmp_path)
+def test_quality_report(pg_dsn: str):
+    db, dates = build_fixture_db(pg_dsn)
     report = microstructure_quality_report(db, UNIVERSE, dates[59])
     assert report["as_of_date"] == dates[59]
     assert report["symbol_count"] == len(UNIVERSE)

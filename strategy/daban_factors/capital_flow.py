@@ -67,6 +67,7 @@ from strategy.daban_factors._base import (
     safe_div,
     session_minutes_from_clock,
     specs_as_dicts,
+    table_exists,
     text_or_none,
 )
 
@@ -1708,7 +1709,7 @@ def _fill_interactions(
 
 
 def load_capital_flow_inputs(
-    db_path: str | Path,
+    db_path: str | Path | None,
     symbols: Sequence[str],
     start_date: str,
     end_date: str,
@@ -1716,74 +1717,102 @@ def load_capital_flow_inputs(
     calendar_start: str | None = None,
     calendar_days: int = 400,
 ) -> CapitalFlowInputs:
-    """从 ``market_kline.db`` **只读** 加载所需表（表缺失时返回空 frame）。"""
-    conn = ro_connection(db_path)
+    """从 PostgreSQL 市场库 **只读** 加载所需表（表缺失时返回空 frame）。"""
     symbol_list = [str(s).strip() for s in symbols if str(s).strip()]
-    try:
+    with ro_connection(db_path) as conn:
+        has_moneyflow = table_exists(conn, "moneyflow_daily")
+        has_kline = table_exists(conn, "kline_daily")
+        has_extras = table_exists(conn, "kline_daily_extras")
+
         moneyflow_frames, kline_frames, extras_frames = [], [], []
         for chunk in chunked(symbol_list):
-            ph = ",".join("?" for _ in chunk)
-            moneyflow_frames.append(
-                query_frame(
-                    conn,
-                    f"SELECT symbol, trade_date, buy_sm_amount, sell_sm_amount, buy_md_amount,"
-                    f" sell_md_amount, buy_lg_amount, sell_lg_amount, buy_elg_amount,"
-                    f" sell_elg_amount, net_mf_amount, updated_at FROM moneyflow_daily"
-                    f" WHERE symbol IN ({ph}) AND trade_date >= ? AND trade_date <= ?",
-                    [*chunk, start_date, end_date],
+            ph = ",".join("%s" for _ in chunk)
+            if has_moneyflow:
+                moneyflow_frames.append(
+                    query_frame(
+                        conn,
+                        f"SELECT symbol, trade_date, buy_sm_amount, sell_sm_amount, buy_md_amount,"
+                        f" sell_md_amount, buy_lg_amount, sell_lg_amount, buy_elg_amount,"
+                        f" sell_elg_amount, net_mf_amount, updated_at FROM moneyflow_daily"
+                        f" WHERE symbol IN ({ph}) AND trade_date >= %s AND trade_date <= %s",
+                        [*chunk, start_date, end_date],
+                    )
                 )
-            )
-            kline_frames.append(
-                query_frame(
-                    conn,
-                    f"SELECT symbol, trade_date, close, volume, amount FROM kline_daily"
-                    f" WHERE symbol IN ({ph}) AND trade_date >= ? AND trade_date <= ?",
-                    [*chunk, start_date, end_date],
+            if has_kline:
+                kline_frames.append(
+                    query_frame(
+                        conn,
+                        f"SELECT symbol, trade_date, close, volume, amount FROM kline_daily"
+                        f" WHERE symbol IN ({ph}) AND trade_date >= %s AND trade_date <= %s",
+                        [*chunk, start_date, end_date],
+                    )
                 )
-            )
-            extras_frames.append(
-                query_frame(
-                    conn,
-                    f"SELECT symbol, trade_date, turnover_rate, volume_ratio FROM kline_daily_extras"
-                    f" WHERE symbol IN ({ph}) AND trade_date >= ? AND trade_date <= ?",
-                    [*chunk, start_date, end_date],
+            if has_extras:
+                extras_frames.append(
+                    query_frame(
+                        conn,
+                        f"SELECT symbol, trade_date, turnover_rate, volume_ratio FROM kline_daily_extras"
+                        f" WHERE symbol IN ({ph}) AND trade_date >= %s AND trade_date <= %s",
+                        [*chunk, start_date, end_date],
+                    )
                 )
+        board = (
+            query_frame(
+                conn,
+                "SELECT symbol, trade_date, limit_flag, limit_times, first_time, fd_amount, amount,"
+                " float_mv, theme, synced_at FROM limit_board_daily WHERE trade_date >= %s AND trade_date <= %s",
+                [start_date, end_date],
             )
-        board = query_frame(
-            conn,
-            "SELECT symbol, trade_date, limit_flag, limit_times, first_time, fd_amount, amount,"
-            " float_mv, theme, synced_at FROM limit_board_daily WHERE trade_date >= ? AND trade_date <= ?",
-            [start_date, end_date],
+            if table_exists(conn, "limit_board_daily")
+            else pd.DataFrame()
         )
-        hsgt = query_frame(
-            conn,
-            "SELECT symbol, trade_date, market_type, amount, net_amount, buy_amount, sell_amount,"
-            " synced_at FROM hsgt_top10_daily WHERE trade_date >= ? AND trade_date <= ?",
-            [start_date, end_date],
+        hsgt = (
+            query_frame(
+                conn,
+                "SELECT symbol, trade_date, market_type, amount, net_amount, buy_amount, sell_amount,"
+                " synced_at FROM hsgt_top10_daily WHERE trade_date >= %s AND trade_date <= %s",
+                [start_date, end_date],
+            )
+            if table_exists(conn, "hsgt_top10_daily")
+            else pd.DataFrame()
         )
-        lhb = query_frame(
-            conn,
-            "SELECT symbol, trade_date, reason, amount, l_buy, l_sell, net_amount, synced_at"
-            " FROM dragon_tiger_daily WHERE trade_date >= ? AND trade_date <= ?",
-            [start_date, end_date],
+        lhb = (
+            query_frame(
+                conn,
+                "SELECT symbol, trade_date, reason, amount, l_buy, l_sell, net_amount, synced_at"
+                " FROM dragon_tiger_daily WHERE trade_date >= %s AND trade_date <= %s",
+                [start_date, end_date],
+            )
+            if table_exists(conn, "dragon_tiger_daily")
+            else pd.DataFrame()
         )
-        seats = query_frame(
-            conn,
-            "SELECT trade_date, symbol, seat_name, side, buy_amount, sell_amount, net_amount,"
-            " seat_count, synced_at FROM dragon_tiger_seat_daily WHERE trade_date >= ? AND trade_date <= ?",
-            [start_date, end_date],
+        seats = (
+            query_frame(
+                conn,
+                "SELECT trade_date, symbol, seat_name, side, buy_amount, sell_amount, net_amount,"
+                " seat_count, synced_at FROM dragon_tiger_seat_daily WHERE trade_date >= %s AND trade_date <= %s",
+                [start_date, end_date],
+            )
+            if table_exists(conn, "dragon_tiger_seat_daily")
+            else pd.DataFrame()
         )
-        hot = query_frame(
-            conn, "SELECT seat_name, org_code, category FROM hot_money_seat"
+        hot = (
+            query_frame(
+                conn, "SELECT seat_name, org_code, category FROM hot_money_seat"
+            )
+            if table_exists(conn, "hot_money_seat")
+            else pd.DataFrame()
         )
-        calendar = query_frame(
-            conn,
-            "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date >= ? AND trade_date <= ?"
-            " ORDER BY trade_date ASC LIMIT ?",
-            [calendar_start or start_date, end_date, int(calendar_days)],
+        calendar = (
+            query_frame(
+                conn,
+                "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date >= %s AND trade_date <= %s"
+                " ORDER BY trade_date ASC LIMIT %s",
+                [calendar_start or start_date, end_date, int(calendar_days)],
+            )
+            if has_kline
+            else pd.DataFrame()
         )
-    finally:
-        conn.close()
 
     def _cat(frames: list[pd.DataFrame]) -> pd.DataFrame:
         filled = [f for f in frames if f is not None and not f.empty]

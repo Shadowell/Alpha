@@ -30,11 +30,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import pandas as pd
+
+from app.services.pg_pool import redact_dsn
+from app.services.pg_reader import (
+    available_columns,
+    open_readonly,
+    query_frame,
+    resolve_dsn,
+    table_exists,
+)
 
 from .feature_store import ensure_dir, write_dataframe, write_json
 from .labeling import (
@@ -106,55 +114,37 @@ MODE_DOC = {
 
 
 # ---------------------------------------------------------------------------
-# 只读数据访问（直接 SQL，不改存储层）
+# 只读数据访问（PostgreSQL）
 # ---------------------------------------------------------------------------
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (table,)).fetchone()
-    return row is not None
-
-
-def _available_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _connect_ro(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def load_limit_board_rows(
-    db_path: str | Path,
+    db_path: str | Path | None,
     *,
     start_date: str | None = None,
     end_date: str | None = None,
     symbols: Iterable[str] | None = None,
 ) -> pd.DataFrame:
     """读取 v3 打板主表；表不存在时返回空 DataFrame（调用方据此走日线代理）。"""
-    conn = _connect_ro(db_path)
-    try:
-        if not _table_exists(conn, "limit_board_daily"):
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
+        if not table_exists(conn, "limit_board_daily"):
             return pd.DataFrame(columns=list(LIMIT_BOARD_READ_COLUMNS))
-        cols = _available_columns(conn, "limit_board_daily")
+        cols = available_columns(conn, "limit_board_daily")
         read_cols = [c for c in LIMIT_BOARD_READ_COLUMNS if c in cols]
         query = f"SELECT {', '.join(read_cols)} FROM limit_board_daily WHERE 1=1"
         params: list[Any] = []
         if start_date and "trade_date" in cols:
-            query += " AND trade_date >= ?"
+            query += " AND trade_date >= %s"
             params.append(str(start_date))
         if end_date and "trade_date" in cols:
-            query += " AND trade_date <= ?"
+            query += " AND trade_date <= %s"
             params.append(str(end_date))
         if symbols:
             sym_list = [str(s) for s in symbols]
-            query += f" AND symbol IN ({','.join('?' for _ in sym_list)})"
+            query += f" AND symbol IN ({','.join('%s' for _ in sym_list)})"
             params.extend(sym_list)
         query += " ORDER BY symbol ASC, trade_date ASC"
-        frame = pd.read_sql_query(query, conn, params=params)
-    finally:
-        conn.close()
+        frame = query_frame(conn, query, params if params else None)
     if not frame.empty:
         frame["trade_date"] = frame["trade_date"].map(norm_trade_date)
         frame["symbol"] = frame["symbol"].astype(str)
@@ -162,35 +152,32 @@ def load_limit_board_rows(
 
 
 def load_daily_bars(
-    db_path: str | Path,
+    db_path: str | Path | None,
     *,
     start_date: str | None = None,
     end_date: str | None = None,
     symbols: Iterable[str] | None = None,
 ) -> pd.DataFrame:
     """读取日线（含标签窗口所需的前置 1 根与未来 H 根）。"""
-    conn = _connect_ro(db_path)
-    try:
-        if not _table_exists(conn, "kline_daily"):
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
+        if not table_exists(conn, "kline_daily"):
             return pd.DataFrame(columns=list(DAILY_READ_COLUMNS))
-        cols = _available_columns(conn, "kline_daily")
+        cols = available_columns(conn, "kline_daily")
         read_cols = [c for c in DAILY_READ_COLUMNS if c in cols]
         query = f"SELECT {', '.join(read_cols)} FROM kline_daily WHERE 1=1"
         params: list[Any] = []
         if start_date:
-            query += " AND trade_date >= ?"
+            query += " AND trade_date >= %s"
             params.append(str(start_date))
         if end_date:
-            query += " AND trade_date <= ?"
+            query += " AND trade_date <= %s"
             params.append(str(end_date))
         if symbols:
             sym_list = [str(s) for s in symbols]
-            query += f" AND symbol IN ({','.join('?' for _ in sym_list)})"
+            query += f" AND symbol IN ({','.join('%s' for _ in sym_list)})"
             params.extend(sym_list)
         query += " ORDER BY symbol ASC, trade_date ASC"
-        frame = pd.read_sql_query(query, conn, params=params)
-    finally:
-        conn.close()
+        frame = query_frame(conn, query, params if params else None)
     if frame.empty:
         return frame
     for col in ("open", "high", "low", "close", "volume", "amount"):
@@ -201,17 +188,18 @@ def load_daily_bars(
     return frame
 
 
-def load_auction_prices(db_path: str | Path, *, symbols: Iterable[str] | None = None) -> dict[tuple[str, str], float]:
+def load_auction_prices(
+    db_path: str | Path | None, *, symbols: Iterable[str] | None = None
+) -> dict[tuple[str, str], float]:
     """从 ``kline_minute`` 取每日 09:25/09:30 首根 bar 的开盘价作为竞价价代理。
 
     表不存在或无数据时返回空 dict —— 此时场景 B 自动退回 T+1 开盘价并置
     ``auction_proxy=1``（issue #23 风险项：竞价无权限时用开盘价代理）。
     """
-    conn = _connect_ro(db_path)
-    try:
-        if not _table_exists(conn, "kline_minute"):
+    with open_readonly(resolve_dsn(db_path), dict_rows=False) as conn:
+        if not table_exists(conn, "kline_minute"):
             return {}
-        cols = _available_columns(conn, "kline_minute")
+        cols = available_columns(conn, "kline_minute")
         needed = {"symbol", "trade_date", "open"}
         if not needed.issubset(cols):
             return {}
@@ -226,12 +214,10 @@ def load_auction_prices(db_path: str | Path, *, symbols: Iterable[str] | None = 
         params: list[Any] = []
         if symbols:
             sym_list = [str(s) for s in symbols]
-            query += f" AND symbol IN ({','.join('?' for _ in sym_list)})"
+            query += f" AND symbol IN ({','.join('%s' for _ in sym_list)})"
             params.extend(sym_list)
         query += " ORDER BY symbol ASC, trade_date ASC, bar_time ASC"
-        frame = pd.read_sql_query(query, conn, params=params)
-    finally:
-        conn.close()
+        frame = query_frame(conn, query, params if params else None)
     out: dict[tuple[str, str], float] = {}
     if frame.empty:
         return out
@@ -522,7 +508,7 @@ def _prev_recorded_date(limit_rows: Mapping[str, Any], date: str) -> str | None:
 
 
 def build_executable_label_dataset(
-    db_path: str | Path,
+    db_path: str | Path | None,
     output_dir: str | Path | None = None,
     *,
     mode: str = MODE_ALL_LIMIT_UP,
@@ -534,7 +520,7 @@ def build_executable_label_dataset(
     allow_daily_fallback: bool = True,
     use_auction_proxy: bool = True,
 ) -> dict[str, Any]:
-    """从 SQLite 底座生成可执行标签数据集，并按需写产物文件。
+    """从 PostgreSQL 市场库生成可执行标签数据集，并按需写产物文件。
 
     产物（写入调用方传入的 ``output_dir``，与既有 FirstLimit 样本目录同级）：
 
@@ -545,14 +531,12 @@ def build_executable_label_dataset(
     * ``labels_embargo.json``  —— 走查切分（walk-forward + embargo）示例
     """
     cfg = cfg or ExecutableLabelConfig()
-    db_path = Path(db_path)
-    if not db_path.exists():
-        raise FileNotFoundError(f"数据库不存在: {db_path}")
+    dsn = resolve_dsn(db_path)
 
-    limit_frame = load_limit_board_rows(db_path, start_date=start_date, end_date=end_date, symbols=symbols)
+    limit_frame = load_limit_board_rows(dsn, start_date=start_date, end_date=end_date, symbols=symbols)
     # 日线需要覆盖 [start - 1 根, end + H 根]，这里直接放宽窗口再按 signal 过滤
-    bars_frame = load_daily_bars(db_path, start_date=None, end_date=None, symbols=symbols)
-    auction_map = load_auction_prices(db_path, symbols=symbols) if use_auction_proxy else {}
+    bars_frame = load_daily_bars(dsn, start_date=None, end_date=None, symbols=symbols)
+    auction_map = load_auction_prices(dsn, symbols=symbols) if use_auction_proxy else {}
 
     frame = build_label_frame(
         limit_frame=limit_frame,
@@ -570,7 +554,7 @@ def build_executable_label_dataset(
     calendar = sorted({str(d) for d in bars_frame["trade_date"].dropna().astype(str)}) if not bars_frame.empty else None
     meta["trading_calendar_days"] = int(len(calendar or []))
     meta["sources"] = {
-        "db_path": str(db_path),
+        "db_path": redact_dsn(dsn),
         "limit_board_rows_loaded": int(len(limit_frame)),
         "daily_bar_rows_loaded": int(len(bars_frame)),
         "auction_bars_loaded": int(len(auction_map)),

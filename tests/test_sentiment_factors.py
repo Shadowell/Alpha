@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from pathlib import Path
 
+import psycopg
 import pytest
 
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
 from app.services.sentiment_factors import (
     INTRADAY_OUTPUT_COLUMNS,
     OUTPUT_COLUMNS,
@@ -21,10 +22,6 @@ from app.services.sentiment_factors import (
     compute_sentiment_frame,
     limit_pct_for,
     normalize_symbol,
-)
-from app.services.sqlite_migrations import (
-    MARKET_KLINE_DB_MIGRATIONS,
-    apply_migrations,
 )
 
 UPDATED_AT = "2026-06-01T16:00:00+08:00"
@@ -44,22 +41,23 @@ MATURE = {"exclude_new_days": 0}
 
 
 @pytest.fixture()
-def db(tmp_path: Path):
-    path = tmp_path / "market_kline.db"
-    conn = sqlite3.connect(path)
-    apply_migrations(conn, MARKET_KLINE_DB_MIGRATIONS)
-    conn.commit()
-    yield path, conn
-    conn.close()
+def db(pg_dsn: str):
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+    with pg_connection(pg_dsn) as conn:
+        yield pg_dsn, conn
 
 
 def _kline(conn, symbol, trade_date, open_, high, low, close, amount=1_000.0):
     conn.execute(
         """
-        INSERT OR REPLACE INTO kline_daily(
+        INSERT INTO kline_daily(
             symbol, trade_date, open, high, low, close, volume, amount,
             updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(symbol, trade_date) DO UPDATE SET
+            open=excluded.open, high=excluded.high, low=excluded.low,
+            close=excluded.close, volume=excluded.volume, amount=excluded.amount,
+            updated_at=excluded.updated_at
         """,
         (symbol, trade_date, open_, high, low, close, 100.0, amount, UPDATED_AT),
     )
@@ -78,10 +76,14 @@ def _limit(
 ):
     conn.execute(
         """
-        INSERT OR REPLACE INTO limit_board_daily(
+        INSERT INTO limit_board_daily(
             symbol, trade_date, limit_flag, limit_times, close, name, theme,
             pct_chg, synced_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(symbol, trade_date) DO UPDATE SET
+            limit_flag=excluded.limit_flag, limit_times=excluded.limit_times,
+            close=excluded.close, name=excluded.name, theme=excluded.theme,
+            pct_chg=excluded.pct_chg, synced_at=excluded.synced_at
         """,
         (symbol, trade_date, flag, times, close, name, theme, pct_chg, UPDATED_AT),
     )
@@ -90,9 +92,12 @@ def _limit(
 def _index(conn, trade_date, close, pct_chg=None, ts_code="000001.SH"):
     conn.execute(
         """
-        INSERT OR REPLACE INTO index_daily(
+        INSERT INTO index_daily(
             ts_code, trade_date, close, pre_close, pct_chg, updated_at)
-        VALUES(?,?,?,?,?,?)
+        VALUES(%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+            close=excluded.close, pre_close=excluded.pre_close,
+            pct_chg=excluded.pct_chg, updated_at=excluded.updated_at
         """,
         (ts_code, trade_date, close, None, pct_chg, UPDATED_AT),
     )
@@ -101,8 +106,10 @@ def _index(conn, trade_date, close, pct_chg=None, ts_code="000001.SH"):
 def _flow(conn, trade_date, north_money=None):
     conn.execute(
         """
-        INSERT OR REPLACE INTO market_capital_flow(
-            trade_date, north_money, updated_at) VALUES(?,?,?)
+        INSERT INTO market_capital_flow(
+            trade_date, north_money, updated_at) VALUES(%s,%s,%s)
+        ON CONFLICT(trade_date) DO UPDATE SET
+            north_money=excluded.north_money, updated_at=excluded.updated_at
         """,
         (trade_date, north_money, UPDATED_AT),
     )
@@ -110,7 +117,10 @@ def _flow(conn, trade_date, north_money=None):
 
 def _name(conn, symbol, name):
     conn.execute(
-        "INSERT OR REPLACE INTO symbol_names(symbol, name, updated_at) VALUES(?,?,?)",
+        """
+        INSERT INTO symbol_names(symbol, name, updated_at) VALUES(%s,%s,%s)
+        ON CONFLICT(symbol) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at
+        """,
         (symbol, name, UPDATED_AT),
     )
 
@@ -120,10 +130,14 @@ def _minute(
 ):
     conn.execute(
         """
-        INSERT OR REPLACE INTO kline_minute(
+        INSERT INTO kline_minute(
             symbol, bar_time, trade_date, open, high, low, close, volume,
             amount, updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(symbol, bar_time) DO UPDATE SET
+            trade_date=excluded.trade_date, open=excluded.open, high=excluded.high,
+            low=excluded.low, close=excluded.close, volume=excluded.volume,
+            amount=excluded.amount, updated_at=excluded.updated_at
         """,
         (
             symbol,
@@ -173,8 +187,12 @@ def test_argument_validation(db):
         )
     with pytest.raises(ValueError):
         compute_sentiment_frame(path, "2026-06-05", "2026-06-01")
-    with pytest.raises(FileNotFoundError):
-        compute_sentiment_frame(path.parent / "missing.db", "2026-06-01", "2026-06-02")
+    with pytest.raises(psycopg.OperationalError):
+        compute_sentiment_frame(
+            "postgresql://127.0.0.1:1/missing?connect_timeout=1",
+            "2026-06-01",
+            "2026-06-02",
+        )
     assert "main" in VALID_MARKET_SCOPES
 
 

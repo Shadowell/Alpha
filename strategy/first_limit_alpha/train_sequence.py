@@ -11,6 +11,8 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from app.services.pg_reader import resolve_dsn
+
 from .backtest import FirstLimitBacktester
 from .feature_store import ensure_dir, write_dataframe, write_json
 from .schema import BacktestConfig
@@ -83,8 +85,8 @@ def _comparison(sequence_metrics: dict[str, Any], baseline_reference: dict[str, 
 
 
 class FirstLimitSequenceTrainer:
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None) -> None:
+        self.db_path = resolve_dsn(db_path)
 
     def train(
         self,

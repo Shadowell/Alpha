@@ -1,33 +1,41 @@
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from app.services.pg_reader import open_readonly, query_frame, resolve_dsn, table_exists
+
 from .schema import SequenceConfig
 
 
 class FirstLimitSequenceDatasetBuilder:
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None) -> None:
+        self.db_path = resolve_dsn(db_path)
 
     def _load_kline(self, symbols: list[str]) -> pd.DataFrame:
-        conn = sqlite3.connect(str(self.db_path))
-        placeholders = ",".join("?" for _ in symbols)
-        frame = pd.read_sql_query(
-            f"""
-            SELECT symbol, trade_date, open, high, low, close, volume, amount
-            FROM kline_daily
-            WHERE symbol IN ({placeholders})
-            ORDER BY symbol ASC, trade_date ASC
-            """,
-            conn,
-            params=symbols,
-        )
-        conn.close()
+        if not symbols:
+            return pd.DataFrame(
+                columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]
+            )
+        placeholders = ",".join("%s" for _ in symbols)
+        with open_readonly(self.db_path, dict_rows=False) as conn:
+            if not table_exists(conn, "kline_daily"):
+                return pd.DataFrame(
+                    columns=["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]
+                )
+            frame = query_frame(
+                conn,
+                f"""
+                SELECT symbol, trade_date, open, high, low, close, volume, amount
+                FROM kline_daily
+                WHERE symbol IN ({placeholders})
+                ORDER BY symbol ASC, trade_date ASC
+                """,
+                symbols,
+            )
         for col in ["open", "high", "low", "close", "volume", "amount"]:
             frame[col] = pd.to_numeric(frame[col], errors="coerce").fillna(0.0)
         frame["trade_date"] = frame["trade_date"].astype(str)

@@ -1,8 +1,8 @@
 """只读数据装载与 PIT 价格账本（issue #34 数据访问层）。
 
-只连 ``market_kline.db`` 的 #22 底座表，**以只读模式打开**（``mode=ro``，
-失败则退回 ``PRAGMA query_only=ON``），绝不写库、绝不触发迁移；
-单测请传入自己创建的 ``tmp_path`` 数据库，禁止指向仓库 ``data/*.db``。
+只连 PostgreSQL ``market`` Schema 的 #22 底座表，**以只读模式打开**
+（``autocommit=True`` + ``READ ONLY``），绝不写库、绝不触发迁移；
+单测请使用 ``pg_dsn`` 临时隔离 Schema，禁止污染生产库。
 
 PIT 口径
 --------
@@ -19,11 +19,20 @@ PIT 口径
 
 from __future__ import annotations
 
-import sqlite3
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+
+import psycopg
+
+from app.services.pg_reader import (
+    available_columns as _pg_available_columns,
+    open_readonly as _pg_open_readonly,
+    table_exists as _pg_table_exists,
+)
 
 SEAT_TABLE = "dragon_tiger_seat_daily"
 DRAGON_TABLE = "dragon_tiger_daily"
@@ -36,26 +45,45 @@ EXTRAS_TABLE = "kline_daily_extras"
 PROXY_LABEL_SOURCES = ("proxy.top_inst", "proxy:dragon_tiger_seat_daily")
 
 
-def open_readonly(db_path: str | Path) -> sqlite3.Connection:
-    """以只读方式打开市场库；文件不存在时抛出 ``FileNotFoundError``。"""
-    path = Path(db_path)
-    if not path.exists():
-        raise FileNotFoundError(f"市场数据库不存在: {path}")
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-    except sqlite3.OperationalError:
-        # WAL 库在只读模式下缺 -shm 时会失败；退回 query_only 保证不可写。
-        conn = sqlite3.connect(str(path), timeout=5.0)
-        conn.execute("PRAGMA query_only=ON")
-    conn.row_factory = sqlite3.Row
-    return conn
+class _ReadOnlyConnection:
+    """只读 PostgreSQL 连接包装器，同时兼容直接调用、``with`` 与 ``contextlib.closing``。"""
+
+    def __init__(self, cm: AbstractContextManager[psycopg.Connection[Any]]) -> None:
+        self._cm = cm
+        self._conn = cm.__enter__()
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cm.__exit__(None, None, None)
+
+    def __enter__(self) -> psycopg.Connection[Any]:
+        return self._conn
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cm.__exit__(exc_type, exc, tb)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
-def table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (table,)
-    ).fetchone()
-    return row is not None
+def open_readonly(db_path: str | Path | None = None) -> _ReadOnlyConnection:
+    """以只读方式打开 PostgreSQL 市场库连接（兼容 ``with`` 与 ``contextlib.closing``）。"""
+    return _ReadOnlyConnection(_pg_open_readonly(db_path, dict_rows=True))
+
+
+def table_exists(conn: Any, table: str) -> bool:
+    raw_conn = getattr(conn, "_conn", conn)
+    return _pg_table_exists(raw_conn, table)
 
 
 def _chunks(items: list[str], size: int = 400) -> Iterable[list[str]]:
@@ -63,14 +91,14 @@ def _chunks(items: list[str], size: int = 400) -> Iterable[list[str]]:
         yield items[start : start + size]
 
 
-def _rows_to_dicts(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+def _rows_to_dicts(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
 # ─── 数据可用性（PARTIAL 判定的依据）───────────────────────────────
 
 
-def data_availability(conn: sqlite3.Connection) -> dict[str, Any]:
+def data_availability(conn: Any) -> dict[str, Any]:
     """各底座的行数与最新交易日；空表要明确报出来，供验收项标 PARTIAL。"""
     out: dict[str, Any] = {}
     for key, table, date_col in (
@@ -107,7 +135,7 @@ def data_availability(conn: sqlite3.Connection) -> dict[str, Any]:
     return out
 
 
-def label_source_flags(conn: sqlite3.Connection) -> dict[str, Any]:
+def label_source_flags(conn: Any) -> dict[str, Any]:
     """游资名录是否来自 #22 的营业部名代理（决定 ``hot_money_label_is_proxy``）。"""
     if not table_exists(conn, LABEL_TABLE):
         return {
@@ -144,7 +172,7 @@ def label_source_flags(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def load_seat_events(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     start_date: str | None = None,
     upto_date: str,
@@ -154,36 +182,36 @@ def load_seat_events(
     """读取 ``trade_date <= upto_date`` 的席位明细（PIT 上界强制生效）。"""
     if not table_exists(conn, SEAT_TABLE):
         return []
-    sql = f"SELECT * FROM {SEAT_TABLE} WHERE trade_date <= ?"  # noqa: S608
+    sql = f"SELECT * FROM {SEAT_TABLE} WHERE trade_date <= %s"  # noqa: S608
     params: list[Any] = [upto_date]
     if start_date:
-        sql += " AND trade_date >= ?"
+        sql += " AND trade_date >= %s"
         params.append(start_date)
     symbol_list = [str(s).zfill(6) for s in symbols or []]
     if symbol_list:
-        marks = ",".join("?" for _ in symbol_list)
+        marks = ",".join("%s" for _ in symbol_list)
         sql += f" AND symbol IN ({marks})"
         params.extend(symbol_list)
-    sql += " ORDER BY trade_date ASC, symbol ASC, seat_name ASC LIMIT ?"
+    sql += " ORDER BY trade_date ASC, symbol ASC, seat_name ASC LIMIT %s"
     params.append(int(limit))
     return _rows_to_dicts(conn.execute(sql, params).fetchall())
 
 
 def load_dragon_tiger(
-    conn: sqlite3.Connection, *, upto_date: str, start_date: str | None = None
+    conn: Any, *, upto_date: str, start_date: str | None = None
 ) -> list[dict[str, Any]]:
     if not table_exists(conn, DRAGON_TABLE):
         return []
-    sql = f"SELECT * FROM {DRAGON_TABLE} WHERE trade_date <= ?"  # noqa: S608
+    sql = f"SELECT * FROM {DRAGON_TABLE} WHERE trade_date <= %s"  # noqa: S608
     params: list[Any] = [upto_date]
     if start_date:
-        sql += " AND trade_date >= ?"
+        sql += " AND trade_date >= %s"
         params.append(start_date)
     return _rows_to_dicts(conn.execute(sql, params).fetchall())
 
 
 def load_board_rows(
-    conn: sqlite3.Connection, *, upto_date: str, start_date: str | None = None
+    conn: Any, *, upto_date: str, start_date: str | None = None
 ) -> list[dict[str, Any]]:
     """涨停板日线行（板型 / 题材 / 市值 / 连板高度），供偏好与交互项使用。"""
     if not table_exists(conn, BOARD_TABLE):
@@ -191,17 +219,17 @@ def load_board_rows(
     sql = (
         f"SELECT symbol, trade_date, limit_flag, limit_times, up_stat, board_type, "
         f"theme, float_mv, total_mv, close, pct_chg, amount, fd_amount "
-        f"FROM {BOARD_TABLE} WHERE trade_date <= ?"
+        f"FROM {BOARD_TABLE} WHERE trade_date <= %s"
     )  # noqa: S608
     params: list[Any] = [upto_date]
     if start_date:
-        sql += " AND trade_date >= ?"
+        sql += " AND trade_date >= %s"
         params.append(start_date)
     return _rows_to_dicts(conn.execute(sql, params).fetchall())
 
 
 def load_kline_rows(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     upto_date: str,
     start_date: str | None = None,
@@ -211,15 +239,15 @@ def load_kline_rows(
         return []
     sql = (
         f"SELECT k.symbol, k.trade_date, k.open, k.high, k.low, k.close, k.volume, k.amount "
-        f"FROM {KLINE_TABLE} k WHERE k.trade_date <= ?"
+        f"FROM {KLINE_TABLE} k WHERE k.trade_date <= %s"
     )  # noqa: S608
     params: list[Any] = [upto_date]
     if start_date:
-        sql += " AND k.trade_date >= ?"
+        sql += " AND k.trade_date >= %s"
         params.append(start_date)
     symbol_list = [str(s).zfill(6) for s in symbols or []]
     if symbol_list:
-        marks = ",".join("?" for _ in symbol_list)
+        marks = ",".join("%s" for _ in symbol_list)
         sql += f" AND k.symbol IN ({marks})"
         params.extend(symbol_list)
     sql += " ORDER BY k.symbol ASC, k.trade_date ASC"
@@ -227,23 +255,23 @@ def load_kline_rows(
 
 
 def load_adj_factors(
-    conn: sqlite3.Connection, *, upto_date: str, start_date: str | None = None
+    conn: Any, *, upto_date: str, start_date: str | None = None
 ) -> dict[tuple[str, str], float]:
     """``(symbol, trade_date) -> adj_factor``；表缺失或字段为空时返回空 dict。"""
     if not table_exists(conn, EXTRAS_TABLE):
         return {}
+    raw_conn = getattr(conn, "_conn", conn)
+    if "adj_factor" not in _pg_available_columns(raw_conn, EXTRAS_TABLE):
+        return {}
     sql = (
         f"SELECT symbol, trade_date, adj_factor FROM {EXTRAS_TABLE} "
-        "WHERE trade_date <= ? AND adj_factor IS NOT NULL"
+        "WHERE trade_date <= %s AND adj_factor IS NOT NULL"
     )
     params: list[Any] = [upto_date]
     if start_date:
-        sql += " AND trade_date >= ?"
+        sql += " AND trade_date >= %s"
         params.append(start_date)
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError:
-        return {}
+    rows = conn.execute(sql, params).fetchall()
     return {
         (str(r["symbol"]).zfill(6), str(r["trade_date"])): float(r["adj_factor"])
         for r in rows
@@ -339,7 +367,7 @@ class PitPriceBook:
 
 
 def build_price_book(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     as_of_date: str,
     start_date: str | None = None,

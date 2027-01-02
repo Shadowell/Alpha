@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -280,7 +279,7 @@ def _seat_score_lookup(report: SeatProfileReport) -> dict[str, dict[str, Any]]:
 def build_hot_money_factors(
     db_path: str | Path | None = None,
     *,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
     as_of_date: str,
     config: HotMoneyFactorConfig | None = None,
     profiles: SeatProfileReport | None = None,

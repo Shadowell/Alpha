@@ -13,10 +13,12 @@ import math
 import random
 
 import pandas as pd
+import psycopg
 import pytest
 
 from app.services import limit_up_backtest as lb
-from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
 
 D0, D1, D2, D3, D4 = (
     "2026-01-05",
@@ -67,11 +69,135 @@ def board(
     }
 
 
+class _PgMarketSeed:
+    """测试专用 PostgreSQL 行情写入夹具（脱离旧 SQLite store）。"""
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+        migrate_namespace(dsn, "market", MARKET_PG_MIGRATIONS)
+
+    def upsert_symbol_klines(
+        self, symbol: str, rows: list[dict], updated_at: str
+    ) -> None:
+        payload = [
+            (
+                symbol,
+                r["trade_date"],
+                float(r["open"]),
+                float(r["high"]),
+                float(r["low"]),
+                float(r["close"]),
+                float(r["volume"]),
+                float(r["amount"]),
+                "test",
+                "",
+                updated_at,
+            )
+            for r in rows
+        ]
+        with pg_connection(self.dsn) as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO kline_daily(
+                    symbol, trade_date, open, high, low, close, volume, amount,
+                    source, fallback_reason, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    open=excluded.open, high=excluded.high, low=excluded.low,
+                    close=excluded.close, volume=excluded.volume, amount=excluded.amount,
+                    updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+
+    def upsert_daily_extras(self, rows: list[dict], updated_at: str) -> None:
+        payload = [
+            (
+                r["symbol"],
+                r["trade_date"],
+                r.get("circ_mv"),
+                r.get("up_limit"),
+                r.get("down_limit"),
+                r.get("adj_factor"),
+                updated_at,
+            )
+            for r in rows
+        ]
+        with pg_connection(self.dsn) as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO kline_daily_extras(
+                    symbol, trade_date, circ_mv, up_limit, down_limit, adj_factor, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    circ_mv=COALESCE(excluded.circ_mv, kline_daily_extras.circ_mv),
+                    up_limit=COALESCE(excluded.up_limit, kline_daily_extras.up_limit),
+                    down_limit=COALESCE(excluded.down_limit, kline_daily_extras.down_limit),
+                    adj_factor=COALESCE(excluded.adj_factor, kline_daily_extras.adj_factor),
+                    updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+
+    def upsert_limit_board_daily(self, rows: list[dict], synced_at: str) -> None:
+        payload = [
+            (
+                r["symbol"],
+                r["trade_date"],
+                r.get("limit_flag"),
+                r.get("first_time"),
+                r.get("open_times"),
+                r.get("limit_times"),
+                r.get("fd_amount"),
+                r.get("amount"),
+                r.get("close"),
+                r.get("float_mv"),
+                "tushare.limit_list_d",
+                synced_at,
+            )
+            for r in rows
+        ]
+        with pg_connection(self.dsn) as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO limit_board_daily(
+                    symbol, trade_date, limit_flag, first_time, open_times, limit_times,
+                    fd_amount, amount, close, float_mv, source, synced_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    limit_flag=COALESCE(excluded.limit_flag, limit_board_daily.limit_flag),
+                    first_time=COALESCE(excluded.first_time, limit_board_daily.first_time),
+                    open_times=COALESCE(excluded.open_times, limit_board_daily.open_times),
+                    limit_times=COALESCE(excluded.limit_times, limit_board_daily.limit_times),
+                    fd_amount=COALESCE(excluded.fd_amount, limit_board_daily.fd_amount),
+                    amount=COALESCE(excluded.amount, limit_board_daily.amount),
+                    close=COALESCE(excluded.close, limit_board_daily.close),
+                    float_mv=COALESCE(excluded.float_mv, limit_board_daily.float_mv),
+                    synced_at=excluded.synced_at
+                """,
+                payload,
+            )
+
+    def upsert_index_daily(self, rows: list[dict], updated_at: str) -> None:
+        payload = [
+            (r["ts_code"], r["trade_date"], r.get("close"), updated_at) for r in rows
+        ]
+        with pg_connection(self.dsn) as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO index_daily(ts_code, trade_date, close, updated_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                    close=excluded.close, updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+
+
 @pytest.fixture()
-def market_db(tmp_path):
-    """构造离线合成行情库（金额单位元；数据均为合成，不复用真实标的）。"""
-    db = tmp_path / "market_kline.db"
-    store = KlineSQLiteStore(str(db))
+def market_db(pg_dsn):
+    """构造离线合成行情库（PostgreSQL 隔离 Schema，金额单位元）。"""
+    store = _PgMarketSeed(pg_dsn)
     lu_d1 = [bar(D0, 10, 10, 10, 10, 1e8), bar(D1, 10.5, 11.0, 10.4, 11.0, 2e8)]
 
     # 001000 填充标的：保证 5 天交易日历完整
@@ -504,7 +630,7 @@ def market_db(tmp_path):
         ],
         "u",
     )
-    return str(db)
+    return pg_dsn
 
 
 def sig(symbol, date=D1):
@@ -951,8 +1077,10 @@ def test_validation_errors(market_db):
         run(market_db, [{"signal_date": D1}])
     with pytest.raises(TypeError):
         run(market_db, 123)
-    with pytest.raises(FileNotFoundError):
-        lb.run_limit_up_backtest([sig("001001")], db_path="data/不存在的库.db")
+    with pytest.raises(psycopg.OperationalError):
+        lb.run_limit_up_backtest(
+            [sig("001001")], db_path="postgresql://127.0.0.1:1/nonexistent?connect_timeout=1"
+        )
 
 
 def test_queue_fill_probability_model_monotonic(market_db):

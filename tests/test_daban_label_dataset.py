@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import json
 import socket
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
+import psycopg
 import pytest
 
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
+from app.services.pg_reader import open_readonly
 from strategy.first_limit_alpha import label_engine as le
 from strategy.first_limit_alpha.labeling import (
     FEATURE_SAFE_COLUMNS,
@@ -29,34 +32,6 @@ from strategy.first_limit_alpha.labeling import (
     UNFILLED_NO_NEXT_BAR,
     ExecutableLabelConfig,
 )
-
-LIMIT_DDL = """
-CREATE TABLE limit_board_daily (
-    symbol TEXT NOT NULL, trade_date TEXT NOT NULL, ts_code TEXT, name TEXT, industry TEXT,
-    limit_flag TEXT, first_time TEXT, last_time TEXT, open_times INTEGER, limit_times INTEGER,
-    up_stat TEXT, fd_amount REAL, amount REAL, limit_amount REAL, turnover_ratio REAL,
-    float_mv REAL, total_mv REAL, close REAL, pct_chg REAL, board_type TEXT, theme TEXT,
-    limit_reason TEXT, source TEXT NOT NULL DEFAULT 'tushare.limit_list_d',
-    synced_at TEXT NOT NULL, PRIMARY KEY (symbol, trade_date)
-)
-"""
-
-DAILY_DDL = """
-CREATE TABLE kline_daily (
-    symbol TEXT NOT NULL, trade_date TEXT NOT NULL, open REAL, high REAL, low REAL,
-    close REAL, volume REAL, amount REAL, source TEXT NOT NULL DEFAULT 'test',
-    fallback_reason TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
-    PRIMARY KEY (symbol, trade_date)
-)
-"""
-
-MINUTE_DDL = """
-CREATE TABLE kline_minute (
-    symbol TEXT NOT NULL, bar_time TEXT NOT NULL, trade_date TEXT NOT NULL,
-    open REAL, high REAL, low REAL, close REAL, volume REAL,
-    PRIMARY KEY (symbol, bar_time)
-)
-"""
 
 LIMIT_COLUMNS = (
     "symbol,trade_date,ts_code,name,industry,limit_flag,first_time,last_time,open_times,limit_times,"
@@ -155,15 +130,13 @@ def build_series(
     return daily_rows, limit_rows
 
 
-def write_db(db_path: Path, specs: list[dict], *, with_limit_table: bool = True, with_minute: bool = False) -> Path:
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(DAILY_DDL)
-    if with_limit_table:
-        conn.executescript(LIMIT_DDL)
-    if with_minute:
-        conn.executescript(MINUTE_DDL)
+def write_db(
+    pg_dsn: str, specs: list[dict], *, with_limit_table: bool = True, with_minute: bool = False
+) -> str:
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
     all_daily: list[tuple] = []
     all_limit: list[tuple] = []
+    all_minute: list[tuple] = []
     for spec in specs:
         daily, limits = build_series(
             spec["symbol"],
@@ -180,21 +153,45 @@ def write_db(db_path: Path, specs: list[dict], *, with_limit_table: bool = True,
             for idx in spec["auction_day_indices"]:
                 date = TRADE_DATES[idx]
                 px = daily[idx][3]  # 该日开盘价
-                conn.execute(
-                    "INSERT INTO kline_minute(symbol,bar_time,trade_date,open,high,low,close,volume) VALUES (?,?,?,?,?,?,?,?)",
-                    (spec["symbol"], f"{date} 09:25:00", date, px, px, px, px, 1000.0),
+                all_minute.append(
+                    (
+                        spec["symbol"],
+                        f"{date} 09:25:00",
+                        date,
+                        px,
+                        px,
+                        px,
+                        px,
+                        1000.0,
+                        px * 1000.0,
+                        "test",
+                        "2024-07-01 15:30:00",
+                    )
                 )
     daily_rows = [tuple(row) + ("test", "", "2024-07-01 15:30:00") for row in all_daily]
-    conn.executemany(
-        "INSERT INTO kline_daily(symbol,trade_date,open,high,low,close,volume,amount,source,fallback_reason,updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        daily_rows,
-    )
-    if with_limit_table and all_limit:
-        conn.executemany(f"INSERT INTO limit_board_daily({LIMIT_COLUMNS}) VALUES ({','.join('?' * 24)})", all_limit)
-    conn.commit()
-    conn.close()
-    return db_path
+    with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+        if not with_limit_table:
+            cur.execute("DROP TABLE IF EXISTS limit_board_daily")
+        if not with_minute:
+            cur.execute("DROP TABLE IF EXISTS kline_minute")
+        if daily_rows:
+            cur.executemany(
+                "INSERT INTO kline_daily(symbol,trade_date,open,high,low,close,volume,amount,source,fallback_reason,updated_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                daily_rows,
+            )
+        if with_limit_table and all_limit:
+            cur.executemany(
+                f"INSERT INTO limit_board_daily({LIMIT_COLUMNS}) VALUES ({','.join(['%s'] * 24)})",
+                all_limit,
+            )
+        if with_minute and all_minute:
+            cur.executemany(
+                "INSERT INTO kline_minute(symbol,bar_time,trade_date,open,high,low,close,volume,amount,source,updated_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                all_minute,
+            )
+    return pg_dsn
 
 
 # 固定标的池：首板 / 一字 / 连板 / 反包 / 炸板 / 创业板 / 北交所
@@ -211,12 +208,12 @@ SPECS = [
 
 
 @pytest.fixture()
-def db(tmp_path: Path) -> Path:
-    return write_db(tmp_path / "market_kline.db", SPECS)
+def db(pg_dsn: str) -> str:
+    return write_db(pg_dsn, SPECS)
 
 
 @pytest.fixture()
-def labels(db: Path, tmp_path: Path) -> tuple[pd.DataFrame, dict]:
+def labels(db: str, tmp_path: Path) -> tuple[pd.DataFrame, dict]:
     out = tmp_path / "labels"
     meta = le.build_executable_label_dataset(db, out, mode="all")
     frame = pd.read_csv(out / le.LABELS_FILE, dtype={"symbol": str, "trade_date": str})
@@ -371,10 +368,10 @@ def test_broken_board_rows_are_filled_and_lossy(labels):
     assert fade["entry_price_A"] == pytest.approx(round(fade["prev_close"] * 1.1, 2))
 
 
-def test_t_plus_1_suspension_marks_scene_b_unfilled(tmp_path: Path):
+def test_t_plus_1_suspension_marks_scene_b_unfilled(pg_dsn: str):
     """T+1 停牌（日线在 T 日之后中断）→ 场景 B 不可成交，溢价/收益全空。"""
     specs = [{"symbol": "600201", "events": {5: ("turnover", 1)}, "n_days": 140, "truncate_after": 5}]
-    db_path = write_db(tmp_path / "susp.db", specs)
+    db_path = write_db(pg_dsn, specs)
     frame = le.build_label_frame(
         limit_frame=le.load_limit_board_rows(db_path),
         bars_frame=le.load_daily_bars(db_path),
@@ -388,9 +385,9 @@ def test_t_plus_1_suspension_marks_scene_b_unfilled(tmp_path: Path):
     assert LS_INSUFFICIENT_HORIZON in row["label_status"]
 
 
-def test_auction_price_from_minute_bar_is_used_then_proxy_flagged(tmp_path: Path):
+def test_auction_price_from_minute_bar_is_used_then_proxy_flagged(pg_dsn: str):
     specs = [{"symbol": "600301", "events": {5: ("turnover", 1)}, "auction_day_indices": [6]}]
-    db_path = write_db(tmp_path / "auction.db", specs, with_minute=True)
+    db_path = write_db(pg_dsn, specs, with_minute=True)
     frame = le.build_label_frame(
         limit_frame=le.load_limit_board_rows(db_path),
         bars_frame=le.load_daily_bars(db_path),
@@ -412,9 +409,9 @@ def test_auction_price_from_minute_bar_is_used_then_proxy_flagged(tmp_path: Path
     assert pd.isna(frame2.iloc[0]["next_auction_premium"])
 
 
-def test_next_day_one_word_limit_up_blocks_relay_entry(tmp_path: Path):
+def test_next_day_one_word_limit_up_blocks_relay_entry(pg_dsn: str):
     specs = [{"symbol": "600401", "events": {5: ("turnover", 1), 6: ("one_word", 2)}}]
-    db_path = write_db(tmp_path / "next_one_word.db", specs)
+    db_path = write_db(pg_dsn, specs)
     frame = le.build_label_frame(
         limit_frame=le.load_limit_board_rows(db_path),
         bars_frame=le.load_daily_bars(db_path),
@@ -431,8 +428,8 @@ def test_next_day_one_word_limit_up_blocks_relay_entry(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def test_daily_proxy_fallback_when_limit_table_empty(tmp_path: Path):
-    db_path = write_db(tmp_path / "no_limit.db", SPECS, with_limit_table=False)
+def test_daily_proxy_fallback_when_limit_table_empty(pg_dsn: str, tmp_path: Path):
+    db_path = write_db(pg_dsn, SPECS, with_limit_table=False)
     meta = le.build_executable_label_dataset(db_path, tmp_path / "out", mode="all_limit_up")
     frame = pd.read_csv(tmp_path / "out" / le.LABELS_FILE, dtype={"symbol": str, "trade_date": str})
     assert meta["sample_count"] == len(frame) > 0
@@ -442,26 +439,26 @@ def test_daily_proxy_fallback_when_limit_table_empty(tmp_path: Path):
     assert any("daily_proxy_dominant" in w for w in report["warnings"])
 
 
-def test_proxy_disabled_yields_empty_dataset(tmp_path: Path):
-    db_path = write_db(tmp_path / "no_limit2.db", SPECS, with_limit_table=False)
+def test_proxy_disabled_yields_empty_dataset(pg_dsn: str, tmp_path: Path):
+    db_path = write_db(pg_dsn, SPECS, with_limit_table=False)
     meta = le.build_executable_label_dataset(
         db_path, tmp_path / "out2", mode="all_limit_up", allow_daily_fallback=False
     )
     assert meta["sample_count"] == 0
 
 
-def test_missing_tables_are_graceful(tmp_path: Path):
-    db_path = tmp_path / "empty.db"
-    sqlite3.connect(str(db_path)).close()
-    meta = le.build_executable_label_dataset(db_path, tmp_path / "out3", mode="all_limit_up")
+def test_missing_tables_are_graceful(pg_dsn: str, tmp_path: Path):
+    meta = le.build_executable_label_dataset(pg_dsn, tmp_path / "out3", mode="all_limit_up")
     assert meta["sample_count"] == 0
     report = json.loads((tmp_path / "out3" / le.LABEL_REPORT_FILE).read_text(encoding="utf-8"))
     assert any("empty_dataset" in w for w in report["warnings"])
 
 
 def test_nonexistent_db_raises(tmp_path: Path):
-    with pytest.raises(FileNotFoundError):
-        le.build_executable_label_dataset(tmp_path / "nope.db", tmp_path / "out")
+    with pytest.raises(psycopg.OperationalError):
+        le.build_executable_label_dataset(
+            "postgresql://127.0.0.1:1/nope?connect_timeout=1", tmp_path / "out"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -469,11 +466,10 @@ def test_nonexistent_db_raises(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def market_calendar(db: Path) -> list[str]:
-    conn = sqlite3.connect(str(db))
-    rows = conn.execute("SELECT DISTINCT trade_date FROM kline_daily ORDER BY trade_date").fetchall()
-    conn.close()
-    return [str(r[0]) for r in rows]
+def market_calendar(db: str) -> list[str]:
+    with open_readonly(db) as conn:
+        rows = conn.execute("SELECT DISTINCT trade_date FROM kline_daily ORDER BY trade_date").fetchall()
+    return [str(r["trade_date"]) for r in rows]
 
 
 def test_walk_forward_folds_insert_embargo(labels, db):
@@ -561,9 +557,9 @@ def test_distribution_report_structure(labels):
     assert any("coverage_short_history" in w for w in report["warnings"]), "不足 3 年必须给验收告警"
 
 
-def test_rare_label_min_sample_protection(tmp_path: Path):
+def test_rare_label_min_sample_protection(pg_dsn: str):
     specs = [{"symbol": "600501", "events": {10: ("turnover", 1)}}]
-    db_path = write_db(tmp_path / "tiny.db", specs)
+    db_path = write_db(pg_dsn, specs)
     frame = le.build_label_frame(
         limit_frame=le.load_limit_board_rows(db_path),
         bars_frame=le.load_daily_bars(db_path),
@@ -586,9 +582,9 @@ def test_report_on_empty_frame():
 # ---------------------------------------------------------------------------
 
 
-def test_dates_normalized_when_source_uses_yyyymmdd(tmp_path: Path):
+def test_dates_normalized_when_source_uses_yyyymmdd(pg_dsn: str):
     specs = [{"symbol": "600601", "events": {5: ("turnover", 1)}, "date_format": "%Y%m%d"}]
-    db_path = write_db(tmp_path / "compact_dates.db", specs)
+    db_path = write_db(pg_dsn, specs)
     frame = le.build_label_frame(
         limit_frame=le.load_limit_board_rows(db_path),
         bars_frame=le.load_daily_bars(db_path),

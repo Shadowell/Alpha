@@ -5,11 +5,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from app.services.kline_store import KlineSQLiteStore
 from strategy.daban_hotmoney.factors import (
     HotMoneyFactorConfig,
     build_hot_money_factors,
@@ -18,7 +15,11 @@ from strategy.daban_hotmoney.factors import (
     hot_money_output_columns,
 )
 from strategy.daban_hotmoney.profile import SeatProfileConfig
-from strategy.daban_hotmoney.sample_data import make_hotmoney_fixture, write_fixture_db
+from strategy.daban_hotmoney.sample_data import (
+    FixtureRows,
+    make_hotmoney_fixture,
+    write_fixture_db,
+)
 
 SYNC_AT = "2026-01-01T17:00:00+08:00"
 DATES = [
@@ -94,11 +95,9 @@ def _board(symbol: str, date: str, **overrides: object) -> dict:
     return row
 
 
-def build_factor_db(tmp_path: Path) -> str:
+def build_factor_db(pg_dsn: str) -> str:
     """历史窗口（d0..d3）让 A/B 成为可靠席位，最后两天作为因子计算日。"""
-    store = KlineSQLiteStore(str(tmp_path / "factors.db"))
-    for symbol in ("600001", "600002", "600003"):
-        store.upsert_symbol_klines(symbol, _bars(0.05), SYNC_AT)
+    klines = {symbol: _bars(0.05) for symbol in ("600001", "600002", "600003")}
     history = []
     for i in range(4):
         history.append(_seat("600001", SEAT_A, buy=1.0e8, date=DATES[i]))
@@ -111,7 +110,6 @@ def build_factor_db(tmp_path: Path) -> str:
         # 买卖同席：A 在 600002 同日既买又卖
         _seat("600002", SEAT_A, buy=2.0e8, sell=1.5e8, date=DATES[5]),
     ]
-    store.upsert_dragon_tiger_seats(history + latest, SYNC_AT)
     boards = [
         _board("600001", DATES[5]),
         _board("600002", DATES[5], limit_times=1),
@@ -120,8 +118,7 @@ def build_factor_db(tmp_path: Path) -> str:
     ]
     boards += [_board("600001", DATES[i]) for i in range(4)]
     boards += [_board("600002", DATES[i]) for i in range(4)]
-    store.upsert_limit_board_daily(boards, SYNC_AT)
-    store.update_limit_board_theme(
+    themes = (
         [{"symbol": "600001", "trade_date": d, "theme": "测试算力", "board_type": "换手板"} for d in DATES]
         + [
             {
@@ -139,11 +136,16 @@ def build_factor_db(tmp_path: Path) -> str:
                 "theme": "测试无人",
                 "board_type": "换手板",
             }
-        ],
-        SYNC_AT,
+        ]
     )
-    store.upsert_hot_money_seats(
-        [
+    rows = FixtureRows(
+        dates=DATES,
+        symbols=["600001", "600002", "600003"],
+        klines=klines,
+        boards=boards,
+        themes=themes,
+        seats=history + latest,
+        hot_money_seats=[
             {
                 "seat_name": SEAT_A,
                 "org_code": "",
@@ -153,14 +155,13 @@ def build_factor_db(tmp_path: Path) -> str:
                 "source": "proxy.top_inst",
             }
         ],
-        SYNC_AT,
     )
-    return str(store.db_path)
+    return write_fixture_db(pg_dsn, rows, synced_at=SYNC_AT)
 
 
 @pytest.fixture()
-def factors(tmp_path):
-    db = build_factor_db(tmp_path)
+def factors(pg_dsn):
+    db = build_factor_db(pg_dsn)
     return build_hot_money_factors(
         db,
         as_of_date=DATES[5],
@@ -236,8 +237,8 @@ def test_unlisted_symbol_marks_missing(factors) -> None:
     assert row["hot_money_seats_detail"] == []
 
 
-def test_unreliable_seats_are_excluded_by_default(tmp_path) -> None:
-    db = build_factor_db(tmp_path)
+def test_unreliable_seats_are_excluded_by_default(pg_dsn) -> None:
+    db = build_factor_db(pg_dsn)
     strict = build_hot_money_factors(
         db,
         as_of_date=DATES[5],
@@ -274,9 +275,9 @@ def test_quality_report_on_empty_rows() -> None:
     assert all(value == 1.0 for value in report["missing_rates"].values())
 
 
-def test_factors_on_generated_fixture(tmp_path) -> None:
+def test_factors_on_generated_fixture(pg_dsn) -> None:
     rows = make_hotmoney_fixture(days=45, symbols=8, seed=11)
-    db = write_fixture_db(tmp_path / "gen.db", rows)
+    db = write_fixture_db(pg_dsn, rows)
     result = build_hot_money_factors(db, as_of_date=rows.dates[-3])
     assert result.rows
     scored = [row for row in result.rows if row["hot_money_alpha_score"] is not None]

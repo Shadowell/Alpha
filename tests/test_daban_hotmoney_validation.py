@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-from pathlib import Path
 
 import pytest
 
-from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
 from strategy.daban_hotmoney.follow import (
     ALLOWED_ENTRY_SCENES,
     REJECTED_ENTRY_SCENES,
@@ -29,21 +28,21 @@ from strategy.daban_hotmoney.source import open_readonly
 from strategy.daban_hotmoney.validation import (
     collect_follow_signals,
     evaluate_hot_money_release,
+    main as validation_main,
 )
 from strategy.first_limit_alpha.tiered_model import pit
 
 
-def _make_empty_db(tmp_path: Path) -> Path:
-    db_path = tmp_path / "empty_market.db"
-    KlineSQLiteStore(str(db_path))
-    return db_path
+def _make_empty_db(pg_dsn: str) -> str:
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+    return pg_dsn
 
 
 @pytest.mark.parametrize("scene", [*REJECTED_ENTRY_SCENES, "unknown_scene", ""])
 def test_collect_follow_signals_rejects_invalid_entry_scene(
-    tmp_path: Path, scene: str
+    pg_dsn: str, scene: str
 ) -> None:
-    db_path = _make_empty_db(tmp_path)
+    db_path = _make_empty_db(pg_dsn)
     with contextlib.closing(open_readonly(db_path)) as conn:
         with pytest.raises(ValueError):
             collect_follow_signals(
@@ -55,9 +54,9 @@ def test_collect_follow_signals_rejects_invalid_entry_scene(
 
 @pytest.mark.parametrize("scene", ALLOWED_ENTRY_SCENES)
 def test_collect_follow_signals_accepts_valid_entry_scenes_on_empty_db(
-    tmp_path: Path, scene: str
+    pg_dsn: str, scene: str
 ) -> None:
-    db_path = _make_empty_db(tmp_path)
+    db_path = _make_empty_db(pg_dsn)
     dates = ["2026-01-09", "2026-01-12"]
     with contextlib.closing(open_readonly(db_path)) as conn:
         signals, stats = collect_follow_signals(
@@ -73,9 +72,9 @@ def test_collect_follow_signals_accepts_valid_entry_scenes_on_empty_db(
     assert stats["per_date"] == {"2026-01-09": 0, "2026-01-12": 0}
 
 
-def test_collect_follow_signals_on_synthetic_fixture(tmp_path: Path) -> None:
+def test_collect_follow_signals_on_synthetic_fixture(pg_dsn: str) -> None:
     rows = make_hotmoney_fixture(days=30, symbols=6, seed=7)
-    db_path = write_fixture_db(tmp_path / "fixture.db", rows)
+    db_path = write_fixture_db(pg_dsn, rows)
     target_dates = rows.dates[-3:-1]
     with contextlib.closing(open_readonly(db_path)) as conn:
         signals, stats = collect_follow_signals(
@@ -91,9 +90,9 @@ def test_collect_follow_signals_on_synthetic_fixture(tmp_path: Path) -> None:
 
 
 def test_evaluate_hot_money_release_empty_db_returns_insufficient_data(
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
-    db_path = _make_empty_db(tmp_path)
+    db_path = _make_empty_db(pg_dsn)
     decision = evaluate_hot_money_release(
         db_path,
         as_of_date="2026-01-12",
@@ -113,10 +112,10 @@ def test_evaluate_hot_money_release_empty_db_returns_insufficient_data(
 
 
 def test_evaluate_hot_money_release_with_fixture_and_scene_guard(
-    tmp_path: Path,
+    pg_dsn: str,
 ) -> None:
     rows = make_hotmoney_fixture(days=20, symbols=6, seed=7)
-    db_path = write_fixture_db(tmp_path / "release_fixture.db", rows)
+    db_path = write_fixture_db(pg_dsn, rows)
 
     decision = evaluate_hot_money_release(
         db_path,
@@ -146,3 +145,14 @@ def test_pit_all_exports_exist() -> None:
     missing = [name for name in pit.__all__ if not hasattr(pit, name)]
     assert missing == []
     assert "left_date_max" not in pit.__all__
+
+
+def test_validation_cli_runs_against_pg_dsn(pg_dsn: str, capsys) -> None:
+    rows = make_hotmoney_fixture(days=15, symbols=5, seed=7)
+    dsn = write_fixture_db(pg_dsn, rows)
+    rc = validation_main(
+        ["--db", dsn, "--as-of", rows.as_of(), "validate", "--dates-from", "5", "--skip-backtest"]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] in {"reject", "keep"}

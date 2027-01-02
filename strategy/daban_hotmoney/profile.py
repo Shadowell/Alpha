@@ -30,7 +30,6 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
@@ -804,7 +803,7 @@ class SeatProfileReport:
 def build_seat_profiles(
     db_path: str | Path | None = None,
     *,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
     as_of_date: str,
     config: SeatProfileConfig | None = None,
     labels: Sequence[HotMoneyLabel] = HOT_MONEY_LABELS,
@@ -888,14 +887,14 @@ def _disclaimer() -> str:
 
 
 def _window_start(
-    conn: sqlite3.Connection, as_of_date: str, window_days: int
+    conn: Any, as_of_date: str, window_days: int
 ) -> str | None:
     """滚动窗口起点：``kline_daily`` 日历上 ``as_of`` 之前最近 ``window_days`` 个交易日。"""
     if not data_availability(conn)["kline_daily"]["rows"]:
         return None
     rows = conn.execute(
-        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= ? "
-        "ORDER BY trade_date DESC LIMIT ?",
+        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= %s "
+        "ORDER BY trade_date DESC LIMIT %s",
         (as_of_date, max(1, int(window_days))),
     ).fetchall()
     dates = sorted(str(r["trade_date"]) for r in rows)

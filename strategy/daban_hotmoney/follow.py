@@ -26,7 +26,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -143,8 +142,8 @@ def assert_entry_scene(entry_scene: str) -> str:
 
 
 def _acquire(
-    db_path: str | Path | None, conn: sqlite3.Connection | None
-) -> tuple[sqlite3.Connection, bool]:
+    db_path: str | Path | None, conn: Any | None
+) -> tuple[Any, bool]:
     if conn is not None:
         return conn, False
     if db_path is None:
@@ -155,7 +154,7 @@ def _acquire(
 def build_follow_signals(
     db_path: str | Path | None = None,
     *,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
     as_of_date: str,
     config: FollowConfig | None = None,
     factor_config: HotMoneyFactorConfig | None = None,
@@ -362,7 +361,7 @@ def _collect_avoidance(
 def explain_stock_hot_money(
     db_path: str | Path | None = None,
     *,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
     symbol: str,
     as_of_date: str,
     recent_events: int = 20,

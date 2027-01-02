@@ -11,12 +11,10 @@
 
 from __future__ import annotations
 
-import sqlite3
-from pathlib import Path
-
+import psycopg
 import pytest
 
-from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
 from strategy.daban_hotmoney.profile import (
     REASON_INSUFFICIENT_SAMPLE,
     STYLE_FIRST_BOARD,
@@ -38,6 +36,7 @@ from strategy.daban_hotmoney.profile import (
     profiles_frame,
     wilson_interval,
 )
+from strategy.daban_hotmoney.sample_data import FixtureRows, write_fixture_db
 from strategy.daban_hotmoney.source import (
     PitPriceBook,
     compute_event_outcome,
@@ -135,11 +134,7 @@ def _board_row(symbol: str, date: str, **overrides: object) -> dict:
     return row
 
 
-def build_db(tmp_path: Path, name: str = "market_kline.db") -> KlineSQLiteStore:
-    return KlineSQLiteStore(str(tmp_path / name))
-
-
-def write_small_db(store: KlineSQLiteStore) -> None:
+def write_small_db(pg_dsn: str) -> str:
     """固定小样本：A 高胜率、B 单次 100% 胜率、C 两次亏损、机构 / 北向 / 垃圾席位各一。"""
     klines = {
         # A 的四次买入次日都 +5%（d1..d4），第五次在 d5（结果日 d6 晚于 as_of）
@@ -150,41 +145,32 @@ def write_small_db(store: KlineSQLiteStore) -> None:
         "600003": _bars([0.0, 0.0, -0.08, 0.0, -0.08, 0.0, 0.0, 0.0, 0.0, 0.0]),
         "600004": _bars([0.0] * 10),
     }
-    for symbol, bars in klines.items():
-        store.upsert_symbol_klines(symbol, bars, SYNC_AT)
-
     boards = [_board_row("600001", DATES[i]) for i in range(6)] + [
         _board_row("600002", DATES[2], float_mv=8.0e9, close=20.0)
     ]
-    store.upsert_limit_board_daily(boards, SYNC_AT)
-    store.update_limit_board_theme(
-        [
-            {
-                "symbol": "600001",
-                "trade_date": DATES[i],
-                "theme": "测试算力",
-                "board_type": [
-                    "一字板",
-                    "T字板",
-                    "换手板",
-                    "换手板",
-                    "换手板",
-                    "换手板",
-                ][i],
-            }
-            for i in range(6)
-        ]
-        + [
-            {
-                "symbol": "600002",
-                "trade_date": DATES[2],
-                "theme": "测试机器人",
-                "board_type": "一字板",
-            }
-        ],
-        SYNC_AT,
-    )
-
+    themes = [
+        {
+            "symbol": "600001",
+            "trade_date": DATES[i],
+            "theme": "测试算力",
+            "board_type": [
+                "一字板",
+                "T字板",
+                "换手板",
+                "换手板",
+                "换手板",
+                "换手板",
+            ][i],
+        }
+        for i in range(6)
+    ] + [
+        {
+            "symbol": "600002",
+            "trade_date": DATES[2],
+            "theme": "测试机器人",
+            "board_type": "一字板",
+        }
+    ]
     seats = [
         _seat_row(SEAT_A, "600001", DATES[0], "buy"),
         _seat_row(SEAT_A, "600001", DATES[1], "buy"),
@@ -202,24 +188,13 @@ def write_small_db(store: KlineSQLiteStore) -> None:
         _seat_row(SEAT_NORTH, "600001", DATES[3], "buy"),
         _seat_row(SEAT_JUNK, "600001", DATES[3], "buy"),
     ]
-    store.upsert_dragon_tiger_seats(seats, SYNC_AT)
-    store.upsert_hot_money_seats(
-        [
-            {
-                "seat_name": SEAT_A,
-                "org_code": "",
-                "category": None,
-                "description": None,
-                "orgs": [SEAT_A],
-                "appear_count": 0,
-                "last_trade_date": DATES[5],
-                "source": "proxy.top_inst",
-            }
-        ],
-        SYNC_AT,
-    )
-    store.upsert_dragon_tiger(
-        [
+    rows = FixtureRows(
+        dates=DATES,
+        symbols=list(klines),
+        klines=klines,
+        boards=boards,
+        themes=themes,
+        dragon_tiger=[
             {
                 "symbol": "600001",
                 "trade_date": DATES[0],
@@ -232,15 +207,26 @@ def write_small_db(store: KlineSQLiteStore) -> None:
                 "net_amount": 2.0e8,
             }
         ],
-        SYNC_AT,
+        seats=seats,
+        hot_money_seats=[
+            {
+                "seat_name": SEAT_A,
+                "org_code": "",
+                "category": None,
+                "description": None,
+                "orgs": [SEAT_A],
+                "appear_count": 0,
+                "last_trade_date": DATES[5],
+                "source": "proxy.top_inst",
+            }
+        ],
     )
+    return write_fixture_db(pg_dsn, rows, synced_at=SYNC_AT)
 
 
 @pytest.fixture()
-def small_db(tmp_path) -> str:
-    store = build_db(tmp_path)
-    write_small_db(store)
-    return str(store.db_path)
+def small_db(pg_dsn) -> str:
+    return write_small_db(pg_dsn)
 
 
 # ─── 纯数学：收缩与区间 ───────────────────────────────────────────
@@ -366,11 +352,13 @@ def test_build_seat_events_merges_sides_and_skips_unmatched():
 
 def test_open_readonly_blocks_writes(small_db: str) -> None:
     conn = open_readonly(small_db)
-    with pytest.raises(sqlite3.OperationalError):
-        conn.execute("UPDATE kline_daily SET close = 1 WHERE symbol = '600001'")
-    conn.close()
-    with pytest.raises(FileNotFoundError):
-        open_readonly(Path(small_db).parent / "nope.db")
+    try:
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            conn.execute("UPDATE kline_daily SET close = 1 WHERE symbol = '600001'")
+    finally:
+        conn.close()
+    with pytest.raises(psycopg.OperationalError):
+        open_readonly("postgresql://127.0.0.1:1/nope?connect_timeout=1")
 
 
 def test_data_availability_and_label_proxy(small_db: str) -> None:
@@ -384,9 +372,9 @@ def test_data_availability_and_label_proxy(small_db: str) -> None:
     assert meta["hot_money_label_is_proxy"] == 1
 
 
-def test_data_availability_empty_db(tmp_path) -> None:
-    store = build_db(tmp_path, "empty.db")
-    with open_readonly(str(store.db_path)) as conn:
+def test_data_availability_empty_db(pg_dsn) -> None:
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+    with open_readonly(pg_dsn) as conn:
         availability = data_availability(conn)
         meta = label_source_flags(conn)
     assert availability["usable_for_profiling"] is False
@@ -541,25 +529,28 @@ def test_profiles_frame_and_report_shape(small_db: str) -> None:
         }
 
 
-def test_relay_success_rate_uses_board_limit_times(tmp_path) -> None:
+def test_relay_success_rate_uses_board_limit_times(pg_dsn) -> None:
     """连板接力成功率：A 的 2 板买入次日全部再板，B 的全部炸板 → 收缩后差距仍在。"""
-    store = build_db(tmp_path, "relay.db")
-    for symbol in ("600001", "600002"):
-        store.upsert_symbol_klines(symbol, _bars([0.0] + [0.10] * 9), SYNC_AT)
+    klines = {symbol: _bars([0.0] + [0.10] * 9) for symbol in ("600001", "600002")}
     boards = [_board_row("600001", DATES[i], limit_times=2) for i in range(5)]
     boards += [
         _board_row("600002", DATES[2], limit_times=2),
         _board_row("600002", DATES[3], limit_times=2, limit_flag="Z"),
         _board_row("600002", DATES[4], limit_times=None, limit_flag="Z"),
     ]
-    store.upsert_limit_board_daily(boards, SYNC_AT)
-    store.upsert_dragon_tiger_seats(
-        [_seat_row(SEAT_A, "600001", DATES[i], "buy") for i in range(4)]
-        + [_seat_row(SEAT_B, "600002", DATES[i], "buy") for i in (2, 3)],
-        SYNC_AT,
+    rows = FixtureRows(
+        dates=DATES,
+        symbols=["600001", "600002"],
+        klines=klines,
+        boards=boards,
+        seats=(
+            [_seat_row(SEAT_A, "600001", DATES[i], "buy") for i in range(4)]
+            + [_seat_row(SEAT_B, "600002", DATES[i], "buy") for i in (2, 3)]
+        ),
     )
+    dsn = write_fixture_db(pg_dsn, rows, synced_at=SYNC_AT)
     report = build_seat_profiles(
-        str(store.db_path), as_of_date=DATES[4], config=SeatProfileConfig(min_events=2)
+        dsn, as_of_date=DATES[4], config=SeatProfileConfig(min_events=2)
     )
     a = report.by_seat()[STD_A]
     b = report.by_seat()[STD_B]

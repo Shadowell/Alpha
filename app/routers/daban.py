@@ -6,8 +6,6 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
-from contextlib import closing
 from datetime import date, timedelta
 from typing import Any
 
@@ -19,6 +17,8 @@ from app.container import ServiceContainer
 from app.dependencies import get_container
 from app.services.error_response import error_detail
 from app.services.limit_up_backtest import run_limit_up_backtest
+from app.services.pg_pool import pg_connection
+from app.services.pg_reader import open_readonly, resolve_dsn
 from app.services.sentiment_factors import VALID_MARKET_SCOPES, compute_sentiment_frame
 from app.services.time_utils import now_cn
 
@@ -34,6 +34,19 @@ def _safe_float(val: Any) -> float | None:
         return None
     f = float(val)
     return f if pd.notna(f) else None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or pd.isna(val):
+        return None
+    return int(val)
+
+
+def _resolve_market_dsn(container: ServiceContainer) -> str:
+    return resolve_dsn(
+        getattr(container, "database_url", None)
+        or getattr(container, "kline_db_path", None)
+    )
 
 
 def _parse_optional_date(value: str | None, field_name: str) -> str | None:
@@ -82,11 +95,11 @@ async def compute_market_sentiment(
             detail=f"market_scope 仅支持: {', '.join(VALID_MARKET_SCOPES)}",
         )
 
-    db_path = container.kline_db_path
+    dsn = _resolve_market_dsn(container)
 
     def _run() -> list[dict[str, Any]]:
         frame = compute_sentiment_frame(
-            db_path, start_d, end_d, market_scope=req.market_scope
+            dsn, start_d, end_d, market_scope=req.market_scope
         )
         if frame.empty:
             return []
@@ -97,7 +110,7 @@ async def compute_market_sentiment(
             records.append(rec)
 
         if req.persist:
-            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            with pg_connection(dsn) as conn:
                 for rec in records:
                     conn.execute(
                         """
@@ -106,7 +119,7 @@ async def compute_market_sentiment(
                             limit_down_count, broken_board_rate, max_board_height,
                             first_board_count, continuation_count, promotion_rate,
                             payload_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT(trade_date) DO UPDATE SET
                             sentiment_score=excluded.sentiment_score,
                             regime=excluded.regime,
@@ -124,18 +137,17 @@ async def compute_market_sentiment(
                             str(rec.get("trade_date", "")),
                             _safe_float(rec.get("sentiment_score")),
                             str(rec.get("regime", "")),
-                            rec.get("limit_up_count"),
-                            rec.get("limit_down_count"),
+                            _safe_int(rec.get("limit_up_count")),
+                            _safe_int(rec.get("limit_down_count")),
                             _safe_float(rec.get("broken_board_rate")),
-                            rec.get("max_board_height"),
-                            rec.get("first_board_count"),
-                            rec.get("continuation_count"),
+                            _safe_int(rec.get("max_board_height")),
+                            _safe_int(rec.get("first_board_count")),
+                            _safe_int(rec.get("continuation_count")),
                             _safe_float(rec.get("promotion_rate")),
                             json.dumps(rec, ensure_ascii=False, default=str),
                             ts,
                         ),
                     )
-                conn.commit()
         return records
 
     try:
@@ -158,11 +170,10 @@ async def get_latest_market_sentiment(
     container: ServiceContainer = Depends(get_container),
 ) -> Any:
     """#25：读取最新一日市场情绪周期快照。"""
-    db_path = container.kline_db_path
+    dsn = _resolve_market_dsn(container)
 
     def _query() -> dict[str, Any] | None:
-        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_readonly(dsn) as conn:
             row = conn.execute(
                 "SELECT * FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT 1"
             ).fetchone()
@@ -189,13 +200,12 @@ async def get_market_sentiment_history(
     container: ServiceContainer = Depends(get_container),
 ) -> Any:
     """#25：读取历史市场情绪周期序列。"""
-    db_path = container.kline_db_path
+    dsn = _resolve_market_dsn(container)
 
     def _query() -> list[dict[str, Any]]:
-        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_readonly(dsn) as conn:
             rows = conn.execute(
-                "SELECT * FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT ?",
+                "SELECT * FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT %s",
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -235,7 +245,7 @@ async def post_daban_backtest(
         result = await asyncio.to_thread(
             run_limit_up_backtest,
             req.signals,
-            db_path=container.kline_db_path,
+            db_path=_resolve_market_dsn(container),
             as_of=as_of,
             mode=req.mode,
             initial_capital=req.initial_cash,
@@ -262,7 +272,7 @@ async def get_microstructure_quality(
     """#24：涨停微观结构与股性因子质量报告。"""
     dt = _parse_optional_date(as_of_date, "as_of_date") or now_cn().date().isoformat()
     sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else []
-    db_path = container.kline_db_path
+    dsn = _resolve_market_dsn(container)
 
     def _run() -> dict[str, Any]:
         from strategy.first_limit_alpha.microstructure_features import (
@@ -271,12 +281,15 @@ async def get_microstructure_quality(
 
         target_symbols = list(sym_list)
         if not target_symbols:
-            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            with open_readonly(dsn) as conn:
                 rows = conn.execute(
-                    "SELECT DISTINCT symbol FROM limit_board_daily ORDER BY trade_date DESC LIMIT 50"
+                    "SELECT symbol FROM limit_board_daily "
+                    "GROUP BY symbol ORDER BY MAX(trade_date) DESC LIMIT 50"
                 ).fetchall()
-                target_symbols = [str(r[0]) for r in rows if r and r[0]]
-        return microstructure_quality_report(db_path, target_symbols, dt)
+                target_symbols = [
+                    str(r["symbol"]) for r in rows if r and r.get("symbol")
+                ]
+        return microstructure_quality_report(dsn, target_symbols, dt)
 
     try:
         report = await asyncio.to_thread(_run)
@@ -325,7 +338,7 @@ async def post_daban_labels_build(
 
         res = await asyncio.to_thread(
             build_executable_label_dataset,
-            container.kline_db_path,
+            _resolve_market_dsn(container),
             None,
             mode=req.mode,
             start_date=start_d,

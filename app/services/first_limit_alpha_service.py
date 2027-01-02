@@ -9,6 +9,7 @@ import pandas as pd
 
 from app.services.data_provider import AkshareDataProvider
 from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_reader import resolve_dsn
 from app.services.sqlite_store import SQLiteStateStore
 from app.services.time_utils import now_cn
 from strategy.first_limit_alpha import (
@@ -67,6 +68,12 @@ class FirstLimitAlphaService:
             "meta": {},
         }
 
+    def _market_dsn(self) -> str:
+        return resolve_dsn(
+            getattr(self.kline_store, "dsn", None)
+            or getattr(self.kline_store, "db_path", None)
+        )
+
     async def _name_map(self) -> dict[str, str]:
         try:
             persisted = self.kline_store.load_symbol_names()
@@ -116,7 +123,7 @@ class FirstLimitAlphaService:
         label_cfg: LabelConfig | None = None,
     ) -> dict[str, Any]:
         out_dir = build_version_dir(self.root, "datasets", prefix="first_limit_alpha")
-        builder = FirstLimitAlphaDataBuilder(self.kline_store.db_path, name_map=await self._name_map())
+        builder = FirstLimitAlphaDataBuilder(self._market_dsn(), name_map=await self._name_map())
         result = builder.build_dataset(
             output_dir=out_dir,
             build_cfg=build_cfg,
@@ -155,7 +162,7 @@ class FirstLimitAlphaService:
     def build_features(self, feature_cfg: FeatureConfig | None = None) -> dict[str, Any]:
         samples = self._load_latest_samples()
         out_dir = build_version_dir(self.root, "features", prefix="first_limit_alpha")
-        result = FirstLimitFeatureBuilder(self.kline_store.db_path).build_features(samples, out_dir, feature_cfg=feature_cfg)
+        result = FirstLimitFeatureBuilder(self._market_dsn()).build_features(samples, out_dir, feature_cfg=feature_cfg)
         result["output_dir"] = str(out_dir)
         return result
 
@@ -177,7 +184,7 @@ class FirstLimitAlphaService:
         latest_model = self._latest_dir("models")
         if latest_model and (latest_model / "meta.json").exists():
             baseline_meta = read_json(latest_model / "meta.json")
-        result = FirstLimitSequenceTrainer(self.kline_store.db_path).train(
+        result = FirstLimitSequenceTrainer(self._market_dsn()).train(
             samples,
             out_dir,
             cfg=sequence_cfg,
@@ -252,7 +259,7 @@ class FirstLimitAlphaService:
                 "meta": {"error": "no trade dates found"},
             }
         target_dates = [trade_date] if trade_date else list(reversed(trade_dates[-int(cfg["max_backtrack_days"]) :]))
-        builder = FirstLimitAlphaDataBuilder(self.kline_store.db_path, name_map=await self._name_map())
+        builder = FirstLimitAlphaDataBuilder(self._market_dsn(), name_map=await self._name_map())
         selected_date = ""
         candidate_frame = pd.DataFrame()
         for idx, dt in enumerate(target_dates, start=1):
@@ -275,7 +282,7 @@ class FirstLimitAlphaService:
                 },
             }
         self.progress.update(phase="feature", detail=f"生成特征 {selected_date}", current=1, total=3)
-        feature_frame, feature_meta = FirstLimitFeatureBuilder(self.kline_store.db_path).transform_samples(
+        feature_frame, feature_meta = FirstLimitFeatureBuilder(self._market_dsn()).transform_samples(
             candidate_frame, feature_cfg=FeatureConfig()
         )
         self.progress.update(phase="score", detail=f"模型打分 {selected_date}", current=2, total=3)

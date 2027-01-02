@@ -6,11 +6,53 @@ import pandas as pd
 import pytest
 
 from app.services.first_limit_alpha_service import FirstLimitAlphaService
-from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection
 from strategy.first_limit_alpha.data_builder import FirstLimitAlphaDataBuilder
 from strategy.first_limit_alpha.features import FirstLimitFeatureBuilder
 from strategy.first_limit_alpha.modeling import FirstLimitBaselineTrainer
 from strategy.first_limit_alpha.schema import LabelConfig, SampleBuildConfig, SequenceConfig, TrainingConfig
+
+
+def _seed_klines(pg_dsn: str, symbol_bars: dict[str, list[dict]], updated_at: str) -> str:
+    migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
+    payload = [
+        (
+            symbol,
+            row["trade_date"],
+            float(row["open"]),
+            float(row["high"]),
+            float(row["low"]),
+            float(row["close"]),
+            float(row["volume"]),
+            float(row["amount"]),
+            "test",
+            "",
+            updated_at,
+        )
+        for symbol, bars in symbol_bars.items()
+        for row in bars
+    ]
+    if payload:
+        with pg_connection(pg_dsn) as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO kline_daily(
+                    symbol, trade_date, open, high, low, close, volume, amount,
+                    source, fallback_reason, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    open=excluded.open,
+                    high=excluded.high,
+                    low=excluded.low,
+                    close=excluded.close,
+                    volume=excluded.volume,
+                    amount=excluded.amount,
+                    updated_at=excluded.updated_at
+                """,
+                payload,
+            )
+    return pg_dsn
 
 
 def _symbol_rows(base_close: float, event_mode: str, start: str = "2026-01-01") -> list[dict]:
@@ -68,13 +110,18 @@ def _symbol_rows(base_close: float, event_mode: str, start: str = "2026-01-01") 
     return rows
 
 
-def test_data_builder_and_feature_builder(tmp_path: Path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
-    store.upsert_symbol_klines("600001", _symbol_rows(10.0, "strong"), "2026-04-22T11:00:00+08:00")
-    store.upsert_symbol_klines("600002", _symbol_rows(12.0, "weak"), "2026-04-22T11:00:00+08:00")
+def test_data_builder_and_feature_builder(tmp_path: Path, pg_dsn: str):
+    dsn = _seed_klines(
+        pg_dsn,
+        {
+            "600001": _symbol_rows(10.0, "strong"),
+            "600002": _symbol_rows(12.0, "weak"),
+        },
+        "2026-04-22T11:00:00+08:00",
+    )
 
     dataset_dir = tmp_path / "dataset"
-    builder = FirstLimitAlphaDataBuilder(store.db_path, name_map={"600001": "强势样本", "600002": "弱势样本"})
+    builder = FirstLimitAlphaDataBuilder(dsn, name_map={"600001": "强势样本", "600002": "弱势样本"})
     ds_meta = builder.build_dataset(
         dataset_dir,
         build_cfg=SampleBuildConfig(
@@ -94,19 +141,18 @@ def test_data_builder_and_feature_builder(tmp_path: Path):
     assert set(samples["symbol"].astype(str)) == {"600001", "600002"}
 
     feature_dir = tmp_path / "features"
-    ft_meta = FirstLimitFeatureBuilder(store.db_path).build_features(samples, feature_dir)
+    ft_meta = FirstLimitFeatureBuilder(dsn).build_features(samples, feature_dir)
     features = pd.read_csv(feature_dir / "features.csv")
     assert ft_meta["feature_count"] >= 30
     assert "market_mean_return" in features.columns
     assert "interaction_market_x_limit" in features.columns
 
 
-def test_build_candidate_frame_returns_latest_first_limit(tmp_path: Path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_build_candidate_frame_returns_latest_first_limit(pg_dsn: str):
     rows = _symbol_rows(10.0, "strong")
-    store.upsert_symbol_klines("600001", rows, "2026-04-22T11:00:00+08:00")
+    dsn = _seed_klines(pg_dsn, {"600001": rows}, "2026-04-22T11:00:00+08:00")
     target_date = rows[24]["trade_date"]
-    builder = FirstLimitAlphaDataBuilder(store.db_path, name_map={"600001": "强势样本"})
+    builder = FirstLimitAlphaDataBuilder(dsn, name_map={"600001": "强势样本"})
     candidates = builder.build_candidate_frame(
         trade_date=target_date,
         build_cfg=SampleBuildConfig(
@@ -180,12 +226,11 @@ def test_baseline_trainer_excludes_future_columns(tmp_path: Path):
     assert result["backtest"]["summary"]["trade_count"] >= 1
 
 
-def test_sequence_trainer_small_sample_returns_graceful_result(tmp_path: Path):
+def test_sequence_trainer_small_sample_returns_graceful_result(tmp_path: Path, pg_dsn: str):
     pytest.importorskip("torch")
     from strategy.first_limit_alpha.train_sequence import FirstLimitSequenceTrainer
 
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
-    store.upsert_symbol_klines("600001", _symbol_rows(10.0, "strong"), "2026-04-22T11:00:00+08:00")
+    dsn = _seed_klines(pg_dsn, {"600001": _symbol_rows(10.0, "strong")}, "2026-04-22T11:00:00+08:00")
     samples = pd.DataFrame(
         [
             {
@@ -197,25 +242,26 @@ def test_sequence_trainer_small_sample_returns_graceful_result(tmp_path: Path):
             }
         ]
     )
-    result = FirstLimitSequenceTrainer(store.db_path).train(samples, tmp_path / "sequence", cfg=SequenceConfig(seq_len=10, epochs=1))
+    result = FirstLimitSequenceTrainer(dsn).train(samples, tmp_path / "sequence", cfg=SequenceConfig(seq_len=10, epochs=1))
     assert result["ok"] is False
     assert result["reason"] == "sequence samples too small"
 
 
-def test_sequence_trainer_outputs_metrics_and_predictions(tmp_path: Path):
+def test_sequence_trainer_outputs_metrics_and_predictions(tmp_path: Path, pg_dsn: str):
     pytest.importorskip("torch")
     from strategy.first_limit_alpha.train_sequence import FirstLimitSequenceTrainer
 
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
     name_map = {}
+    symbol_bars = {}
     for idx in range(40):
         symbol = f"600{idx+100:03d}"
         mode = "strong" if idx % 2 == 0 else "weak"
         name_map[symbol] = f"N{idx}"
-        store.upsert_symbol_klines(symbol, _symbol_rows(10.0 + idx * 0.1, mode), "2026-04-22T11:00:00+08:00")
+        symbol_bars[symbol] = _symbol_rows(10.0 + idx * 0.1, mode)
+    dsn = _seed_klines(pg_dsn, symbol_bars, "2026-04-22T11:00:00+08:00")
 
     dataset_dir = tmp_path / "dataset_seq"
-    samples_meta = FirstLimitAlphaDataBuilder(store.db_path, name_map=name_map).build_dataset(
+    samples_meta = FirstLimitAlphaDataBuilder(dsn, name_map=name_map).build_dataset(
         dataset_dir,
         build_cfg=SampleBuildConfig(
             lookback_days=15,
@@ -242,7 +288,7 @@ def test_sequence_trainer_outputs_metrics_and_predictions(tmp_path: Path):
         },
         "backtest": {"summary": {"cum_return": 0.01, "win_rate": 0.5, "max_drawdown": -0.05}},
     }
-    result = FirstLimitSequenceTrainer(store.db_path).train(
+    result = FirstLimitSequenceTrainer(dsn).train(
         samples,
         tmp_path / "sequence_full",
         cfg=SequenceConfig(seq_len=20, epochs=1, batch_size=128, hidden_size=16),
@@ -272,3 +318,47 @@ def test_graphic_pool_split_by_score_thresholds():
     assert [item["symbol"] for item in pools["buy"]] == ["600001"]
     assert [item["symbol"] for item in pools["focus"]] == ["600002"]
     assert [item["symbol"] for item in pools["candidate"]] == ["600003"]
+
+
+def test_service_forwards_pg_dsn_without_sqlite_file(tmp_path: Path, pg_dsn: str):
+    import asyncio
+    from types import SimpleNamespace
+
+    dsn = _seed_klines(
+        pg_dsn,
+        {
+            "600001": _symbol_rows(10.0, "strong"),
+            "600002": _symbol_rows(12.0, "weak"),
+        },
+        "2026-04-22T11:00:00+08:00",
+    )
+
+    class _FakeKlineStore:
+        def __init__(self, dsn_val: str) -> None:
+            self.dsn = dsn_val
+            self.db_path = tmp_path / "nonexistent_should_not_be_checked.db"
+
+        def load_symbol_names(self) -> dict[str, str]:
+            return {"600001": "强势样本", "600002": "弱势样本"}
+
+    svc = FirstLimitAlphaService(
+        kline_store=_FakeKlineStore(dsn),  # type: ignore[arg-type]
+        provider=SimpleNamespace(),  # type: ignore[arg-type]
+        artifact_root=tmp_path / "artifacts",
+    )
+    ds_meta = asyncio.run(
+        svc.build_dataset(
+            build_cfg=SampleBuildConfig(
+                lookback_days=15,
+                prior_limitup_window=15,
+                min_history_days=20,
+                max_consolidation_amp=0.18,
+                max_consolidation_volatility=0.03,
+                max_recent_spike=0.05,
+                min_avg_amount=1000.0,
+            ),
+        )
+    )
+    assert ds_meta["sample_count"] >= 2
+    ft_meta = svc.build_features()
+    assert ft_meta["feature_count"] >= 30

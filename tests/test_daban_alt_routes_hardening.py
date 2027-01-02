@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,26 +19,24 @@ from fastapi.testclient import TestClient
 
 from app.routers import alt_sentiment, daban, limit_board
 from app.services.alt_sentiment import AltSentimentService, AltSentimentStore
-from app.services.sqlite_migrations import MARKET_KLINE_DB_MIGRATIONS, apply_migrations
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
 
 
 def _build_app(
     tmp_path: Path,
+    pg_dsn: str,
     *,
     limit_board_service=None,
-    kline_db_path: Path | None = None,
+    migrate_market: bool = True,
     alt_service: AltSentimentService | None = None,
 ) -> tuple[TestClient, SimpleNamespace]:
-    kline_db = kline_db_path or (tmp_path / "market_kline.db")
-    if kline_db_path is None:
-        with sqlite3.connect(str(kline_db)) as conn:
-            apply_migrations(conn, MARKET_KLINE_DB_MIGRATIONS)
-            conn.commit()
+    if migrate_market:
+        migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS)
 
     alt_store = AltSentimentStore(db_path=str(tmp_path / "alt_sentiment.db"))
     svc = alt_service if alt_service is not None else AltSentimentService(store=alt_store)
     container = SimpleNamespace(
-        kline_db_path=kline_db,
+        kline_db_path=pg_dsn,
         limit_board_service=limit_board_service,
         alt_sentiment_store=alt_store,
         alt_sentiment_service=svc,
@@ -55,8 +52,8 @@ def _build_app(
 # ── daban.py 日期校验 ───────────────────────────────────────
 
 
-def test_daban_invalid_dates_and_ranges_return_400(tmp_path: Path):
-    client, _ = _build_app(tmp_path)
+def test_daban_invalid_dates_and_ranges_return_400(tmp_path: Path, pg_dsn: str):
+    client, _ = _build_app(tmp_path, pg_dsn)
 
     # sentiment/compute：非法日期、非法日历日、区间倒挂、非法 scope
     assert client.post(
@@ -114,18 +111,18 @@ def test_daban_invalid_dates_and_ranges_return_400(tmp_path: Path):
 # ── daban.py 异常脱敏与异步下放 ────────────────────────────
 
 
-def test_daban_routes_sanitize_internal_exceptions(tmp_path: Path, monkeypatch):
-    # 使用不存在表的独立库触发 SQLite 异常，同时对非查库分支 monkeypatch 敏感异常
-    broken_db = tmp_path / "broken_empty.db"
-    broken_db.write_bytes(b"")
-    client, _ = _build_app(tmp_path, kline_db_path=broken_db)
+def test_daban_routes_sanitize_internal_exceptions(
+    tmp_path: Path, pg_dsn: str, monkeypatch
+):
+    # 使用未建表的独立隔离 Schema 触发 PostgreSQL UndefinedTable，同时对其他分支注入敏感异常
+    client, _ = _build_app(tmp_path, pg_dsn, migrate_market=False)
 
-    secret = "sqlite-secret-internal-token-9981"
+    secret = "pg-secret-internal-token-9981"
 
     def _boom(*args, **kwargs):
         raise RuntimeError(f"internal failure: {secret}")
 
-    # latest / history 缺少 market_sentiment_daily 表 → SQLite OperationalError 必须脱敏
+    # latest / history 缺少 market_sentiment_daily 表 → DB 异常必须脱敏
     for path in ("/api/market/sentiment/latest", "/api/market/sentiment/history"):
         resp = client.get(path)
         assert resp.status_code == 500
@@ -133,7 +130,8 @@ def test_daban_routes_sanitize_internal_exceptions(tmp_path: Path, monkeypatch):
         assert body["error_id"].startswith("err_")
         assert resp.headers.get("X-Error-ID") == body["error_id"]
         assert "market_sentiment_daily" not in resp.text
-        assert "sqlite" not in resp.text.lower()
+        assert "psycopg" not in resp.text.lower()
+        assert "postgresql" not in resp.text.lower()
 
     # sentiment/compute
     monkeypatch.setattr(daban, "compute_sentiment_frame", _boom)
@@ -180,11 +178,13 @@ def test_daban_routes_sanitize_internal_exceptions(tmp_path: Path, monkeypatch):
     assert resp_val.json()["error_id"].startswith("err_")
 
 
-def test_daban_microstructure_default_query_runs_in_thread(tmp_path: Path, monkeypatch):
-    client, _ = _build_app(tmp_path)
+def test_daban_microstructure_default_query_runs_in_thread(
+    tmp_path: Path, pg_dsn: str, monkeypatch
+):
+    client, _ = _build_app(tmp_path, pg_dsn)
     orig_to_thread = asyncio.to_thread
     thread_calls: list[str] = []
-    orig_connect = daban.sqlite3.connect
+    orig_open_readonly = daban.open_readonly
     connect_in_thread: list[bool] = []
     in_to_thread = False
 
@@ -197,12 +197,12 @@ def test_daban_microstructure_default_query_runs_in_thread(tmp_path: Path, monke
         finally:
             in_to_thread = False
 
-    def spy_connect(*args, **kwargs):
+    def spy_open_readonly(*args, **kwargs):
         connect_in_thread.append(in_to_thread)
-        return orig_connect(*args, **kwargs)
+        return orig_open_readonly(*args, **kwargs)
 
     monkeypatch.setattr(daban.asyncio, "to_thread", spy_to_thread)
-    monkeypatch.setattr(daban.sqlite3, "connect", spy_connect)
+    monkeypatch.setattr(daban, "open_readonly", spy_open_readonly)
 
     resp = client.get("/api/daban/microstructure/quality?as_of_date=2026-10-22")
     assert resp.status_code == 200
@@ -213,9 +213,11 @@ def test_daban_microstructure_default_query_runs_in_thread(tmp_path: Path, monke
 # ── alt_sentiment.py 日期校验、异步下放与异常脱敏 ──────────
 
 
-def test_alt_sentiment_invalid_trade_date_returns_400(tmp_path: Path, monkeypatch):
+def test_alt_sentiment_invalid_trade_date_returns_400(
+    tmp_path: Path, pg_dsn: str, monkeypatch
+):
     monkeypatch.setenv("ALPHA_ALT_SENTIMENT_ENABLED", "true")
-    client, _ = _build_app(tmp_path)
+    client, _ = _build_app(tmp_path, pg_dsn)
 
     assert client.get("/api/alt-sentiment/factors/000001?trade_date=not-a-date").status_code == 400
     assert client.get("/api/alt-sentiment/factors/000001?trade_date=2026-02-30").status_code == 400
@@ -236,8 +238,10 @@ def test_alt_sentiment_invalid_trade_date_returns_400(tmp_path: Path, monkeypatc
     assert ok_cov.json()["trade_date"] == "2026-10-22"
 
 
-def test_alt_sentiment_offloads_sqlite_and_sanitizes_errors(tmp_path: Path, monkeypatch):
-    client, container = _build_app(tmp_path)
+def test_alt_sentiment_offloads_sqlite_and_sanitizes_errors(
+    tmp_path: Path, pg_dsn: str, monkeypatch
+):
+    client, container = _build_app(tmp_path, pg_dsn)
     orig_to_thread = asyncio.to_thread
     offloaded: list[str] = []
 
@@ -295,8 +299,8 @@ def test_alt_sentiment_offloads_sqlite_and_sanitizes_errors(tmp_path: Path, monk
 # ── limit_board.py 服务未初始化 503 防护 ───────────────────
 
 
-def test_limit_board_returns_503_when_service_uninitialized(tmp_path: Path):
-    client, _ = _build_app(tmp_path, limit_board_service=None)
+def test_limit_board_returns_503_when_service_uninitialized(tmp_path: Path, pg_dsn: str):
+    client, _ = _build_app(tmp_path, pg_dsn, limit_board_service=None)
 
     endpoints = [
         ("GET", "/api/data/tushare-capabilities"),
