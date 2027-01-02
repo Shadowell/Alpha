@@ -90,6 +90,7 @@ export function KlineChart({ bars, height = 310 }: KlineChartProps) {
       height,
       width: el.clientWidth,
       layout: {
+        attributionLogo: false,
         background: { type: ColorType.Solid, color: '#0C0F16' },
         textColor: '#94A3B8',
         fontFamily: '"JetBrains Mono", monospace',
@@ -105,13 +106,15 @@ export function KlineChart({ bars, height = 310 }: KlineChartProps) {
         horzLine: { color: 'rgba(148,163,184,0.35)', width: 1, style: 2, labelBackgroundColor: '#1E2638' },
       },
       rightPriceScale: {
-        borderColor: 'rgba(255,255,255,0.07)',
+        borderVisible: false,
         scaleMargins: { top: 0.08, bottom: 0.24 },
       },
       timeScale: {
         borderColor: 'rgba(255,255,255,0.07)',
         timeVisible: false,
-        rightOffset: 3,
+        rightOffset: 4,
+        fixLeftEdge: true,
+        fixRightEdge: false,
       },
     });
     chartRef.current = chart;
@@ -138,6 +141,8 @@ export function KlineChart({ bars, height = 310 }: KlineChartProps) {
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'volume',
+      lastValueVisible: false,
+      priceLineVisible: false,
     });
     chart.priceScale('volume').applyOptions({
       scaleMargins: { top: 0.78, bottom: 0 },
@@ -239,16 +244,21 @@ export function KlineChart({ bars, height = 310 }: KlineChartProps) {
               <button
                 key={ma.key}
                 type="button"
+                title={on ? `点击隐藏 ${ma.label} 均线` : `点击开启 ${ma.label} 均线`}
                 onClick={() => setVisibleMa((prev) => ({ ...prev, [ma.key]: !prev[ma.key] }))}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer ${
                   on
-                    ? 'bg-white/[0.06] text-[#F1F5F9]'
-                    : 'text-[#64748B] opacity-55 hover:opacity-100'
+                    ? 'border-white/[0.14] bg-white/[0.08] text-[#F1F5F9]'
+                    : 'border-white/[0.05] bg-transparent text-[#64748B] opacity-45 line-through hover:opacity-85'
                 }`}
               >
                 <span
                   className="h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: ma.color }}
+                  style={
+                    on
+                      ? { backgroundColor: ma.color }
+                      : { border: `1px solid ${ma.color}`, backgroundColor: 'transparent' }
+                  }
                 />
                 <span>{ma.label}</span>
                 {on && val !== null && val !== undefined && (

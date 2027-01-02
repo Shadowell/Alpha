@@ -22,6 +22,7 @@ import {
   fmtShortTime,
   fmtSignedMoney,
   fmtSignedPct,
+  formatPriceSource,
   normalizeSymbol,
 } from '@/lib/format';
 import type {
@@ -206,8 +207,44 @@ export function PaperWorkspace() {
     summary?.cash_utilization_pct ??
     (totalAsset > 0 ? Number(((marketValue / totalAsset) * 100).toFixed(1)) : 0);
 
+  const hasEquityData = closedPositions.length > 0 || openPositions.length > 0;
+
   // Build cumulative equity & drawdown curve chronologically
   const equityCurveOption = useMemo<EChartsOption>(() => {
+    if (!hasEquityData) {
+      return {
+        grid: { left: 56, right: 20, top: 24, bottom: 24 },
+        xAxis: {
+          type: 'category',
+          data: ['期初', 'T+1', 'T+2', 'T+3', '当前'],
+          axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
+          axisLabel: { color: '#64748B', fontSize: 10, fontFamily: '"JetBrains Mono", monospace' },
+        },
+        yAxis: {
+          type: 'value',
+          min: -10000,
+          max: 10000,
+          splitNumber: 4,
+          axisLabel: {
+            color: '#64748B',
+            fontSize: 10,
+            fontFamily: '"JetBrains Mono", monospace',
+            formatter: (v: number) => (v === 0 ? '¥0' : `${v > 0 ? '+' : ''}${(v / 1000).toFixed(0)}k`),
+          },
+          splitLine: { lineStyle: { color: 'rgba(255,255,255,0.04)' } },
+        },
+        series: [
+          {
+            name: '零轴基准',
+            type: 'line',
+            symbol: 'none',
+            lineStyle: { width: 1.5, type: 'dashed', color: 'rgba(148,163,184,0.35)' },
+            data: [0, 0, 0, 0, 0],
+          },
+        ],
+      };
+    }
+
     const chrono = [...closedPositions].sort((a, b) =>
       String(a.closed_at || '').localeCompare(String(b.closed_at || '')),
     );
@@ -225,13 +262,11 @@ export function PaperWorkspace() {
       equityVals.push(Number(cum.toFixed(2)));
       ddVals.push(Number(dd.toFixed(2)));
     }
-    if (openPositions.length > 0 || chrono.length > 0) {
-      const liveCum = cum + (summary?.total_float_pnl ?? 0);
-      const livePeak = Math.max(peak, liveCum);
-      labels.push('当前');
-      equityVals.push(Number(liveCum.toFixed(2)));
-      ddVals.push(Number((liveCum - livePeak).toFixed(2)));
-    }
+    const liveCum = cum + (summary?.total_float_pnl ?? 0);
+    const livePeak = Math.max(peak, liveCum);
+    labels.push('当前');
+    equityVals.push(Number(liveCum.toFixed(2)));
+    ddVals.push(Number((liveCum - livePeak).toFixed(2)));
 
     const latestPositive = (equityVals[equityVals.length - 1] ?? 0) >= 0;
     const lineColor = latestPositive ? '#F43F5E' : '#10B981';
@@ -299,7 +334,7 @@ export function PaperWorkspace() {
         },
       ],
     };
-  }, [closedPositions, openPositions.length, summary?.total_float_pnl]);
+  }, [hasEquityData, closedPositions, summary?.total_float_pnl]);
 
   if (summaryQuery.isLoading && positionsQuery.isLoading) {
     return (
@@ -329,12 +364,12 @@ export function PaperWorkspace() {
           {[
             {
               label: '总资产',
-              val: fmtMoney(totalAsset, 0),
-              cls: chgTextClass(totalAsset - initialCap),
+              val: fmtMoney(totalAsset, 2),
+              cls: totalAsset === initialCap ? 'text-[#F1F5F9]' : chgTextClass(totalAsset - initialCap),
             },
             {
               label: '可用现金',
-              val: fmtMoney(availableCash, 0),
+              val: fmtMoney(availableCash, 2),
               cls: 'text-[#F1F5F9]',
             },
             {
@@ -344,23 +379,23 @@ export function PaperWorkspace() {
             },
             {
               label: '持仓市值',
-              val: fmtMoney(marketValue, 0),
+              val: fmtMoney(marketValue, 2),
               cls: 'text-[#F1F5F9]',
             },
             {
               label: '浮动盈亏',
-              val: fmtSignedMoney(summary?.total_float_pnl, 0),
-              cls: chgTextClass(summary?.total_float_pnl),
+              val: (summary?.total_float_pnl ?? 0) === 0 ? fmtMoney(0, 2) : fmtSignedMoney(summary?.total_float_pnl, 2),
+              cls: (summary?.total_float_pnl ?? 0) === 0 ? 'text-[#F1F5F9]' : chgTextClass(summary?.total_float_pnl),
             },
             {
               label: '已实现盈亏',
-              val: fmtSignedMoney(summary?.total_realized_pnl, 0),
-              cls: chgTextClass(summary?.total_realized_pnl),
+              val: (summary?.total_realized_pnl ?? 0) === 0 ? fmtMoney(0, 2) : fmtSignedMoney(summary?.total_realized_pnl, 2),
+              cls: (summary?.total_realized_pnl ?? 0) === 0 ? 'text-[#F1F5F9]' : chgTextClass(summary?.total_realized_pnl),
             },
             {
               label: '最大回撤',
-              val: fmtMoney(summary?.max_drawdown ?? 0, 0),
-              cls: 'text-[#10B981]',
+              val: fmtMoney(summary?.max_drawdown ?? 0, 2),
+              cls: (summary?.max_drawdown ?? 0) > 0 ? 'text-[#F59E0B]' : 'text-[#F1F5F9]',
             },
             {
               label: `胜率 (${summary?.win_count ?? 0}/${summary?.lose_count ?? 0})`,
@@ -375,7 +410,7 @@ export function PaperWorkspace() {
           ].map((k) => (
             <div key={k.label} className="terminal-panel px-2.5 py-2">
               <div className="truncate text-[10.5px] text-[#64748B]">{k.label}</div>
-              <div className={`num mt-0.5 text-[13.5px] font-bold ${k.cls}`}>{k.val}</div>
+              <div className={`num mt-0.5 text-[13px] font-bold ${k.cls}`}>{k.val}</div>
             </div>
           ))}
         </section>
@@ -410,8 +445,18 @@ export function PaperWorkspace() {
               </button>
             </div>
           </div>
-          <div className="rounded border border-white/[0.06] bg-[#0C0F16] p-1.5">
+          <div className="relative rounded border border-white/[0.06] bg-[#0C0F16] p-1.5">
             <EChartBox option={equityCurveOption} height={225} />
+            {!hasEquityData && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="rounded-md border border-white/[0.08] bg-[#11151E]/90 px-4 py-2.5 text-center backdrop-blur-xs">
+                  <div className="text-xs font-medium text-[#F1F5F9]">暂无成交与持仓记录</div>
+                  <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    完成首笔模拟下单后，系统将实时绘制累计盈亏与动态回撤曲线
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -558,7 +603,7 @@ export function PaperWorkspace() {
             ))}
           </div>
           <span className="text-[11px] text-[#64748B] flex items-center gap-1">
-            <Briefcase className="h-3 w-3" /> 行情源：{summary?.price_source || '--'}
+            <Briefcase className="h-3 w-3" /> 行情源：{formatPriceSource(summary?.price_source)}
           </span>
         </div>
 

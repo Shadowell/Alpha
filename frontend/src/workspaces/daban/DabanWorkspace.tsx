@@ -6,6 +6,7 @@ import {
   Flame,
   History,
   Layers,
+  LineChart,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -24,6 +25,7 @@ import {
   fmtRatioPct,
   fmtSignedAmount,
   fmtSignedPct,
+  formatRiskLevel,
   getRegimeStyle,
 } from '@/lib/format';
 import type {
@@ -146,6 +148,33 @@ export function DabanWorkspace() {
   const sentiment = data?.sentiment;
   const regimeStyle = getRegimeStyle(timingPlan?.regime ?? sentiment?.regime);
 
+  // Map symbol -> fd_amount from limit_board.up for tiering 1-board capsules
+  const upFdMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of data?.limit_board?.up ?? []) {
+      const fd = item.fd_amount ?? (item.fd_amount_yi != null ? item.fd_amount_yi * 1e8 : null);
+      if (fd != null && fd > 0) map.set(item.symbol, fd);
+    }
+    return map;
+  }, [data?.limit_board?.up]);
+
+  // Deduplicate conflicting high-board forbidden lines
+  const dedupedForbidden = useMemo(() => {
+    const raw = timingPlan?.forbidden ?? [];
+    const out: string[] = [];
+    let hasHighBoardRule = false;
+    for (const line of raw) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/禁止.*板/.test(trimmed)) {
+        if (hasHighBoardRule) continue;
+        hasHighBoardRule = true;
+      }
+      if (!out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  }, [timingPlan?.forbidden]);
+
   // Pyramid tiers: group ladder levels into 4板+, 3板, 2板, 1板
   const pyramidTiers = useMemo(() => {
     const raw = data?.limit_ladder ?? [];
@@ -161,7 +190,7 @@ export function DabanWorkspace() {
       count: number;
       promotionRatio: number | null;
       fdSum: number | null;
-      stocks: Array<{ symbol: string; name?: string; level?: number }>;
+      stocks: Array<{ symbol: string; name?: string; level?: number; fdAmount?: number }>;
     }> = [];
 
     if (highLevels.length > 0) {
@@ -170,6 +199,7 @@ export function DabanWorkspace() {
           symbol: s.symbol,
           name: s.name,
           level: lvl.ladder_level,
+          fdAmount: s.fd_amount ?? upFdMap.get(s.symbol),
         })),
       );
       const fdSum = highLevels.reduce((acc, l) => acc + (l.fd_amount_sum ?? 0), 0);
@@ -185,6 +215,15 @@ export function DabanWorkspace() {
     }
 
     const pushSingle = (lvl: LimitLadderLevel | undefined, key: string, label: string, accent: string) => {
+      const stocks = (lvl?.symbols ?? []).map((s) => ({
+        symbol: s.symbol,
+        name: s.name,
+        fdAmount: s.fd_amount ?? upFdMap.get(s.symbol),
+      }));
+      // Sort 1-board stocks by sealed amount descending so strong leaders stand out first
+      if (key === '1') {
+        stocks.sort((a, b) => (b.fdAmount ?? 0) - (a.fdAmount ?? 0));
+      }
       tiers.push({
         key,
         label,
@@ -192,7 +231,7 @@ export function DabanWorkspace() {
         count: lvl?.stock_count ?? 0,
         promotionRatio: lvl?.promotion_ratio ?? null,
         fdSum: lvl?.fd_amount_sum ?? null,
-        stocks: (lvl?.symbols ?? []).map((s) => ({ symbol: s.symbol, name: s.name })),
+        stocks,
       });
     };
 
@@ -201,7 +240,7 @@ export function DabanWorkspace() {
     pushSingle(tier1, '1', '1板 · 首板试错池', '#94A3B8');
 
     return tiers;
-  }, [data?.limit_ladder]);
+  }, [data?.limit_ladder, upFdMap]);
 
   const currentBoardItems = useMemo(() => {
     const lb = data?.limit_board;
@@ -321,10 +360,11 @@ export function DabanWorkspace() {
             type="button"
             disabled={backfillMutation.isPending}
             onClick={() => backfillMutation.mutate()}
-            className="inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/12 px-2.5 py-1 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
+            title="基于本地 K 线重新回填近 180 日涨停板与情绪周期数据"
+            className="inline-flex items-center gap-1.5 rounded border border-white/[0.1] bg-[#0C0F16] px-2.5 py-1 text-xs text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9] disabled:opacity-50 cursor-pointer"
           >
             <History className="h-3.5 w-3.5" strokeWidth={1.5} />
-            {backfillMutation.isPending ? '回填中...' : '一键回填180日历史'}
+            {backfillMutation.isPending ? '回填中...' : '回填历史数据'}
           </button>
           <button
             type="button"
@@ -415,15 +455,27 @@ export function DabanWorkspace() {
 
                     {tier.stocks.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5">
-                        {tier.stocks.slice(0, tier.key === '1' ? 28 : 40).map((s, idx) => (
-                          <StockBadge
-                            key={`${s.symbol}-${idx}`}
-                            symbol={s.symbol}
-                            name={s.name}
-                            extra={s.level ? `${s.level}板` : undefined}
-                            compact
-                          />
-                        ))}
+                        {tier.stocks.slice(0, tier.key === '1' ? 28 : 40).map((s, idx) => {
+                          const strongFirstBoard = tier.key === '1' && (s.fdAmount ?? 0) >= 3e8;
+                          const extraLabel = s.level
+                            ? `${s.level}板`
+                            : strongFirstBoard && s.fdAmount
+                              ? `${(s.fdAmount / 1e8).toFixed(1)}亿`
+                              : undefined;
+                          return (
+                            <div
+                              key={`${s.symbol}-${idx}`}
+                              className={strongFirstBoard ? 'rounded border-l-2 border-l-[#F59E0B]' : ''}
+                            >
+                              <StockBadge
+                                symbol={s.symbol}
+                                name={s.name}
+                                extra={extraLabel}
+                                compact
+                              />
+                            </div>
+                          );
+                        })}
                         {tier.stocks.length > (tier.key === '1' ? 28 : 40) && (
                           <span className="self-center text-[11px] text-[#64748B] pl-1">
                             +{tier.stocks.length - (tier.key === '1' ? 28 : 40)} 只（见下方全量表）
@@ -452,7 +504,7 @@ export function DabanWorkspace() {
               <h2 className="text-[13px] font-semibold text-[#F1F5F9]">情绪择时风控矩阵</h2>
             </div>
             <span className="rounded bg-white/[0.06] px-2 py-0.5 text-[10.5px] text-[#94A3B8]">
-              风险级别：{timingPlan?.risk_level || '--'}
+              风险级别：{formatRiskLevel(timingPlan?.risk_level)}
             </span>
           </div>
 
@@ -510,7 +562,7 @@ export function DabanWorkspace() {
             )}
           </div>
 
-          {(timingPlan?.actions?.length || timingPlan?.forbidden?.length) ? (
+          {(timingPlan?.actions?.length || dedupedForbidden.length) ? (
             <div className="space-y-2 text-[11px]">
               {timingPlan?.actions && timingPlan.actions.length > 0 && (
                 <div className="space-y-1">
@@ -525,13 +577,13 @@ export function DabanWorkspace() {
                   </ul>
                 </div>
               )}
-              {timingPlan?.forbidden && timingPlan.forbidden.length > 0 && (
+              {dedupedForbidden.length > 0 && (
                 <div className="space-y-1">
                   <div className="font-medium text-[#F43F5E] flex items-center gap-1">
                     <AlertOctagon className="h-3 w-3" /> 风控红线
                   </div>
                   <ul className="space-y-1 text-[#FDA4AF]/90">
-                    {timingPlan.forbidden.map((f, idx) => (
+                    {dedupedForbidden.map((f, idx) => (
                       <li key={idx} className="flex items-start gap-1.5">
                         <span className="text-[#F43F5E]">×</span>
                         <span>{f}</span>
@@ -603,6 +655,7 @@ export function DabanWorkspace() {
                     <th className="text-right">封单额</th>
                     <th className="text-right">换手率</th>
                     <th className="text-left">题材 / 原因</th>
+                    <th className="text-right">K线</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -610,7 +663,7 @@ export function DabanWorkspace() {
                     <tr
                       key={`${item.symbol}-${item.trade_date}-${item.limit_flag}`}
                       onClick={() => openStockDrawer(item.symbol, item.name ?? undefined)}
-                      className="cursor-pointer"
+                      className="cursor-pointer group"
                     >
                       <td className="num text-xs text-[#94A3B8]">{item.symbol}</td>
                       <td className="text-xs font-medium text-[#F1F5F9]">
@@ -644,10 +697,19 @@ export function DabanWorkspace() {
                         {item.turnover_ratio != null ? `${fmtNum(item.turnover_ratio, 1)}%` : '--'}
                       </td>
                       <td
-                        className="text-[11px] text-[#94A3B8] max-w-[170px] truncate"
+                        className="text-[11px] text-[#94A3B8] max-w-[155px] truncate"
                         title={item.theme || item.limit_reason || ''}
                       >
                         {item.theme || item.limit_reason || '--'}
+                      </td>
+                      <td className="text-right">
+                        <span
+                          title="查看 360° K 线档案"
+                          className="inline-flex items-center gap-0.5 rounded border border-white/[0.08] bg-[#171D2A] px-1.5 py-0.5 text-[10px] text-[#94A3B8] group-hover:border-[#3B82F6]/60 group-hover:text-[#93C5FD]"
+                        >
+                          <LineChart className="h-2.5 w-2.5" />
+                          360°
+                        </span>
                       </td>
                     </tr>
                   ))}
@@ -691,45 +753,73 @@ export function DabanWorkspace() {
           <div className="max-h-[440px] overflow-y-auto space-y-2 pr-0.5">
             {lhbTab === 'seats' && (
               activeSeats.length > 0 ? (
-                activeSeats.slice(0, 20).map((seat, idx) => (
-                  <div
-                    key={`${seat.seat_name}-${idx}`}
-                    className="rounded border border-white/[0.06] bg-[#0C0F16] p-2.5 space-y-1.5"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {seat.hot_money_label && (
-                            <span className="rounded bg-[#F59E0B]/15 border border-[#F59E0B]/35 px-1.5 py-0.2 text-[10.5px] font-semibold text-[#F59E0B]">
-                              {seat.hot_money_label}
-                            </span>
-                          )}
+                activeSeats.slice(0, 20).map((seat, idx) => {
+                  const name = seat.seat_name || '';
+                  const label = (seat.hot_money_label || '').trim();
+                  const cat =
+                    seat.seat_category ||
+                    (name.includes('机构专用')
+                      ? 'institution'
+                      : name.includes('沪股通') || name.includes('深股通') || name.includes('北向')
+                        ? 'northbound'
+                        : name.includes('中小投资者') || name.includes('自然人')
+                          ? 'retail'
+                          : label && label !== name
+                            ? 'hotmoney'
+                            : 'broker');
+
+                  const roleBadge =
+                    cat === 'hotmoney'
+                      ? { text: label && label !== name ? label : '知名游资', cls: 'bg-[#F59E0B]/15 border-[#F59E0B]/35 text-[#F59E0B]' }
+                      : cat === 'institution'
+                        ? { text: '机构', cls: 'bg-[#3B82F6]/15 border-[#3B82F6]/35 text-[#93C5FD]' }
+                        : cat === 'northbound'
+                          ? { text: '陆股通', cls: 'bg-[#38BDF8]/15 border-[#38BDF8]/35 text-[#38BDF8]' }
+                          : cat === 'retail'
+                            ? { text: '自然人', cls: 'bg-white/[0.04] border-white/[0.08] text-[#64748B]' }
+                            : { text: '活跃席位', cls: 'bg-white/[0.06] border-white/[0.1] text-[#94A3B8]' };
+
+                  const isRetail = cat === 'retail';
+                  return (
+                    <div
+                      key={`${seat.seat_name}-${idx}`}
+                      className={`rounded border border-white/[0.06] bg-[#0C0F16] p-2.5 space-y-1.5 ${
+                        isRetail ? 'opacity-65' : ''
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-1.5">
                           <span
-                            className="text-xs font-medium text-[#F1F5F9] truncate max-w-[260px]"
-                            title={seat.seat_name}
+                            className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-semibold ${roleBadge.cls}`}
                           >
-                            {seat.seat_name}
+                            {roleBadge.text}
+                          </span>
+                          <span
+                            className="text-xs font-medium text-[#F1F5F9] truncate max-w-[240px]"
+                            title={name}
+                          >
+                            {name}
                           </span>
                         </div>
+                        <span className={`num text-xs font-semibold shrink-0 ${chgTextClass(seat.net_amount)}`}>
+                          净 {seat.net_amount_wan != null ? `${seat.net_amount_wan > 0 ? '+' : ''}${fmtNum(seat.net_amount_wan, 0)}万` : fmtSignedAmount(seat.net_amount)}
+                        </span>
                       </div>
-                      <span className={`num text-xs font-semibold shrink-0 ${chgTextClass(seat.net_amount)}`}>
-                        净 {seat.net_amount_wan != null ? `${seat.net_amount_wan > 0 ? '+' : ''}${fmtNum(seat.net_amount_wan, 0)}万` : fmtSignedAmount(seat.net_amount)}
-                      </span>
+                      {seat.stocks && seat.stocks.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {seat.stocks.slice(0, 6).map((st, sIdx) => (
+                            <StockBadge
+                              key={`${st.symbol}-${sIdx}`}
+                              symbol={st.symbol}
+                              name={st.name}
+                              compact
+                            />
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    {seat.stocks && seat.stocks.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {seat.stocks.slice(0, 6).map((st, sIdx) => (
-                          <StockBadge
-                            key={`${st.symbol}-${sIdx}`}
-                            symbol={st.symbol}
-                            name={st.name}
-                            compact
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <div className="py-12 text-center text-xs text-[#64748B]">
                   当日暂无龙虎榜游资席位明细（Tushare 龙虎榜数据需盘后同步）

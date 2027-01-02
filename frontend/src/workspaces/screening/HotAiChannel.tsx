@@ -133,33 +133,41 @@ export function HotAiChannel() {
           </div>
         </div>
 
-        {/* Score Breakdown */}
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[#94A3B8]">
-          <span>
-            综合 <b className="num text-[#F59E0B]">{fmtNum(e.score, 1)}</b>
-          </span>
-          <span>
-            热度 <b className="num text-[#F1F5F9]">{fmtNum(e.score_breakdown?.popularity, 1)}</b>
-          </span>
-          <span>
-            趋势 <b className="num text-[#F1F5F9]">{fmtNum(e.score_breakdown?.trend, 1)}</b>
-          </span>
-          <span>
-            量额比 <b className="num text-[#F1F5F9]">{fmtNum(e.amount_ratio_20d, 2)}</b>
-          </span>
+        {/* 4-Dimension Monospace Micro-Pill Score Strip */}
+        <div className="grid grid-cols-4 gap-1 text-[10.5px]">
+          <div className="rounded bg-[#11151E] border border-white/[0.05] px-1.5 py-1 text-center">
+            <div className="text-[9.5px] text-[#64748B]">综合</div>
+            <div className="num font-semibold text-[#F59E0B]">{fmtNum(e.score, 1)}</div>
+          </div>
+          <div className="rounded bg-[#11151E] border border-white/[0.05] px-1.5 py-1 text-center">
+            <div className="text-[9.5px] text-[#64748B]">热度</div>
+            <div className="num font-medium text-[#F1F5F9]">
+              {fmtNum(e.score_breakdown?.popularity, 1)}
+            </div>
+          </div>
+          <div className="rounded bg-[#11151E] border border-white/[0.05] px-1.5 py-1 text-center">
+            <div className="text-[9.5px] text-[#64748B]">趋势</div>
+            <div className="num font-medium text-[#F1F5F9]">
+              {fmtNum(e.score_breakdown?.trend, 1)}
+            </div>
+          </div>
+          <div className="rounded bg-[#11151E] border border-white/[0.05] px-1.5 py-1 text-center">
+            <div className="text-[9.5px] text-[#64748B]">量额比</div>
+            <div className="num font-medium text-[#3B82F6]">{fmtNum(e.amount_ratio_20d, 2)}</div>
+          </div>
         </div>
 
-        {/* TradingAgents Pill & Summary */}
-        {ta && (
+        {/* TradingAgents Pill — only render per-card when an active decision or error exists */}
+        {ta && (dec || ta.status === 'failed') && (
           <div className="flex items-center justify-between gap-1.5">
             {dec ? (
               <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium ${dec.cls}`}>
                 <Sparkles className="h-2.5 w-2.5" />
-                TradingAgents · {dec.label}
+                多代理决议 · {dec.label}
               </span>
             ) : (
-              <span className="rounded bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] text-[#64748B]">
-                TA: {ta.status === 'failed' ? '调用失败' : ta.reason || ta.status || '待讨论'}
+              <span className="rounded bg-[#F43F5E]/10 px-1.5 py-0.5 text-[10.5px] text-[#FDA4AF]">
+                多代理调用失败
               </span>
             )}
             {e.tradingagents_bonus != null && e.tradingagents_bonus !== 0 && (
@@ -242,8 +250,17 @@ export function HotAiChannel() {
           <span className="text-[#94A3B8]">
             扫描 <b className="num text-[#F1F5F9]">{String(meta.stocks_scanned ?? 0)}</b> 只
           </span>
-          <span className="text-[#94A3B8]">
-            TA讨论 <b className="num text-[#3B82F6]">{String(meta.tradingagents_discussed ?? 0)}</b> 只
+          <span
+            className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+              Boolean(meta.runtime_tradingagents_enabled ?? cfg.tradingagents_enabled)
+                ? 'border-[#3B82F6]/35 bg-[#3B82F6]/12 text-[#93C5FD]'
+                : 'border-white/[0.08] bg-[#0C0F16] text-[#94A3B8]'
+            }`}
+          >
+            多代理讨论：
+            {Boolean(meta.runtime_tradingagents_enabled ?? cfg.tradingagents_enabled)
+              ? `已启用 · 讨论 ${String(meta.tradingagents_discussed ?? 0)} 只`
+              : '未启用'}
           </span>
           <span className="text-[#94A3B8]">
             更新 <b className="num text-[#F1F5F9]">{fmtShortTime(snap?.updated_at)}</b>
@@ -307,7 +324,11 @@ export function HotAiChannel() {
               </div>
               <span className="num text-[11px] text-[#94A3B8]">{list.length} 只</span>
             </div>
-            <div className="space-y-2 max-h-[540px] overflow-y-auto pr-0.5">
+            <div
+              className={`space-y-2 max-h-[540px] overflow-y-auto pr-0.5 ${
+                list.length > 3 ? 'scroll-fade-bottom' : ''
+              }`}
+            >
               {list.length > 0 ? (
                 list.map((e) => renderCard(e, poolKey))
               ) : (

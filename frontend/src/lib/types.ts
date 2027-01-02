@@ -412,6 +412,7 @@ export interface LimitBoardItem {
 export interface ActiveHotMoneySeat {
   seat_name: string;
   hot_money_label?: string | null;
+  seat_category?: 'hotmoney' | 'institution' | 'northbound' | 'broker' | 'retail' | string;
   buy_amount?: number | null;
   sell_amount?: number | null;
   net_amount?: number | null;

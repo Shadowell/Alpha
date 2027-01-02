@@ -305,7 +305,12 @@ export function StrategyChannel() {
     return map;
   }, [rules]);
 
-  const enabledRulesCount = (draft?.rules ?? []).filter((r) => r.enabled).length;
+  const enabledRuleSpecs = useMemo(() => {
+    const enabledCodes = new Set((draft?.rules ?? []).filter((r) => r.enabled).map((r) => r.rule_code));
+    return rules.filter((r) => enabledCodes.has(r.code));
+  }, [draft?.rules, rules]);
+
+  const enabledRulesCount = enabledRuleSpecs.length;
   const scanHits = scanSnapQuery.data?.hits ?? [];
   const funnel = funnelQuery.data;
   const historyDates = historyDatesQuery.data ?? [];
@@ -465,13 +470,16 @@ export function StrategyChannel() {
               onChange={(e) => setSelectedStrategyId(e.target.value || null)}
               className="rounded border border-white/[0.12] bg-[#0C0F16] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] min-w-[200px]"
             >
-              {strategies.map((s) => (
-                <option key={s.id ?? s.name} value={s.id ?? ''}>
-                  {s.name}
-                  {s.is_default ? ' · 默认' : ''}
-                  {s.is_builtin ? ' [内置]' : ''}
-                </option>
-              ))}
+              {strategies.map((s) => {
+                const suffixes: string[] = [];
+                if (s.is_default) suffixes.push('默认');
+                if (s.is_builtin && !s.name.includes('内置')) suffixes.push('内置');
+                return (
+                  <option key={s.id ?? s.name} value={s.id ?? ''}>
+                    {suffixes.length ? `${s.name} · ${suffixes.join('/')}` : s.name}
+                  </option>
+                );
+              })}
               {!selectedStrategyId && <option value="">-- 未保存的新策略 --</option>}
             </select>
 
@@ -562,19 +570,55 @@ export function StrategyChannel() {
               <Play className="h-3.5 w-3.5" />
               {scanMutation.isPending ? '扫描中...' : '全 A 股极速扫描'}
             </button>
-            <button
-              type="button"
-              disabled={!draft?.id || backtestMutation.isPending}
-              onClick={() => draft?.id && backtestMutation.mutate(draft.id)}
-              className="inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/12 px-2.5 py-1.5 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
-            >
-              <FlaskConical className="h-3.5 w-3.5" />
-              {backtestMutation.isPending ? '回测中...' : '回测 180 天'}
-            </button>
+            {/* Grouped Backtest Parameters + Trigger */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded border border-white/[0.08] bg-[#0C0F16] px-2 py-1 text-[11px] text-[#94A3B8]">
+              <span className="text-[10.5px] font-medium text-[#64748B]">回测参数</span>
+              <label className="flex items-center gap-1">
+                <span>持有</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={btHoldDays}
+                  onChange={(e) => setBtHoldDays(Number(e.target.value) || 3)}
+                  className="num w-10 rounded border border-white/[0.1] bg-[#11151E] px-1 py-0.5 text-center text-[#F1F5F9]"
+                />
+                <span>天</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span>止盈</span>
+                <input
+                  type="number"
+                  value={btTpPct}
+                  onChange={(e) => setBtTpPct(Number(e.target.value) || 8)}
+                  className="num w-11 rounded border border-white/[0.1] bg-[#11151E] px-1 py-0.5 text-center text-[#F43F5E]"
+                />
+                <span>%</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span>止损</span>
+                <input
+                  type="number"
+                  value={btSlPct}
+                  onChange={(e) => setBtSlPct(Number(e.target.value) || -5)}
+                  className="num w-11 rounded border border-white/[0.1] bg-[#11151E] px-1 py-0.5 text-center text-[#10B981]"
+                />
+                <span>%</span>
+              </label>
+              <button
+                type="button"
+                disabled={!draft?.id || backtestMutation.isPending}
+                onClick={() => draft?.id && backtestMutation.mutate(draft.id)}
+                className="ml-1 inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/12 px-2 py-0.5 text-xs font-medium text-[#F59E0B] hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
+              >
+                <FlaskConical className="h-3 w-3" />
+                {backtestMutation.isPending ? '回测中...' : '回测 180 天'}
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Scan Meta & Progress Bar */}
+        {/* Scan Meta & Active Rule Chips */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8] border-t border-white/[0.06] pt-2">
           <div>
             {scanStatusText ? (
@@ -589,40 +633,25 @@ export function StrategyChannel() {
                 )}
               </span>
             ) : (
-              <span>点击「全 A 股极速扫描」运行向量化策略引擎</span>
+              <span>点击「全 A 股极速扫描」运行向量化策略引擎（5,000+ 股约 20ms）</span>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            <label className="flex items-center gap-1">
-              <span>持有(天)</span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={btHoldDays}
-                onChange={(e) => setBtHoldDays(Number(e.target.value) || 3)}
-                className="num w-11 rounded border border-white/[0.1] bg-[#0C0F16] px-1.5 py-0.5 text-center text-[#F1F5F9]"
-              />
-            </label>
-            <label className="flex items-center gap-1">
-              <span>止盈%</span>
-              <input
-                type="number"
-                value={btTpPct}
-                onChange={(e) => setBtTpPct(Number(e.target.value) || 8)}
-                className="num w-12 rounded border border-white/[0.1] bg-[#0C0F16] px-1.5 py-0.5 text-center text-[#F43F5E]"
-              />
-            </label>
-            <label className="flex items-center gap-1">
-              <span>止损%</span>
-              <input
-                type="number"
-                value={btSlPct}
-                onChange={(e) => setBtSlPct(Number(e.target.value) || -5)}
-                className="num w-12 rounded border border-white/[0.1] bg-[#0C0F16] px-1.5 py-0.5 text-center text-[#10B981]"
-              />
-            </label>
-          </div>
+          {enabledRuleSpecs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[10.5px] text-[#64748B]">已启用规则：</span>
+              {enabledRuleSpecs.slice(0, 5).map((r) => (
+                <span
+                  key={r.code}
+                  className="rounded border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-1.5 py-0.2 text-[10.5px] text-[#93C5FD]"
+                >
+                  {r.title}
+                </span>
+              ))}
+              {enabledRuleSpecs.length > 5 && (
+                <span className="text-[10.5px] text-[#64748B]">+{enabledRuleSpecs.length - 5}</span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Collapsible AND Rule Visual Parameter Builder */}
@@ -943,7 +972,22 @@ export function StrategyChannel() {
                 )}
 
                 {scanHits.length === 0 && (funnel?.pools?.candidate ?? []).length === 0 && (
-                  <div className="py-10 text-center text-xs text-[#64748B]">暂无候选标的</div>
+                  <div className="flex flex-col items-center justify-center gap-2.5 rounded border border-dashed border-white/[0.08] bg-[#0C0F16]/60 py-10 px-4 text-center">
+                    <div className="text-xs font-medium text-[#94A3B8]">
+                      当前交易日暂无策略命中或候选标的
+                    </div>
+                    {!historyDate && draft?.id && (
+                      <button
+                        type="button"
+                        disabled={scanMutation.isPending}
+                        onClick={() => scanMutation.mutate(draft.id!)}
+                        className="inline-flex items-center gap-1.5 rounded bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2563EB] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        全 A 股极速扫描（~20ms）
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

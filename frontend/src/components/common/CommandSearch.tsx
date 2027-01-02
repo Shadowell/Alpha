@@ -6,6 +6,22 @@ import { apiRequest } from '@/lib/api';
 import { chgTextClass, fmtNum, fmtSignedPct } from '@/lib/format';
 import type { HotStockItem, StockSearchItem, StockSearchResponse } from '@/lib/types';
 
+function HighlightText({ text, keyword }: { text: string; keyword: string }) {
+  const q = keyword.trim();
+  if (!q) return <>{text}</>;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <span className="text-[#60A5FA] font-semibold bg-[#3B82F6]/15 rounded-xs px-0.5">
+        {text.slice(idx, idx + q.length)}
+      </span>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
 export function CommandSearch() {
   const { commandOpen, setCommandOpen, openStockDrawer } = useTerminal();
   const queryClient = useQueryClient();
@@ -86,14 +102,14 @@ export function CommandSearch() {
       aria-modal="true"
       aria-label="全局股票搜索"
       onClick={() => setCommandOpen(false)}
-      className="fixed inset-0 z-[70] flex items-start justify-center bg-black/70 pt-[12vh] px-4"
+      className="fixed inset-0 z-[70] flex items-start justify-center bg-black/65 backdrop-blur-sm pt-[12vh] px-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-[560px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#11151E] shadow-2xl shadow-black/80"
       >
         {/* Search Input Row */}
-        <div className="flex items-center gap-2.5 border-b border-white/[0.07] bg-[#0C0F16] px-3.5 py-2.5">
+        <div className="flex items-center gap-2.5 border-b border-white/[0.08] bg-[#0C0F16] px-3.5 py-2.5 transition-colors focus-within:border-[#3B82F6]/65 focus-within:ring-1 focus-within:ring-[#3B82F6]/25">
           <Search className="h-4 w-4 shrink-0 text-[#3B82F6]" strokeWidth={1.5} />
           <input
             ref={inputRef}
@@ -113,7 +129,7 @@ export function CommandSearch() {
               }
             }}
             placeholder="输入 6 位股票代码或中文名称（如 600519、贵州茅台）..."
-            className="flex-1 bg-transparent text-[13px] text-[#F1F5F9] placeholder-[#64748B] focus:outline-none"
+            className="flex-1 bg-transparent text-[13px] text-[#F1F5F9] placeholder-[#64748B] outline-none focus:outline-none focus-visible:outline-none"
           />
           {query && (
             <button
@@ -159,9 +175,11 @@ export function CommandSearch() {
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <span className="num rounded bg-[#0C0F16] border border-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#94A3B8]">
-                          {item.symbol}
+                          <HighlightText text={item.symbol} keyword={debounced} />
                         </span>
-                        <span className="truncate text-[13px] font-medium">{item.name}</span>
+                        <span className="truncate text-[13px] font-medium">
+                          <HighlightText text={item.name} keyword={debounced} />
+                        </span>
                         {item.trade_date && (
                           <span className="num hidden sm:inline text-[10.5px] text-[#64748B]">
                             {item.trade_date}

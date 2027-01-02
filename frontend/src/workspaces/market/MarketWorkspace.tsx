@@ -32,6 +32,7 @@ import {
   fmtNum,
   fmtRatioPct,
   fmtSignedPct,
+  formatRiskLevel,
   getRegimeStyle,
 } from '@/lib/format';
 import type {
@@ -330,7 +331,7 @@ export function MarketWorkspace() {
     const heights = sentimentHistory.map((d) => d.max_board_height ?? null);
 
     return {
-      grid: { left: 36, right: 36, top: 26, bottom: 22 },
+      grid: { left: 34, right: 38, top: 28, bottom: 22 },
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#171D2A',
@@ -339,7 +340,7 @@ export function MarketWorkspace() {
       },
       legend: {
         top: 0,
-        right: 6,
+        left: 6,
         itemWidth: 10,
         itemHeight: 6,
         textStyle: { color: '#94A3B8', fontSize: 10 },
@@ -348,7 +349,13 @@ export function MarketWorkspace() {
         type: 'category',
         data: dates,
         axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
-        axisLabel: { color: '#64748B', fontSize: 10, fontFamily: '"JetBrains Mono", monospace' },
+        axisLabel: {
+          color: '#94A3B8',
+          fontSize: 10,
+          showMaxLabel: true,
+          hideOverlap: true,
+          fontFamily: '"JetBrains Mono", monospace',
+        },
       },
       yAxis: [
         {
@@ -409,7 +416,7 @@ export function MarketWorkspace() {
   const breadthHistogramOption = useMemo<EChartsOption>(() => {
     const dist = breadth?.distribution ?? [];
     return {
-      grid: { left: 38, right: 12, top: 18, bottom: 32 },
+      grid: { left: 38, right: 10, top: 18, bottom: 40 },
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#171D2A',
@@ -421,10 +428,11 @@ export function MarketWorkspace() {
         data: dist.map((b) => b.bucket),
         axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
         axisLabel: {
-          color: '#64748B',
+          color: '#94A3B8',
           fontSize: 9.5,
           interval: 0,
           rotate: 28,
+          margin: 8,
           fontFamily: '"JetBrains Mono", monospace',
         },
       },
@@ -459,10 +467,11 @@ export function MarketWorkspace() {
     };
   }, [breadth?.distribution]);
 
+  const recentCapitalFlow = useMemo(() => capitalFlowItems.slice(-15), [capitalFlowItems]);
+
   const capitalFlowOption = useMemo<EChartsOption>(() => {
-    const recent = capitalFlowItems.slice(-15);
     return {
-      grid: { left: 40, right: 10, top: 18, bottom: 20 },
+      grid: { left: 40, right: 10, top: 16, bottom: 20 },
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#171D2A',
@@ -471,14 +480,13 @@ export function MarketWorkspace() {
       },
       xAxis: {
         type: 'category',
-        data: recent.map((c) => c.trade_date.slice(5)),
+        data: recentCapitalFlow.map((c) => c.trade_date.slice(5)),
         axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
-        axisLabel: { color: '#64748B', fontSize: 9.5, fontFamily: '"JetBrains Mono", monospace' },
+        axisLabel: { color: '#94A3B8', fontSize: 9.5, fontFamily: '"JetBrains Mono", monospace' },
       },
       yAxis: {
         type: 'value',
-        name: '亿',
-        nameTextStyle: { color: '#64748B', fontSize: 9.5 },
+        splitNumber: 3,
         axisLabel: { color: '#64748B', fontSize: 9.5, fontFamily: '"JetBrains Mono", monospace' },
         splitLine: { lineStyle: { color: 'rgba(255,255,255,0.04)' } },
       },
@@ -486,8 +494,8 @@ export function MarketWorkspace() {
         {
           name: '北向净流入(亿)',
           type: 'bar',
-          barMaxWidth: 12,
-          data: recent.map((c) => {
+          barMaxWidth: 16,
+          data: recentCapitalFlow.map((c) => {
             const val =
               c.north_money_yi !== undefined && c.north_money_yi !== null
                 ? Number(c.north_money_yi.toFixed(2))
@@ -502,7 +510,7 @@ export function MarketWorkspace() {
         },
       ],
     };
-  }, [capitalFlowItems]);
+  }, [recentCapitalFlow]);
 
   const regimeStyle = getRegimeStyle(sentimentLatest?.regime ?? timingPlan?.regime);
   const upTotal = (breadth?.up_count ?? 0) + (breadth?.down_count ?? 0) + (breadth?.flat_count ?? 0);
@@ -549,19 +557,19 @@ export function MarketWorkspace() {
             return (
               <div
                 key={idx.ts_code}
-                className="terminal-panel px-3.5 py-2.5 flex items-center justify-between gap-2 hover:border-white/[0.14] transition-colors"
+                className="terminal-panel px-3 py-2 flex items-center justify-between gap-2 hover:border-white/[0.14] transition-colors"
               >
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-1.5">
                     <span className="text-xs font-medium text-[#F1F5F9] truncate">{idx.name}</span>
                     <span className="num text-[10px] text-[#64748B]">{idx.ts_code}</span>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className={`num text-[17px] font-bold ${chgTextClass(idx.pct_chg)}`}>
+                    <span className={`num text-[16px] font-bold ${chgTextClass(idx.pct_chg)}`}>
                       {fmtNum(idx.close, 2)}
                     </span>
                     <span
-                      className={`num rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${chgBgClass(
+                      className={`num rounded px-1.5 py-0.2 text-[10.5px] font-semibold ${chgBgClass(
                         idx.pct_chg,
                       )}`}
                     >
@@ -578,7 +586,7 @@ export function MarketWorkspace() {
                     </span>
                   </div>
                 </div>
-                <Sparkline values={sparkVals} positive={positive} width={86} height={32} />
+                <Sparkline values={sparkVals} positive={positive} width={82} height={28} />
               </div>
             );
           })
@@ -620,31 +628,31 @@ export function MarketWorkspace() {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
             {/* Gauge + Core Sentiment Metrics */}
             <div className="md:col-span-4 flex flex-col items-center justify-between rounded border border-white/[0.06] bg-[#0C0F16] p-2">
-              <EChartBox option={sentimentGaugeOption} height={135} />
-              <div className="w-full grid grid-cols-2 gap-1.5 pt-1 border-t border-white/[0.06] text-[11px]">
-                <div className="flex justify-between px-1">
+              <EChartBox option={sentimentGaugeOption} height={116} />
+              <div className="w-full grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-white/[0.06] text-[10.5px]">
+                <div className="flex items-center justify-between gap-1 whitespace-nowrap">
                   <span className="text-[#64748B]">最高连板</span>
                   <span className="num font-semibold text-[#F59E0B]">
                     {sentimentLatest?.max_board_height ?? breadth?.max_board_height ?? '--'}板
                   </span>
                 </div>
-                <div className="flex justify-between px-1">
+                <div className="flex items-center justify-between gap-1 whitespace-nowrap">
                   <span className="text-[#64748B]">炸板率</span>
                   <span className="num text-[#F1F5F9]">
                     {fmtRatioPct(sentimentLatest?.broken_board_rate ?? breadth?.broken_board_rate, 1)}
                   </span>
                 </div>
-                <div className="flex justify-between px-1">
+                <div className="flex items-center justify-between gap-1 whitespace-nowrap">
                   <span className="text-[#64748B]">晋级率</span>
                   <span className="num text-[#F1F5F9]">
                     {fmtRatioPct(sentimentLatest?.promotion_rate, 1)}
                   </span>
                 </div>
-                <div className="flex justify-between px-1">
-                  <span className="text-[#64748B]">昨涨停溢价</span>
+                <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+                  <span className="text-[#64748B]">昨溢价</span>
                   <span
                     className={`num font-medium ${chgTextClass(
                       sentimentLatest?.yesterday_limit_up_premium_close_mean,
@@ -659,9 +667,9 @@ export function MarketWorkspace() {
             {/* 30d Dual Axis Sentiment vs Board Height */}
             <div className="md:col-span-8 rounded border border-white/[0.06] bg-[#0C0F16] p-2">
               {sentimentHistory.length > 0 ? (
-                <EChartBox option={sentimentDualOption} height={198} />
+                <EChartBox option={sentimentDualOption} height={172} />
               ) : (
-                <div className="flex h-[198px] items-center justify-center text-xs text-[#64748B]">
+                <div className="flex h-[172px] items-center justify-center text-xs text-[#64748B]">
                   暂无 30 日情绪序列，可在「打板复盘」触发历史回填
                 </div>
               )}
@@ -669,7 +677,7 @@ export function MarketWorkspace() {
           </div>
 
           {/* Timing Advice Strip */}
-          <div className="rounded border border-white/[0.07] bg-[#0C0F16] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="rounded border border-white/[0.07] bg-[#0C0F16] px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldCheck className="h-4 w-4 shrink-0 text-[#3B82F6]" strokeWidth={1.5} />
               <div className="min-w-0">
@@ -677,7 +685,7 @@ export function MarketWorkspace() {
                   <span className="font-medium text-[#F1F5F9]">情绪择时仓位建议</span>
                   {timingPlan?.risk_level && (
                     <span className="rounded bg-[#F59E0B]/15 px-1.5 py-0.2 text-[10px] font-medium text-[#F59E0B]">
-                      风险: {timingPlan.risk_level}
+                      风险：{formatRiskLevel(timingPlan.risk_level)}
                     </span>
                   )}
                 </div>
@@ -776,9 +784,9 @@ export function MarketWorkspace() {
           {/* 11-Bin Distribution Histogram */}
           <div className="rounded border border-white/[0.06] bg-[#0C0F16] p-1.5">
             {(breadth?.distribution ?? []).length > 0 ? (
-              <EChartBox option={breadthHistogramOption} height={135} />
+              <EChartBox option={breadthHistogramOption} height={122} />
             ) : (
-              <div className="flex h-[135px] items-center justify-center text-xs text-[#64748B]">
+              <div className="flex h-[122px] items-center justify-center text-xs text-[#64748B]">
                 暂无涨跌分布直方图数据
               </div>
             )}
@@ -787,17 +795,19 @@ export function MarketWorkspace() {
           {/* Northbound Capital Flow */}
           <div className="rounded border border-white/[0.06] bg-[#0C0F16] p-1.5">
             <div className="flex items-center justify-between px-1.5 pt-0.5 text-[11px]">
-              <span className="font-medium text-[#94A3B8]">北向资金近 15 日净流入（亿元）</span>
-              {capitalFlowItems.length > 0 && (
+              <span className="font-medium text-[#94A3B8]">
+                北向资金净流入（近 {recentCapitalFlow.length} 日 · 亿元）
+              </span>
+              {recentCapitalFlow.length > 0 && (
                 <span className="num text-[10.5px] text-[#64748B]">
-                  最新 {capitalFlowItems[capitalFlowItems.length - 1].trade_date}
+                  最新 {recentCapitalFlow[recentCapitalFlow.length - 1].trade_date}
                 </span>
               )}
             </div>
-            {capitalFlowItems.length > 0 ? (
-              <EChartBox option={capitalFlowOption} height={96} />
+            {recentCapitalFlow.length > 0 ? (
+              <EChartBox option={capitalFlowOption} height={86} />
             ) : (
-              <div className="flex h-[96px] items-center justify-center text-xs text-[#64748B]">
+              <div className="flex h-[86px] items-center justify-center text-xs text-[#64748B]">
                 暂无北向资金流向记录
               </div>
             )}

@@ -15,7 +15,7 @@ import { SkeletonCard } from '@/components/common/Skeleton';
 import { StockBadge } from '@/components/common/StockBadge';
 import { useTerminal } from '@/context/TerminalContext';
 import { apiRequest, apiRequestJob, formatJobProgress } from '@/lib/api';
-import { fmtShortTime, STOCK_CODE_REGEX } from '@/lib/format';
+import { fmtShortTime, formatStatusLabel, STOCK_CODE_REGEX } from '@/lib/format';
 import type { AgentStatus, AgentTaskItem, MonitorConfig, MonitorMessage } from '@/lib/types';
 
 function extractCodesWithNames(text: string): Array<{ symbol: string; name?: string }> {
@@ -221,7 +221,8 @@ export function AgentWorkspace() {
           </div>
           {status?.last_run && (
             <span className="text-[#94A3B8]">
-              上次任务：{fmtShortTime(status.last_run.finished_at)} ({status.last_run.status})
+              上次任务：{fmtShortTime(status.last_run.finished_at)}（
+              {formatStatusLabel(status.last_run.status, 'task')}）
             </span>
           )}
           {runProgress && <span className="text-[#3B82F6] font-medium">{runProgress}</span>}
@@ -304,8 +305,38 @@ export function AgentWorkspace() {
               onRetry={() => messagesQuery.refetch()}
             />
           ) : messages.length === 0 ? (
-            <div className="rounded border border-white/[0.06] bg-[#0C0F16] py-14 text-center text-xs text-[#64748B]">
-              暂无主线雷达推送消息，可点击右上角「手动扫描一次」或启动自动轮询
+            <div className="flex min-h-[420px] flex-col items-center justify-center gap-3 rounded border border-dashed border-white/[0.08] bg-[#0C0F16]/75 px-6 py-10 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full border border-[#3B82F6]/30 bg-[#3B82F6]/12">
+                <Radio className="h-5 w-5 text-[#3B82F6]" strokeWidth={1.5} />
+              </div>
+              <div className="space-y-1 max-w-sm">
+                <div className="text-xs font-semibold text-[#F1F5F9]">
+                  {todayOnly ? '今日暂无主线雷达推送消息' : '暂无历史主线雷达推送消息'}
+                </div>
+                <p className="text-[11px] leading-relaxed text-[#94A3B8]">
+                  Hermes 盘中主线雷达会自动提炼最强题材逻辑链与核心个股（自动识别 6 位代码直达 360° K 线档案）。
+                </p>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={triggerMonitorMutation.isPending}
+                  onClick={() => triggerMonitorMutation.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded bg-[#3B82F6] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#2563EB] disabled:opacity-50 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {triggerMonitorMutation.isPending ? '雷达扫描中...' : '立即手动扫描一次'}
+                </button>
+                {todayOnly && (
+                  <button
+                    type="button"
+                    onClick={() => setTodayOnly(false)}
+                    className="rounded border border-white/[0.1] bg-[#11151E] px-3 py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] cursor-pointer"
+                  >
+                    查看全部历史
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-2.5 max-h-[640px] overflow-y-auto pr-1">
@@ -417,7 +448,7 @@ export function AgentWorkspace() {
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[#94A3B8]">系统提示词（System Prompt）</span>
+                <span className="text-[11px] font-medium text-[#94A3B8]">系统提示词</span>
                 <button
                   type="button"
                   onClick={() => setPromptExpanded((v) => !v)}
@@ -497,7 +528,7 @@ export function AgentWorkspace() {
                                   : 'bg-[#F59E0B]/15 text-[#F59E0B]'
                             }`}
                           >
-                            {t.status}
+                            {formatStatusLabel(t.status, 'task')}
                           </span>
                         </td>
                         <td className="num text-right text-[11px] text-[#94A3B8]">

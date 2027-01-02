@@ -130,10 +130,34 @@ body,
   animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
-/* Focus ring accessibility */
-:focus-visible {
-  outline: 1.5px solid #3B82F6;
+/* Focus ring accessibility — restrained on buttons/links, inputs handle via border */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible {
+  outline: 1.5px solid rgba(59, 130, 246, 0.75);
   outline-offset: 1px;
+}
+
+input:focus-visible,
+textarea:focus-visible {
+  outline: none;
+}
+
+/* Soft bottom fade mask for scrollable columns */
+.scroll-fade-bottom {
+  position: relative;
+}
+.scroll-fade-bottom::after {
+  content: "";
+  pointer-events: none;
+  position: sticky;
+  display: block;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 22px;
+  margin-top: -22px;
+  background: linear-gradient(to bottom, rgba(17, 21, 30, 0), rgba(17, 21, 30, 0.92));
 }
 
 /* Compact table styling */

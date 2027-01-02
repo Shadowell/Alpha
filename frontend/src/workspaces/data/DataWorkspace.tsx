@@ -18,7 +18,16 @@ import { ErrorBlock } from '@/components/common/ErrorBlock';
 import { SkeletonCard } from '@/components/common/Skeleton';
 import { useTerminal } from '@/context/TerminalContext';
 import { ApiError, apiRequest, type JobRecord } from '@/lib/api';
-import { fmtInt, fmtNum, fmtShortTime } from '@/lib/format';
+import {
+  fmtInt,
+  fmtNum,
+  fmtShortTime,
+  formatExternalSourceName,
+  formatJobKind,
+  formatLoopName,
+  formatStatusLabel,
+  formatTriggerMode,
+} from '@/lib/format';
 import type {
   EnrichmentItem,
   HealthResponse,
@@ -251,7 +260,7 @@ export function DataWorkspace() {
               }`}
             >
               <CheckCircle2 className="h-3 w-3" />
-              {health?.status?.toUpperCase() || '--'}
+              {formatStatusLabel(health?.status, 'health')}
             </span>
           </div>
 
@@ -334,10 +343,13 @@ export function DataWorkspace() {
                 return (
                   <div
                     key={name}
+                    title={info.last_error || name}
                     className="rounded border border-white/[0.06] bg-[#0C0F16] px-2.5 py-2 space-y-1"
                   >
                     <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-[11.5px] font-medium text-[#F1F5F9]">{name}</span>
+                      <span className="truncate text-[11.5px] font-medium text-[#F1F5F9]">
+                        {formatLoopName(name)}
+                      </span>
                       <span
                         className={`h-2 w-2 shrink-0 rounded-full ${
                           ok ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
@@ -345,7 +357,9 @@ export function DataWorkspace() {
                       />
                     </div>
                     <div className="flex items-center justify-between text-[10.5px] text-[#64748B]">
-                      <span>{info.state}</span>
+                      <span className={ok ? 'text-[#10B981]' : 'text-[#F59E0B]'}>
+                        {formatStatusLabel(info.state)}
+                      </span>
                       <span className="num">重启 {info.restart_count ?? 0}</span>
                     </div>
                     {info.last_heartbeat_at && (
@@ -368,20 +382,33 @@ export function DataWorkspace() {
       {/* Row 2: 5.2M K-Line Coverage Dashboard + Sync Action Toolbar */}
       <section className="terminal-panel p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <HardDrive className="h-4 w-4 text-[#3B82F6]" strokeWidth={1.5} />
             <h2 className="text-[13px] font-semibold text-[#F1F5F9]">K 线行情库健康与同步控制</h2>
-            <span
-              className={`rounded px-2 py-0.5 text-[10.5px] font-medium ${
-                syncStatus?.status === 'running'
-                  ? 'bg-[#F59E0B]/15 text-[#F59E0B]'
-                  : syncStatus?.status === 'failed'
+            {syncStatus?.status === 'running' ? (
+              <span className="rounded bg-[#3B82F6]/15 px-2 py-0.5 text-[10.5px] font-medium text-[#93C5FD]">
+                状态：同步中
+              </span>
+            ) : coveragePct !== null && coveragePct < 80 ? (
+              <span className="rounded bg-[#F43F5E]/15 border border-[#F43F5E]/30 px-2 py-0.5 text-[10.5px] font-semibold text-[#FDA4AF]">
+                存在历史缺口
+              </span>
+            ) : (
+              <span
+                className={`rounded px-2 py-0.5 text-[10.5px] font-medium ${
+                  syncStatus?.status === 'failed'
                     ? 'bg-[#F43F5E]/15 text-[#F43F5E]'
                     : 'bg-[#10B981]/15 text-[#10B981]'
-              }`}
-            >
-              状态：{syncStatus?.status || 'idle'}
-            </span>
+                }`}
+              >
+                状态：{formatStatusLabel(syncStatus?.status || 'idle')}
+              </span>
+            )}
+            {syncStatus?.last_success_trade_date && (
+              <span className="num text-[11px] text-[#64748B]">
+                最近同步：{syncStatus.last_success_trade_date}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -519,7 +546,7 @@ export function DataWorkspace() {
               const statusCls =
                 item.status === 'success'
                   ? 'text-[#10B981] bg-[#10B981]/12'
-                  : item.status === 'partial' || item.status === 'empty'
+                  : item.status === 'partial' || item.status === 'empty' || item.status === 'degraded'
                     ? 'text-[#F59E0B] bg-[#F59E0B]/12'
                     : item.status === 'failed'
                       ? 'text-[#F43F5E] bg-[#F43F5E]/12'
@@ -527,14 +554,15 @@ export function DataWorkspace() {
               return (
                 <div
                   key={item.dataset}
+                  title={item.message ? `${item.label || item.dataset}：${item.message}` : undefined}
                   className="rounded border border-white/[0.06] bg-[#0C0F16] p-2.5 space-y-1"
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="truncate text-xs font-medium text-[#F1F5F9]">
                       {item.label || item.dataset}
                     </span>
-                    <span className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${statusCls}`}>
-                      {item.status || 'none'}
+                    <span className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium ${statusCls}`}>
+                      {formatStatusLabel(item.status || 'none', 'dataset')}
                     </span>
                   </div>
                   <div className="num text-[11px] text-[#94A3B8] truncate">{latest}</div>
@@ -604,11 +632,11 @@ export function DataWorkspace() {
                                 : 'bg-[#F59E0B]/15 text-[#F59E0B]'
                           }`}
                         >
-                          {l.status}
+                          {formatStatusLabel(l.status, 'task')}
                         </span>
                       </td>
                       <td className="num text-xs text-[#F1F5F9]">{l.trade_date}</td>
-                      <td className="text-[11px] text-[#94A3B8]">{l.trigger_mode || '--'}</td>
+                      <td className="text-[11px] text-[#94A3B8]">{formatTriggerMode(l.trigger_mode)}</td>
                       <td className="num text-right text-xs">
                         <span className="text-[#10B981]">{l.success_symbols ?? 0}</span>
                         <span className="text-[#64748B]"> / </span>
@@ -666,16 +694,25 @@ export function DataWorkspace() {
                 {externalIoEntries.map(([sourceName, info]) => {
                   const obj = (info && typeof info === 'object' ? info : {}) as Record<string, unknown>;
                   const state = String(obj.state ?? (obj.open ? 'open' : 'closed'));
-                  const isOpen = state === 'open' || Boolean(obj.circuit_open);
+                  const okCount = Number(obj.ok ?? 0);
+                  const failures =
+                    Number(obj.errors ?? 0) +
+                    Number(obj.timeouts ?? 0) +
+                    Number(obj.failures ?? obj.consecutive_failures ?? 0);
+                  const totalCalls = Number(obj.calls ?? obj.total_calls ?? okCount + failures);
+                  const isOpen = state === 'open' || Number(obj.circuit_open ?? 0) > 0;
                   return (
                     <div
                       key={sourceName}
+                      title={sourceName}
                       className="rounded border border-white/[0.06] bg-[#0C0F16] p-2.5 text-xs space-y-1"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-medium text-[#F1F5F9] truncate">{sourceName}</span>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-medium text-[#F1F5F9] truncate">
+                          {formatExternalSourceName(sourceName)}
+                        </span>
                         <span
-                          className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                          className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium ${
                             isOpen
                               ? 'bg-[#F43F5E]/15 text-[#F43F5E]'
                               : 'bg-[#10B981]/15 text-[#10B981]'
@@ -685,8 +722,10 @@ export function DataWorkspace() {
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-[10.5px] text-[#64748B]">
-                        <span>失败: {String(obj.failures ?? obj.consecutive_failures ?? 0)}</span>
-                        <span>调用: {String(obj.calls ?? obj.total_calls ?? '--')}</span>
+                        <span className="num">成功/失败：{okCount}/{failures}</span>
+                        <span className="num">
+                          {totalCalls > 0 ? `总调用 ${totalCalls}` : '空闲待命'}
+                        </span>
                       </div>
                     </div>
                   );
@@ -723,7 +762,7 @@ export function DataWorkspace() {
                   <tbody>
                     {(jobsQuery.data?.items ?? []).slice(0, 12).map((j) => (
                       <tr key={j.id}>
-                        <td className="num text-[11px] text-[#F1F5F9]">{j.kind}</td>
+                        <td className="text-[11px] text-[#F1F5F9]">{formatJobKind(j.kind)}</td>
                         <td>
                           <span
                             className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
@@ -734,7 +773,7 @@ export function DataWorkspace() {
                                   : 'bg-[#3B82F6]/15 text-[#93C5FD]'
                             }`}
                           >
-                            {j.status}
+                            {formatStatusLabel(j.status, 'task')}
                           </span>
                         </td>
                         <td className="num text-right text-[10.5px] text-[#64748B]">

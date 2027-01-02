@@ -314,3 +314,162 @@ export function normalizeSymbol(raw: string): string {
   const stripped = s.replace(/^(SH|SZ|BJ)/, '');
   return stripped;
 }
+
+/* ── 全站专业中文状态映射（消除任何原始英文枚举暴露）── */
+
+const RISK_LEVEL_LABELS: Record<string, string> = {
+  normal: '正常',
+  low: '低风险',
+  caution: '谨慎',
+  medium: '中等',
+  warning: '预警',
+  high: '高风险',
+  halt: '熔断观望',
+  stop: '停止开仓',
+};
+
+export function formatRiskLevel(level: unknown): string {
+  if (!level) return '--';
+  const raw = String(level).trim();
+  return RISK_LEVEL_LABELS[raw.toLowerCase()] ?? raw;
+}
+
+const PRICE_SOURCE_LABELS: Record<string, string> = {
+  none: '休市未连接',
+  em_live: '东财实时',
+  live: '实时行情',
+  db_fallback: '本地收盘',
+  db_fallback_after_timeout: '本地收盘',
+  stale_cache: '缓存行情',
+  tushare: 'Tushare 收盘',
+};
+
+export function formatPriceSource(src: unknown): string {
+  if (!src) return '休市未连接';
+  const raw = String(src).trim();
+  if (PRICE_SOURCE_LABELS[raw]) return PRICE_SOURCE_LABELS[raw];
+  if (raw.includes('timeout')) return '本地收盘（兜底）';
+  return raw;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  ok: '正常',
+  success: '正常',
+  succeeded: '成功',
+  running: '运行中',
+  starting: '启动中',
+  queued: '排队中',
+  idle: '待命',
+  none: '未同步',
+  partial: '部分成功',
+  degraded: '已降级',
+  failed: '失败',
+  error: '异常',
+  timeout: '超时',
+  skipped: '已跳过',
+  empty: '无数据',
+  interrupted: '已中断',
+  backing_off: '退避重连',
+  stopped: '已停止',
+  cancelled: '已取消',
+  done: '已退出',
+  missing: '未注册',
+};
+
+export function formatStatusLabel(status: unknown, context: 'task' | 'dataset' | 'health' = 'dataset'): string {
+  if (!status) return '--';
+  const key = String(status).trim().toLowerCase();
+  if (context === 'task' && (key === 'success' || key === 'succeeded')) return '成功';
+  if (context === 'health' && key === 'ok') return '运行正常';
+  if (context === 'health' && key === 'degraded') return '部分降级';
+  if (context === 'dataset' && key === 'success') return '正常';
+  return STATUS_LABELS[key] ?? String(status);
+}
+
+const TRIGGER_MODE_LABELS: Record<string, string> = {
+  auto: '自动',
+  scheduled: '定时',
+  manual: '手动',
+  initialize: '初始化',
+  incremental: '增量',
+  manual_incremental: '手动增量',
+  auto_incremental: '自动增量',
+  backfill: '回填',
+};
+
+export function formatTriggerMode(mode: unknown): string {
+  if (!mode) return '--';
+  const raw = String(mode).trim().toLowerCase();
+  if (TRIGGER_MODE_LABELS[raw]) return TRIGGER_MODE_LABELS[raw];
+  if (raw.includes('manual')) return '手动';
+  if (raw.includes('auto') || raw.includes('sched')) return '自动';
+  if (raw.includes('init')) return '初始化';
+  return String(mode);
+}
+
+const LOOP_LABELS: Record<string, string> = {
+  ticker_task: '三池评分轮询',
+  kline_cache_task: '日线同步守护',
+  minute_sync_task: '买入池分钟线',
+  hermes_task: 'Hermes 定时复盘',
+  monitor_task: '盘中主线监控',
+  hot_stock_ai_task: '热门股 AI 刷新',
+};
+
+export function formatLoopName(key: string): string {
+  return LOOP_LABELS[key] ?? key;
+}
+
+const JOB_KIND_LABELS: Record<string, string> = {
+  strategy_scan: '策略全市场扫描',
+  strategy_backtest: '策略历史回测',
+  agent_run: 'Hermes 诊断任务',
+  daban_backfill: '打板历史回填',
+  notice_screen: '公告驱动筛选',
+  kline_sync: 'K 线同步',
+  first_limit_alpha: '首板因子计算',
+};
+
+export function formatJobKind(kind: string): string {
+  return JOB_KIND_LABELS[kind] ?? kind;
+}
+
+const EXTERNAL_SOURCE_LABELS: Record<string, string> = {
+  eastmoney: '东方财富行情',
+  em: '东方财富行情',
+  em_quote: '东方财富行情',
+  akshare: 'AkShare 行情源',
+  'akshare.stock_zh_a_spot_em': '东财实时行情',
+  'akshare.stock_zh_a_spot': '新浪实时行情',
+  'akshare.tool_trade_date_hist_sina': '新浪交易日历',
+  'akshare.stock_zh_a_hist': '东财历史日线',
+  'akshare.stock_zh_a_hist_tx': '腾讯历史日线',
+  'akshare.stock_board_concept_name_em': '东财概念板块',
+  'akshare.stock_board_concept_name_ths': '同花顺概念板块',
+  'akshare.stock_board_industry_summary_ths': '同花顺行业板块',
+  'akshare.stock_board_concept_cons_em': '东财概念成分股',
+  'akshare.stock_board_industry_cons_em': '东财行业成分股',
+  'akshare.stock_rank_cxg_ths': '同花顺创新高榜',
+  'akshare.stock_rank_lxsz_ths': '同花顺连涨榜',
+  'akshare.stock_notice_report': '巨潮公告抓取',
+  'akshare.stock_hot_rank_em': '东财人气热榜',
+  tushare: 'Tushare Pro',
+  'tushare.daily_history': 'Tushare 历史日线',
+  'tushare.trade_calendar': 'Tushare 交易日历',
+  'tushare.stock_basic': 'Tushare 股票列表',
+  'tushare.market_daily': 'Tushare 全市场日线',
+  sina: '新浪财经',
+  cninfo: '巨潮资讯公告',
+  tencent: '腾讯行情',
+  llm: 'AI 大模型通道',
+  tradingagents: '多代理决策服务',
+};
+
+export function formatExternalSourceName(key: string): string {
+  const k = key.trim().toLowerCase();
+  if (EXTERNAL_SOURCE_LABELS[k]) return EXTERNAL_SOURCE_LABELS[k];
+  if (k.startsWith('tushare.')) return `Tushare · ${key.slice(8)}`;
+  if (k.startsWith('akshare.')) return `AkShare · ${key.slice(8)}`;
+  return key;
+}
+

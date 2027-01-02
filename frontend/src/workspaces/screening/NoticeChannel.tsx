@@ -227,8 +227,9 @@ export function NoticeChannel() {
           <div className="flex items-center gap-2.5 text-xs">
             <Tag className="h-3.5 w-3.5 text-[#3B82F6]" strokeWidth={1.5} />
             <span className="font-medium text-[#F1F5F9]">利好公告关键词过滤</span>
-            <span className="text-[#64748B]">
-              打分源：{nf?.source || '--'} · LLM {nf?.llm_enabled ? '开启' : '关闭'}
+            <span className="text-[#94A3B8]">
+              评分引擎：{nf?.source === 'llm' ? 'AI 智能评分' : '规则打分'} · AI{' '}
+              {nf?.llm_enabled ? '已启用' : '未启用'}
             </span>
           </div>
 
@@ -257,17 +258,29 @@ export function NoticeChannel() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveKeywords([])}
+            className={`rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              activeKeywords.length === 0
+                ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#93C5FD]'
+                : 'border-white/[0.08] bg-[#0C0F16] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            全部
+          </button>
           {keywords.map((kw) => {
             const active = activeKeywords.includes(kw.tag);
             return (
               <button
                 key={kw.tag}
                 type="button"
+                aria-pressed={active}
                 onClick={() => toggleKeyword(kw.tag)}
-                className={`rounded border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                className={`rounded border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
                   active
-                    ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#F1F5F9]'
-                    : 'border-white/[0.08] bg-[#0C0F16] text-[#94A3B8] hover:text-[#F1F5F9]'
+                    ? 'border-[#3B82F6] bg-[#3B82F6]/25 text-[#F1F5F9] font-medium shadow-xs'
+                    : 'border-white/[0.08] bg-[#0C0F16] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
                 }`}
               >
                 {kw.tag}
@@ -275,13 +288,9 @@ export function NoticeChannel() {
             );
           })}
           {activeKeywords.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setActiveKeywords([])}
-              className="text-[11px] text-[#64748B] hover:text-[#F1F5F9] pl-1 cursor-pointer"
-            >
-              清空已选 ({activeKeywords.length})
-            </button>
+            <span className="text-[11px] text-[#3B82F6] pl-1">
+              已选 {activeKeywords.length} 项过滤
+            </span>
           )}
         </div>
       </section>
@@ -307,8 +316,20 @@ export function NoticeChannel() {
               {list.length > 0 ? (
                 list.map((item) => renderNoticeCard(item, poolKey))
               ) : (
-                <div className="py-10 text-center text-xs text-[#64748B]">
-                  {activeKeywords.length > 0 ? '当前关键词下无匹配公告' : '暂无公告标的'}
+                <div className="flex flex-col items-center justify-center gap-2 rounded border border-dashed border-white/[0.07] bg-[#0C0F16]/60 py-10 px-4 text-center">
+                  <div className="text-xs text-[#94A3B8]">
+                    {activeKeywords.length > 0 ? '当前关键词下无匹配公告' : '暂无公告标的'}
+                  </div>
+                  {poolKey === 'candidate' && activeKeywords.length === 0 && (
+                    <button
+                      type="button"
+                      disabled={screenMutation.isPending}
+                      onClick={() => screenMutation.mutate()}
+                      className="inline-flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/15 px-2.5 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25 cursor-pointer"
+                    >
+                      <Play className="h-3 w-3" /> 立即运行公告筛选
+                    </button>
+                  )}
                 </div>
               )}
             </div>

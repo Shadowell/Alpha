@@ -219,7 +219,7 @@ export function StockDrawer360() {
   const kline = profile?.kline ?? [];
 
   const subChartOption = useMemo<EChartsOption>(() => {
-    const baseGrid = { left: 46, right: 14, top: 22, bottom: 22 };
+    const baseGrid = { left: 52, right: 14, top: 34, bottom: 22 };
     const axisStyle = {
       axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
       axisLabel: { color: '#64748B', fontSize: 10, fontFamily: '"JetBrains Mono", monospace' },
@@ -359,11 +359,16 @@ export function StockDrawer360() {
 
   return (
     <div
-      role="dialog"
-      aria-modal="false"
-      aria-label={`个股 360° 档案 ${symbol}`}
-      className="fixed inset-y-0 right-0 z-[60] flex w-full max-w-[780px] flex-col border-l border-white/[0.1] bg-[#11151E] shadow-2xl shadow-black/80"
+      onClick={closeStockDrawer}
+      className="fixed inset-0 z-[60] flex justify-end bg-black/55 backdrop-blur-[2px]"
     >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`个股 360° 档案 ${symbol}`}
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-[780px] flex-col border-l border-white/[0.12] bg-[#11151E] shadow-2xl shadow-black/80"
+      >
       {/* Top Header */}
       <div className="flex items-start justify-between gap-3 border-b border-white/[0.07] bg-[#0C0F16] px-4 py-3">
         <div className="min-w-0 space-y-1">
@@ -934,6 +939,7 @@ export function StockDrawer360() {
             </div>
           </>
         )}
+      </div>
       </div>
     </div>
   );
