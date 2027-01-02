@@ -2,6 +2,114 @@
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
 
+/* ==================== 写操作口令弹窗 ==================== */
+
+let _lastWriteTokenHintAt = 0;
+
+function _updateWriteTokenBtn() {
+  const btn = document.getElementById('btnWriteToken');
+  if (!btn) return;
+  const hasToken = typeof getAlphaWriteToken === 'function' && !!getAlphaWriteToken();
+  btn.classList.toggle('active', hasToken);
+  btn.setAttribute('aria-pressed', hasToken ? 'true' : 'false');
+  const label = btn.querySelector('.token-btn-label');
+  if (label) {
+    label.textContent = hasToken ? '口令已解锁' : '写口令';
+  } else {
+    btn.textContent = hasToken ? '口令已解锁' : '写口令';
+  }
+  btn.title = hasToken
+    ? '当前会话已配置写操作口令（X-Alpha-Token），点击修改或清除'
+    : '配置远程写操作口令（X-Alpha-Token，仅存当前会话）';
+}
+
+function openWriteTokenModal() {
+  const modal = document.getElementById('writeTokenModal');
+  if (!modal) return;
+  const input = document.getElementById('writeTokenInput');
+  const statusEl = document.getElementById('writeTokenStatus');
+  const current = typeof getAlphaWriteToken === 'function' ? getAlphaWriteToken() : '';
+  if (input) input.value = current;
+  if (statusEl) {
+    statusEl.textContent = current
+      ? '当前状态：已配置会话口令（写请求将自动携带 X-Alpha-Token）'
+      : '当前状态：未配置（本机回环写入免口令；远程写入需配置）';
+    statusEl.classList.toggle('active', !!current);
+  }
+  modal.style.display = 'flex';
+  const btn = document.getElementById('btnWriteToken');
+  if (btn) btn.classList.remove('attention');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function closeWriteTokenModal() {
+  const modal = document.getElementById('writeTokenModal');
+  if (!modal) return;
+  modal.style.display = 'none';
+}
+
+function _promptWriteTokenIfNeeded() {
+  const now = Date.now();
+  if (now - _lastWriteTokenHintAt < 3000) return;
+  _lastWriteTokenHintAt = now;
+  const btn = document.getElementById('btnWriteToken');
+  if (btn) {
+    btn.classList.add('attention');
+    setTimeout(() => btn.classList.remove('attention'), 4000);
+  }
+  if (typeof setStatus === 'function') {
+    setStatus('写操作需要口令，请点击右上角「写口令」设置 X-Alpha-Token', 'error');
+  }
+}
+
+function _bindWriteTokenModalEvents() {
+  const btnOpen = document.getElementById('btnWriteToken');
+  const modal = document.getElementById('writeTokenModal');
+  const btnClose = document.getElementById('writeTokenModalClose');
+  const btnSave = document.getElementById('btnWriteTokenSave');
+  const btnClear = document.getElementById('btnWriteTokenClear');
+  const input = document.getElementById('writeTokenInput');
+
+  const _saveToken = () => {
+    const val = input ? input.value.trim() : '';
+    if (typeof setAlphaWriteToken === 'function') setAlphaWriteToken(val);
+    closeWriteTokenModal();
+    setStatus(val ? '写口令已保存到当前会话' : '已清除当前会话写口令', val ? 'success' : 'info');
+  };
+
+  if (btnOpen) btnOpen.onclick = openWriteTokenModal;
+  if (btnClose) btnClose.onclick = closeWriteTokenModal;
+  if (modal) {
+    modal.onclick = (e) => {
+      if (e.target === e.currentTarget) closeWriteTokenModal();
+    };
+  }
+  if (btnSave) btnSave.onclick = _saveToken;
+  if (btnClear) {
+    btnClear.onclick = () => {
+      if (typeof setAlphaWriteToken === 'function') setAlphaWriteToken('');
+      if (input) input.value = '';
+      closeWriteTokenModal();
+      setStatus('已清除当前会话写口令', 'info');
+    };
+  }
+  if (input) {
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        _saveToken();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeWriteTokenModal();
+      }
+    };
+  }
+  _updateWriteTokenBtn();
+}
+
 /* ==================== Init ==================== */
 
 async function init() {
@@ -22,6 +130,7 @@ async function init() {
     if (e.target === e.currentTarget) closePredictModal();
   };
 
+  _bindWriteTokenModalEvents();
   _updateMarketStatus();
 
   document.getElementById('btnPaperRefresh').onclick = () => {

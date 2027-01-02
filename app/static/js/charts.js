@@ -283,12 +283,13 @@ function _chgCls(v) {
 
 function renderStockSummary(detail) {
   const root = document.getElementById('stockSummary');
+  if (!root) return;
   if (!detail) { root.innerHTML = '点击左侧股票查看'; return; }
   const m = detail.metrics || {};
   const pct = Number(m.pct_change || 0);
   const pctCls = _chgCls(pct);
   const pctSign = pct > 0 ? '+' : '';
-  root.innerHTML = `<span class="summary-stock">${detail.name}(${detail.symbol})</span>`
+  root.innerHTML = `<span class="summary-stock">${esc(detail.name)}(${esc(detail.symbol)})</span>`
     + `<span class="summary-sep">·</span>`
     + `<span>现价 <b>${fmtNum(m.price, 2)}</b></span>`
     + `<span class="summary-sep">·</span>`
@@ -301,6 +302,7 @@ function renderStockSummary(detail) {
 
 function renderStockSummaryLite(item, klinePayload) {
   const root = document.getElementById('marketStockSummary');
+  if (!root) return;
   const pct = Number(item.change_pct || 0);
   const pctCls = _chgCls(pct);
   const pctSign = pct > 0 ? '+' : '';
@@ -310,6 +312,6 @@ function renderStockSummaryLite(item, klinePayload) {
     + `<span class="summary-sep" style="margin:0 6px;color:var(--text-dim)">·</span>`
     + `<span class="${pctCls}">涨跌 ${pctSign}${fmtNum(pct, 2)}%</span>`
     + `<span class="summary-sep" style="margin:0 6px;color:var(--text-dim)">·</span>`
-    + `<span>K线 ${Number(klinePayload?.count || 0)}日</span>`;
+    + `<span>K线 ${safeInt(klinePayload?.count, 0)}日</span>`;
 }
 

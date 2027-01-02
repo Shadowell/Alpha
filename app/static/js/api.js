@@ -2,6 +2,33 @@
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
 
+/* ==================== 写操作口令（X-Alpha-Token） ==================== */
+// 仅保存在当前标签页 sessionStorage，关闭页面自动清除；仅用于非 GET/HEAD 写请求。
+const ALPHA_WRITE_TOKEN_KEY = 'alpha_write_token';
+
+function getAlphaWriteToken() {
+  try {
+    if (typeof sessionStorage === 'undefined') return '';
+    return String(sessionStorage.getItem(ALPHA_WRITE_TOKEN_KEY) || '').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+function setAlphaWriteToken(token) {
+  const clean = String(token == null ? '' : token).trim();
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (clean) sessionStorage.setItem(ALPHA_WRITE_TOKEN_KEY, clean);
+      else sessionStorage.removeItem(ALPHA_WRITE_TOKEN_KEY);
+    }
+  } catch (_) { /* 隐私模式或禁用存储时静默降级 */ }
+  if (typeof _updateWriteTokenBtn === 'function') {
+    try { _updateWriteTokenBtn(); } catch (_) { /* UI 刷新异常不影响调用方 */ }
+  }
+  return clean;
+}
+
 /* ==================== 请求超时与中止（#55） ==================== */
 // 默认预算：普通 GET 10s、写操作 20s；可由 window.API_TIMEOUT_MS = {read, write} 覆盖，
 // 也可在单次调用里传 { timeoutMs }。前端超时预算必须大于后端最慢正常路径，避免误杀。
@@ -22,7 +49,21 @@ function _isAbortError(err) {
 async function request(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const timeoutMs = _apiTimeoutMs(method, options);
-  const { timeoutMs: _drop, ...fetchOptions } = options;
+  const { timeoutMs: _drop, headers: customHeaders, ...fetchOptions } = options;
+  let normalizedHeaders = {};
+  if (typeof Headers !== 'undefined' && customHeaders instanceof Headers) {
+    normalizedHeaders = Object.fromEntries(customHeaders.entries());
+  } else if (Array.isArray(customHeaders)) {
+    normalizedHeaders = Object.fromEntries(customHeaders);
+  } else if (customHeaders && typeof customHeaders === 'object') {
+    normalizedHeaders = customHeaders;
+  }
+  const headers = { 'Content-Type': 'application/json', ...normalizedHeaders };
+  const hasExplicitToken = Object.keys(headers).some((k) => k.toLowerCase() === 'x-alpha-token');
+  if (method !== 'GET' && method !== 'HEAD' && !hasExplicitToken) {
+    const token = getAlphaWriteToken();
+    if (token) headers['X-Alpha-Token'] = token;
+  }
   const controller = new AbortController();
   // 调用方自带 signal 时一并转发，保持外部中止能力。
   if (fetchOptions.signal) {
@@ -38,8 +79,8 @@ async function request(path, options = {}) {
   let resp;
   try {
     resp = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
       ...fetchOptions,
+      headers,
       method,
       signal: controller.signal,
     });
@@ -81,6 +122,12 @@ async function request(path, options = {}) {
     error.status = resp.status;
     error.path = path;
     error.payload = payload;
+    if (resp.status === 403 && /X-Alpha-Token|写操作/.test(String(message || ''))) {
+      error.authRequired = true;
+      if (typeof _promptWriteTokenIfNeeded === 'function') {
+        try { _promptWriteTokenIfNeeded(message); } catch (_) { /* 提示回调异常不影响抛错 */ }
+      }
+    }
     throw error;
   }
   try {

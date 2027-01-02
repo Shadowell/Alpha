@@ -272,3 +272,53 @@ def test_hotai_freshness_and_degradation_alerts_wired():
     # 横幅容器与安全样式已就位
     assert 'id="hotAiAlerts"' in html
     assert ".hot-ai-alert" in css and ".hot-ai-alerts:empty" in css
+
+
+# ─────────────────── 前端安全加固（XSS + X-Alpha-Token 写口令） ───────────────────
+
+
+def test_charts_stock_summary_escapes_backend_fields():
+    """charts.js 的摘要区必须转义后端股票名/代码，禁止原始插值进 innerHTML。"""
+    charts = (MODULES / "charts.js").read_text()
+    assert "esc(detail.name)" in charts
+    assert "esc(detail.symbol)" in charts
+    assert "${detail.name}" not in charts
+    assert "${detail.symbol}" not in charts
+
+
+def test_api_supports_write_token_header_and_session_storage():
+    """api.js 必须通过 sessionStorage 持久化写口令并在非 GET/HEAD 请求自动携带 X-Alpha-Token。"""
+    api = (MODULES / "api.js").read_text()
+    assert "ALPHA_WRITE_TOKEN_KEY" in api
+    assert "sessionStorage" in api
+    assert "function getAlphaWriteToken(" in api
+    assert "function setAlphaWriteToken(" in api
+    assert "X-Alpha-Token" in api
+    assert "error.authRequired = true" in api
+    assert "_promptWriteTokenIfNeeded" in api
+
+
+def test_write_token_modal_and_button_respect_csp():
+    """index.html 提供写口令解锁入口与弹窗，且不引入内联脚本或内联事件处理器。"""
+    html = (STATIC / "index.html").read_text()
+    boot = (MODULES / "boot.js").read_text()
+    css = (STATIC / "styles.css").read_text()
+
+    for elem_id in (
+        "btnWriteToken",
+        "writeTokenModal",
+        "writeTokenInput",
+        "btnWriteTokenSave",
+        "btnWriteTokenClear",
+        "writeTokenModalClose",
+    ):
+        assert f'id="{elem_id}"' in html, f"index.html 缺少 #{elem_id}"
+        assert elem_id in boot, f"boot.js 未绑定 #{elem_id}"
+
+    assert "function _updateWriteTokenBtn(" in boot
+    assert "function _promptWriteTokenIfNeeded(" in boot
+    assert ".token-btn" in css and ".token-btn.active" in css
+    assert ".write-token-modal" in css
+    # 继续严格满足无 inline script / 无 inline event handler 的 CSP 约束
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?</script>", html, re.I)
+    assert not re.search(r"\son[a-z]+\s*=", html, re.I)

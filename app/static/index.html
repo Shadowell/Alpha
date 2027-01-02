@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261022_qa1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20270102_p0p1" />
 </head>
 <body>
   <!-- ========== 左侧导航栏 ========== -->
@@ -66,6 +66,10 @@
           <span class="market-dot" id="marketDot"></span>
           <span class="market-label" id="marketLabel">--</span>
         </div>
+        <button id="btnWriteToken" class="token-btn" type="button" title="配置远程写操作口令（X-Alpha-Token，仅存当前会话）">
+          <span class="token-dot" aria-hidden="true"></span>
+          <span class="token-btn-label">写口令</span>
+        </button>
       </div>
     </header>
 
@@ -576,6 +580,26 @@
     </div>
   </div>
 
+  <!-- 写操作口令弹窗 -->
+  <div id="writeTokenModal" class="predict-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="writeTokenModalTitle" style="display:none">
+    <div class="predict-modal write-token-modal">
+      <div class="predict-modal-header">
+        <h3 id="writeTokenModalTitle">写操作口令（X-Alpha-Token）</h3>
+        <button id="writeTokenModalClose" class="predict-modal-close" type="button" aria-label="关闭">&times;</button>
+      </div>
+      <div class="write-token-body">
+        <p class="write-token-desc">远程执行写操作（策略修改、模拟盘交易、数据同步等）将自动携带 <code>X-Alpha-Token</code> 请求头。仅保存在当前浏览器标签页 sessionStorage，关闭页面自动清除。</p>
+        <label class="write-token-label" for="writeTokenInput">写操作口令</label>
+        <input id="writeTokenInput" class="write-token-input" type="password" autocomplete="off" spellcheck="false" placeholder="请输入服务端 ALPHA_WRITE_TOKEN" />
+        <div id="writeTokenStatus" class="write-token-status"></div>
+        <div class="write-token-actions">
+          <button id="btnWriteTokenClear" class="btn-secondary btn-sm" type="button">清除</button>
+          <button id="btnWriteTokenSave" class="btn-action btn-sm" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Hover K线预览浮窗 -->
   <div id="hoverKlinePopup" class="hover-kline-popup" style="display:none">
     <div class="hover-kline-title" id="hoverKlineTitle">加载中...</div>
@@ -583,28 +607,28 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
-  <script src="/static/js/security.js?v=20261022_qa1"></script>
-  <script src="/static/js/core.js?v=20261022_qa1"></script>
-  <script src="/static/js/summary.js?v=20261022_qa1"></script>
-  <script src="/static/js/api.js?v=20261022_qa1"></script>
-  <script src="/static/js/polling.js?v=20261022_qa1"></script>
-  <script src="/static/js/navigation.js?v=20261022_qa1"></script>
-  <script src="/static/js/funnel.js?v=20261022_qa1"></script>
-  <script src="/static/js/data-center.js?v=20261022_qa1"></script>
-  <script src="/static/js/charts.js?v=20261022_qa1"></script>
-  <script src="/static/js/stock.js?v=20261022_qa1"></script>
-  <script src="/static/js/notice-tab.js?v=20261022_qa1"></script>
-  <script src="/static/js/loaders.js?v=20261022_qa1"></script>
-  <script src="/static/js/paper.js?v=20261022_qa1"></script>
-  <script src="/static/js/agent.js?v=20261022_qa1"></script>
-  <script src="/static/js/monitor.js?v=20261022_qa1"></script>
-  <script src="/static/js/hover.js?v=20261022_qa1"></script>
-  <script src="/static/js/predict-modal.js?v=20261022_qa1"></script>
-  <script src="/static/js/ws.js?v=20261022_qa1"></script>
-  <script src="/static/js/boot-helpers.js?v=20261022_qa1"></script>
-  <script src="/static/js/boot.js?v=20261022_qa1"></script>
-  <script src="/static/js/predict.js?v=20261022_qa1"></script>
-  <script src="/static/js/strategy.js?v=20261022_qa1"></script>
-  <script src="/static/app.js?v=20261022_qa1"></script>
+  <script src="/static/js/security.js?v=20270102_p0p1"></script>
+  <script src="/static/js/core.js?v=20270102_p0p1"></script>
+  <script src="/static/js/summary.js?v=20270102_p0p1"></script>
+  <script src="/static/js/api.js?v=20270102_p0p1"></script>
+  <script src="/static/js/polling.js?v=20270102_p0p1"></script>
+  <script src="/static/js/navigation.js?v=20270102_p0p1"></script>
+  <script src="/static/js/funnel.js?v=20270102_p0p1"></script>
+  <script src="/static/js/data-center.js?v=20270102_p0p1"></script>
+  <script src="/static/js/charts.js?v=20270102_p0p1"></script>
+  <script src="/static/js/stock.js?v=20270102_p0p1"></script>
+  <script src="/static/js/notice-tab.js?v=20270102_p0p1"></script>
+  <script src="/static/js/loaders.js?v=20270102_p0p1"></script>
+  <script src="/static/js/paper.js?v=20270102_p0p1"></script>
+  <script src="/static/js/agent.js?v=20270102_p0p1"></script>
+  <script src="/static/js/monitor.js?v=20270102_p0p1"></script>
+  <script src="/static/js/hover.js?v=20270102_p0p1"></script>
+  <script src="/static/js/predict-modal.js?v=20270102_p0p1"></script>
+  <script src="/static/js/ws.js?v=20270102_p0p1"></script>
+  <script src="/static/js/boot-helpers.js?v=20270102_p0p1"></script>
+  <script src="/static/js/boot.js?v=20270102_p0p1"></script>
+  <script src="/static/js/predict.js?v=20270102_p0p1"></script>
+  <script src="/static/js/strategy.js?v=20270102_p0p1"></script>
+  <script src="/static/app.js?v=20270102_p0p1"></script>
 </body>
 </html>
