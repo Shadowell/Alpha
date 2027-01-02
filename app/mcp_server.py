@@ -24,7 +24,8 @@ mcp = FastMCP(
     name="alpha-quant",
     instructions=(
         "Alpha 量化选股系统工具集。提供漏斗状态查询、策略参数读取、"
-        "公告筛选数据、个股详情、K线数据和诊断执行能力。"
+        "公告筛选数据、个股 360° 全景、K线与市场宽度/情绪周期、"
+        "打板复盘、模拟盘汇总与诊断执行能力。"
     ),
 )
 
@@ -180,6 +181,69 @@ async def get_stock_realtime(symbol: str) -> str:
         symbol: 股票代码，如 '603577'
     """
     data = await _get(f"/api/stock/{_check_symbol(symbol)}/realtime")
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+# ── 数据全景、打板情绪与模拟盘 ──
+
+
+@mcp.tool()
+async def get_market_sentiment(limit: int = 30) -> str:
+    """获取最新市场情绪周期（六阶段与 0-100 情绪分）及近 N 日情绪历史序列。
+
+    Args:
+        limit: 历史序列天数，默认 30（1-500）
+    """
+    latest = await _get("/api/market/sentiment/latest")
+    history = await _get("/api/market/sentiment/history", {"limit": limit})
+    payload = {
+        "available": latest.get("available", False),
+        "latest": latest.get("latest"),
+        "history": history.get("items", []),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def get_market_breadth(trade_date: str | None = None) -> str:
+    """获取全市场涨跌宽度、涨跌停/炸板统计与 11 档涨跌幅分布直方图。
+
+    Args:
+        trade_date: 交易日期 (YYYY-MM-DD)，缺省为最新交易日
+    """
+    params = {"trade_date": trade_date} if trade_date else None
+    data = await _get("/api/market/breadth", params)
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def get_daban_overview(trade_date: str | None = None) -> str:
+    """获取打板与游资复盘全景（情绪周期、择时仓位计划、涨停/炸板/跌停、连板天梯、龙虎榜与游资）。
+
+    Args:
+        trade_date: 交易日期 (YYYY-MM-DD)，缺省为最新打板交易日
+    """
+    params = {"trade_date": trade_date} if trade_date else None
+    data = await _get("/api/daban/overview", params)
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def get_stock_profile_360(symbol: str, days: int = 120) -> str:
+    """获取个股 360° 全景画像（K线/MA/MACD/RSI/BOLL、PE/PB/换手/市值、主力资金流、涨停股性、龙虎榜与游资拆解）。
+
+    Args:
+        symbol: 6 位股票代码，如 '000001'
+        days: 历史 K 线天数，默认 120（20-365）
+    """
+    data = await _get(f"/api/stock/{_check_symbol(symbol)}/profile", {"days": days})
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def get_paper_summary() -> str:
+    """获取模拟盘账户汇总统计（总资产、持仓市值、浮盈、已实现盈亏、胜率、最大回撤与费率设置）。"""
+    data = await _get("/api/paper/summary")
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 

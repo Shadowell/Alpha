@@ -857,7 +857,7 @@ class KlineCacheService:
         await self._run_limit_board_safely(trade_date, trigger_mode)
 
     async def _run_limit_board_safely(self, trade_date: str, trigger_mode: str) -> None:
-        """打板数据底座同步（issue #22）；异常一律吞掉，主 K 线语义不变。"""
+        """打板数据底座同步（issue #22）+ 情绪周期落库；异常一律吞掉，主 K 线语义不变。"""
         service = self.limit_board_service
         if service is None:
             return
@@ -865,6 +865,19 @@ class KlineCacheService:
             await service.sync_trade_date(trade_date, trigger_mode=trigger_mode)
         except Exception as exc:
             print(f"[kline-cache] limit board sync failed: {type(exc).__name__}")
+            return
+        try:
+            from app.services.market_enrichment_service import (
+                compute_and_persist_sentiment_for_date,
+            )
+
+            target_date = self._normalize_trade_date(trade_date) or trade_date
+            dsn = getattr(self.store, "dsn", None)
+            await asyncio.to_thread(
+                compute_and_persist_sentiment_for_date, dsn, target_date
+            )
+        except Exception as exc:
+            print(f"[kline-cache] sentiment compute failed: {type(exc).__name__}")
 
     async def _retry_pending_enrichment(self, trade_date: str) -> None:
         if not getattr(self.market_data_client, "is_ready", False):
