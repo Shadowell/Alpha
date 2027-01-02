@@ -105,11 +105,11 @@ async function setup({ page, hits = [], candidatePool = [SYSTEM_CANDIDATE], enro
   }));
   await page.route('**/api/stock/**', (route) => route.fulfill({
     status: 200, contentType: 'application/json',
-    body: JSON.stringify({ symbol: '600000', name: '测试标的', kline: [], metrics: {}, concept_tags: [] }),
+    body: JSON.stringify({ symbol: '600000', name: '测试标的', found: false, kline: [], metrics: {}, concept_tags: [] }),
   }));
-  await page.route('**/api/predict/**', (route) => route.fulfill({
+  await page.route('**/api/kline/**', (route) => route.fulfill({
     status: 200, contentType: 'application/json',
-    body: JSON.stringify({ predicted_kline: [], merged_kline: [], history_kline: [] }),
+    body: JSON.stringify({ symbol: '600000', days: 30, count: 0, items: [] }),
   }));
 
   const defaultEnroll = (route, body) => {
@@ -204,7 +204,7 @@ test.describe('#50 策略命中入池', () => {
     await expect.poll(() => calls.move.length, { message: '入池后由候选推进重点池' }).toBe(1);
     expect(calls.move[0]).toEqual({ symbol: '000065', target_pool: 'focus' });
 
-    // 重点池出现该股，操作按钮没有顺带打开预测 modal
+    // 重点池出现该股，操作按钮没有顺带打开 K线详情弹窗
     await expect(page.locator('#count-focus')).toHaveText('1');
     await expect(page.locator('#pool-focus .stock-card')).toContainText('北方国际');
     const toasts = await page.evaluate(() => window.__toasts);
@@ -271,13 +271,13 @@ test.describe('#50 策略命中入池', () => {
     }, { message: '超时必须给出可见错误', timeout: 15000 }).toBe(true);
   });
 
-  test('卡片本体点击仍打开预测 modal', async ({ page }) => {
+  test('卡片本体点击仍打开 K线详情弹窗', async ({ page }) => {
     await setup({ page, hits: [hit('000065', '北方国际')] });
     await openFunnelTab(page);
     await page.locator('#pool-candidate .sc-hit-card').first().click();
     await expect(page.locator('#predictModal')).toBeVisible({ timeout: 5000 });
     await page.click('#predictModalClose');
-    // 「查看预测」按钮同样可用（并阻断冒泡，只开一次）
+    // 「查看K线」按钮同样可用（并阻断冒泡，只开一次）
     await page.locator('#pool-candidate .sc-hit-card').first().locator('button.btn-hit-predict').click();
     await expect(page.locator('#predictModal')).toBeVisible({ timeout: 5000 });
   });

@@ -1,6 +1,18 @@
-/* Alpha frontend module: stock.js — 个股选择、详情与预测摘要.
+/* Alpha frontend module: stock.js — 个股选择与K线详情.
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
+
+/* ==================== 实时行情辅助 ==================== */
+
+async function _fetchRealtimeBar(symbol) {
+  if (!symbol) return null;
+  try {
+    const rt = await request(`/api/stock/${symbol}/realtime`);
+    return (rt && rt.found) ? rt : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 /* ==================== Funnel symbol select ==================== */
 
@@ -12,60 +24,23 @@ async function selectSymbol(symbol) {
   renderStockSummary(null);
   renderChartPlaceholder('加载中...');
   try {
-    const detail = await request(`/api/stock/${symbol}/detail?kline_days=30`);
+    const [detailRes, rtRes] = await Promise.allSettled([
+      request(`/api/stock/${symbol}/detail?kline_days=30`),
+      _fetchRealtimeBar(symbol),
+    ]);
+    if (state.selectedSymbol !== symbol) return;
+    if (detailRes.status === 'rejected') throw detailRes.reason;
+    const detail = detailRes.value;
+    const rt = rtRes.status === 'fulfilled' ? rtRes.value : null;
+    const rows = mergeRealtimeBar(detail.kline || [], rt);
     renderStockSummary(detail);
-    renderKlineChart(detail.kline || []);
+    renderKlineChart(rows);
     _scrollToRightPanel();
-    _fetchAndRenderFunnelPredict(symbol, detail.name);
   } catch (err) {
+    if (state.selectedSymbol !== symbol) return;
     renderStockSummary(null);
     renderChartPlaceholder(`加载失败: ${err.message}`);
   }
-}
-
-async function _fetchRealtimeMap(symbol, predictedDates) {
-  if (!predictedDates || !predictedDates.length) return {};
-  try {
-    const rt = await request(`/api/stock/${symbol}/realtime`);
-    if (!rt || !rt.found) return {};
-    const map = {};
-    if (predictedDates.includes(rt.date)) {
-      map[rt.date] = { open: rt.open, high: rt.high, low: rt.low, close: rt.close, volume: rt.volume, amount: rt.amount };
-    }
-    return map;
-  } catch { return {}; }
-}
-
-function _appendPredictSummary(el, pk, hk, rtMap) {
-  const lastClose = hk.length ? hk[hk.length - 1].close : 0;
-  if (pk.length && lastClose) {
-    const day3Close = pk[pk.length - 1].close;
-    const chg = ((day3Close - lastClose) / lastClose * 100).toFixed(2);
-    const cls = Number(chg) > 0 ? 'up' : (Number(chg) < 0 ? 'down' : 'neutral');
-    const sign = Number(chg) > 0 ? '+' : '';
-    el.innerHTML += `<span class="summary-sep">·</span><span class="${cls}">预测${pk.length}日 ${sign}${chg}%</span>`;
-  }
-  const rtToday = Object.values(rtMap || {})[0];
-  if (rtToday && pk.length && lastClose) {
-    const realChg = ((rtToday.close - lastClose) / lastClose * 100).toFixed(2);
-    const cls = Number(realChg) > 0 ? 'up' : (Number(realChg) < 0 ? 'down' : 'neutral');
-    const sign = Number(realChg) > 0 ? '+' : '';
-    el.innerHTML += `<span class="summary-sep">·</span><span class="${cls}">实际 ${sign}${realChg}%</span>`;
-  }
-}
-
-async function _fetchAndRenderFunnelPredict(symbol, name) {
-  const summaryEl = document.getElementById('stockSummary');
-  try {
-    const pred = await request(`/api/predict/${symbol}/kronos?lookback=180&horizon=3`);
-    if (pred.merged_kline && pred.merged_kline.length) {
-      const pk = pred.predicted_kline || [];
-      const predDates = pk.map(x => x.date);
-      const rtMap = await _fetchRealtimeMap(symbol, predDates);
-      renderKlineChart(pred.merged_kline, pred.prediction_start_index, rtMap);
-      _appendPredictSummary(summaryEl, pk, pred.history_kline || [], rtMap);
-    }
-  } catch (_) {}
 }
 
 async function selectHotStock(item) {
@@ -75,34 +50,27 @@ async function selectHotStock(item) {
   if (klineSection) klineSection.style.display = '';
   renderMarketChartPlaceholder('加载中...');
   try {
-    let payload = await request(`/api/kline/${item.symbol}?days=30`);
+    const [klineRes, rtRes] = await Promise.allSettled([
+      request(`/api/kline/${item.symbol}?days=30`),
+      _fetchRealtimeBar(item.symbol),
+    ]);
+    if (state.selectedHotSymbol !== item.symbol) return;
+    let payload = klineRes.status === 'fulfilled' ? klineRes.value : null;
     if (!payload?.items?.length) {
       try {
         const detail = await request(`/api/stock/${item.symbol}/detail?kline_days=30`);
         payload = { items: detail?.kline || [], count: Number(detail?.kline?.length || 0) };
       } catch (_) {}
     }
-    renderStockSummaryLite(item, payload || {});
-    renderMarketKlineChart(payload?.items || []);
-    _fetchAndRenderMarketPredict(item.symbol, item.name);
+    if (state.selectedHotSymbol !== item.symbol) return;
+    if (!payload && klineRes.status === 'rejected') throw klineRes.reason;
+    const rt = rtRes.status === 'fulfilled' ? rtRes.value : null;
+    const rows = mergeRealtimeBar(payload?.items || [], rt);
+    renderStockSummaryLite(item, { ...(payload || {}), count: rows.length });
+    renderMarketKlineChart(rows);
   } catch (err) {
+    if (state.selectedHotSymbol !== item.symbol) return;
     renderMarketChartPlaceholder(`加载失败: ${err.message}`);
     setStatus(`热门个股加载失败: ${err.message}`, 'error');
   }
 }
-
-async function _fetchAndRenderMarketPredict(symbol, name) {
-  const summaryEl = document.getElementById('marketStockSummary');
-  try {
-    const pred = await request(`/api/predict/${symbol}/kronos?lookback=180&horizon=3`);
-    if (pred.merged_kline && pred.merged_kline.length) {
-      const pk = pred.predicted_kline || [];
-      const predDates = pk.map(x => x.date);
-      const rtMap = await _fetchRealtimeMap(symbol, predDates);
-      const chart = ensureMarketChart();
-      if (chart) chart.setOption(_klinePredictOption(pred.merged_kline, pred.prediction_start_index, rtMap), true);
-      _appendPredictSummary(summaryEl, pk, pred.history_kline || [], rtMap);
-    }
-  } catch (_) {}
-}
-

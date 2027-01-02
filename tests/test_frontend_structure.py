@@ -250,8 +250,7 @@ def test_hotai_freshness_and_degradation_alerts_wired():
     # 消费的是后端真实字段名，禁止改名/臆造
     for field in (
         "stale_kline_count", "skipped_stale", "realtime_trade_date", "kline_max_date",
-        "pool_tier_mode", "pool_tier_reason", "prediction_available", "prediction_enabled",
-        "pred_missing_count", "lag_trading_days",
+        "pool_tier_mode", "pool_tier_reason", "lag_trading_days",
     ):
         assert field in core, f"core.js 未消费后端字段 {field}"
 
@@ -322,3 +321,39 @@ def test_write_token_modal_and_button_respect_csp():
     # 继续严格满足无 inline script / 无 inline event handler 的 CSP 约束
     assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?</script>", html, re.I)
     assert not re.search(r"\son[a-z]+\s*=", html, re.I)
+
+
+# ─────────────────── 彻底移除 Kronos 与预测选股 Tab ───────────────────
+
+
+def test_no_kronos_or_predict_endpoints_in_frontend():
+    """全前端静态资源严禁残留 Kronos 或 /api/predict* 调用，且预测选股 Tab 已彻底移除。"""
+    forbidden_re = re.compile(r"kronos|/api/predict|predict[-_]funnel", re.I)
+    offenders: list[str] = []
+    for path in sorted(STATIC.rglob("*")):
+        if not path.is_file() or path.suffix not in {".html", ".js", ".css"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if forbidden_re.search(text):
+            offenders.append(str(path.relative_to(STATIC)))
+    assert offenders == [], f"以下前端静态资源仍残留禁止引用: {offenders}"
+
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert 'data-tab="predict"' not in html
+    assert 'id="tab-predict"' not in html
+    assert 'data-tab="hotai"' in html
+    assert 'id="tab-hotai"' in html
+    assert 'id="predictModal"' in html
+
+    nav = (MODULES / "navigation.js").read_text(encoding="utf-8")
+    assert "predict:" not in nav
+    assert "hotai:" in nav
+
+    boot = (MODULES / "boot.js").read_text(encoding="utf-8")
+    assert "Polling.register('predict'" not in boot
+    assert "Polling.register('hotai'" in boot
+
+    modal = (MODULES / "predict-modal.js").read_text(encoding="utf-8")
+    assert "function openPredictModal(" in modal
+    assert "function closePredictModal(" in modal
+    assert "/api/kline/" in modal

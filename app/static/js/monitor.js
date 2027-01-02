@@ -62,41 +62,33 @@ async function _loadMonitorKline(symbol, name) {
   const titleEl = document.getElementById('monitorKlineTitle');
   const chartEl = document.getElementById('monitorKlineChart');
   section.style.display = 'block';
-  titleEl.textContent = `${name}(${symbol}) K线 + 预测`;
+  titleEl.textContent = `${name}(${symbol}) 30日日K`;
 
   if (state.monitorKlineChart) state.monitorKlineChart.dispose();
   state.monitorKlineChart = echarts.init(chartEl);
   state.monitorKlineChart.setOption(_placeholderOption('加载中...'));
 
   try {
-    let kline = [];
-    try {
-      const payload = await request(`/api/kline/${symbol}?days=30`);
-      kline = payload?.items || [];
-    } catch {}
+    const [klineRes, rtRes] = await Promise.allSettled([
+      request(`/api/kline/${symbol}?days=30`),
+      _fetchRealtimeBar(symbol),
+    ]);
+    let kline = (klineRes.status === 'fulfilled' && klineRes.value?.items) ? klineRes.value.items : [];
     if (!kline.length) {
       try {
         const detail = await request(`/api/stock/${symbol}/detail?kline_days=30`);
         kline = detail?.kline || [];
       } catch {}
     }
+    const rt = rtRes.status === 'fulfilled' ? rtRes.value : null;
+    const rows = mergeRealtimeBar(kline, rt);
 
-    if (!kline.length) {
+    if (!rows.length) {
       state.monitorKlineChart.setOption(_placeholderOption('暂无K线数据'));
       return;
     }
 
-    state.monitorKlineChart.setOption(_klineOption(kline), true);
-
-    try {
-      const pred = await request(`/api/predict/${symbol}/kronos?lookback=180&horizon=3`);
-      if (pred.merged_kline && pred.merged_kline.length) {
-        const pk = pred.predicted_kline || [];
-        const predDates = pk.map(x => x.date);
-        const rtMap = await _fetchRealtimeMap(symbol, predDates);
-        state.monitorKlineChart.setOption(_klinePredictOption(pred.merged_kline, pred.prediction_start_index, rtMap), true);
-      }
-    } catch {}
+    state.monitorKlineChart.setOption(_klineOption(rows), true);
   } catch (err) {
     state.monitorKlineChart.setOption(_placeholderOption(`加载失败: ${err.message}`));
   }
@@ -196,7 +188,7 @@ function _renderMonitorCard(msg) {
   const themesHtml = themes.map(t => {
     const levelCls = t.level === '高' ? 'high' : t.level.includes('高') ? 'mid-high' : t.level === '中' ? 'mid' : 'low';
     const stocksHtml = t.stocks.map(s =>
-      `<div class="mtheme-stock" data-symbol="${esc(s.symbol)}" data-name="${esc(s.name)}" title="点击查看 ${esc(s.name)} K线预测">` +
+      `<div class="mtheme-stock" data-symbol="${esc(s.symbol)}" data-name="${esc(s.name)}" title="点击查看 ${esc(s.name)} K线详情">` +
       `<code>${esc(s.symbol)}</code> <b>${esc(s.name)}</b><svg viewBox="0 0 20 20" fill="currentColor" class="mtheme-stock-arrow"><path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd"/></svg></div>`
     ).join('');
     const analysisHtml = t.analysis ? `<div class="mtheme-analysis">${esc(t.analysis)}</div>` : '';

@@ -424,7 +424,6 @@ async function init() {
 
   _registerPollingTasks();
 
-  _bindPredictActions();
   _bindHotAiActions();
   _bindStrategyCenterActions();
 }
@@ -463,10 +462,6 @@ function _registerPollingTasks() {
   Polling.register('dc-detail', () => refreshDcBlocks(), { interval: 15000, tab: 'data' });
   Polling.register('paper-prices', refreshPaperPrices, { interval: _paperPollInterval, tab: 'paper' });
   Polling.register('paper-hint', _updatePaperRefreshHint, { interval: 5000, tab: 'paper' });
-  Polling.register('predict', loadPredictFunnel, {
-    interval: () => (state.predictRunning ? 2500 : 15000),
-    tab: 'predict',
-  });
   Polling.register('hotai', loadHotStockAI, {
     interval: () => (state.hotStockAIRunning ? 2500 : 15000),
     tab: 'hotai',

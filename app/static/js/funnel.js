@@ -330,13 +330,13 @@ function _strategyHitCardHtml(hit) {
   const tagsHtml = tagNames.length
     ? `<div class="tags">${tagNames.slice(0, 3).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>`
     : '';
-  // #50：命中卡片给出一致的操作区（可入池 / 查看预测），并保留卡片本体的预测 modal。
+  // #50：命中卡片给出一致的操作区（可入池 / 查看K线），并保留卡片本体的 K线详情弹窗。
   // 后端入池接口缺失时按钮保留但禁用并说明原因，避免"有卡片无操作"的假象。
   const actionable = _strategyHitsAreActionable();
   const enrollBtn = actionable
     ? `<button class="btn-enroll-focus" data-enroll-symbol="${esc(hit.symbol)}" data-enroll-name="${esc(hit.name || '')}">加入重点池</button>`
     : `<button class="btn-enroll-focus" disabled data-enroll-symbol="${esc(hit.symbol)}" data-enroll-name="${esc(hit.name || '')}" title="${esc(state.poolEnrollError || '入池接口不可用')}">入池接口未上线</button>`;
-  const predictBtn = `<button class="btn-hit-predict" data-predict-symbol="${esc(hit.symbol)}" data-predict-name="${esc(hit.name || '')}">查看预测</button>`;
+  const predictBtn = `<button class="btn-hit-predict" data-predict-symbol="${esc(hit.symbol)}" data-predict-name="${esc(hit.name || '')}">查看K线</button>`;
   const actions = `${enrollBtn}${predictBtn}`;
   return `
     <div class="qb-card sc-hit-card sc-hit-card-inline" data-symbol="${esc(hit.symbol)}" data-name="${esc(hit.name || '')}">
@@ -456,7 +456,7 @@ function renderCompositeCandidatePool(root, systemCandidates) {
       };
     });
   });
-  // #50：操作按钮必须阻断冒泡，否则卡片本体的预测 modal 会被顺带打开。
+  // #50：操作按钮必须阻断冒泡，否则卡片本体的 K线详情弹窗 会被顺带打开。
   root.querySelectorAll('.sc-hit-card button[data-enroll-symbol]').forEach((btn) => {
     btn.onclick = (e) => {
       e.preventDefault();

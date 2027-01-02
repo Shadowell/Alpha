@@ -161,16 +161,17 @@ async function selectNoticeSymbol(symbol) {
   renderChartPlaceholder('加载中...');
   document.getElementById('noticeSummary').textContent = '加载中...';
   document.getElementById('noticeDetail').textContent = '加载中...';
-  // #55：公告详情与 Kronos 预测并发发出，任一挂起都不会让另一块停在加载态；
-  // 渲染顺序仍由先详情后预测保证，避免预测覆盖 K 线图后被详情重绘冲掉。
-  const [detailRes, predictRes] = await Promise.allSettled([
+  // #55：公告详情与当日实时行情并发发出，任一挂起都不会让另一块停在加载态。
+  const [detailRes, rtRes] = await Promise.allSettled([
     request(`/api/notice/${symbol}/detail?days=30`),
-    request(`/api/predict/${symbol}/kronos?lookback=180&horizon=3`),
+    _fetchRealtimeBar(symbol),
   ]);
+  if (state.noticeSelectedSymbol !== symbol) return;
   try {
     if (detailRes.status === 'rejected') throw detailRes.reason;
     const detail = detailRes.value;
-    const kline = detail.kline || [];
+    const rt = rtRes.status === 'fulfilled' ? rtRes.value : null;
+    const kline = mergeRealtimeBar(detail.kline || [], rt);
     document.getElementById('noticeSummary').textContent = `${detail.name}(${detail.symbol}) 分数:${fmtNum(detail.score)} 池:${detail.pool}`;
     const first = (detail.notices || [])[0] || {};
     const kwHighlight = (text) => {
@@ -195,7 +196,6 @@ async function selectNoticeSymbol(symbol) {
     } else {
       renderChartPlaceholder('K线数据未同步，请先执行数据同步');
     }
-    _renderNoticePredict(symbol, detail.name, predictRes);
     _scrollToRightPanel();
   } catch (err) {
     reportBlockFailure('noticeDetail', err, () => selectNoticeSymbol(symbol), {
@@ -204,36 +204,5 @@ async function selectNoticeSymbol(symbol) {
     });
     renderChartPlaceholder(`加载失败: ${err.message}`);
   }
-}
-
-// #55：预测块失败只影响本块，给出块内重试，不再静默吞掉。
-function _renderNoticePredict(symbol, name, predictRes) {
-  if (state.noticeSelectedSymbol !== symbol) return;
-  const summaryEl = document.getElementById('stockSummary');
-  if (predictRes.status === 'rejected') {
-    _appendPredictSummaryFailed(summaryEl, predictRes.reason, symbol, name);
-    return;
-  }
-  const pred = predictRes.value;
-  if (!(pred.merged_kline && pred.merged_kline.length)) return;
-  const pk = pred.predicted_kline || [];
-  Promise.allSettled([_fetchRealtimeMap(symbol, pk.map((x) => x.date))])
-    .then(([rtRes]) => {
-      if (state.noticeSelectedSymbol !== symbol) return;
-      const rtMap = rtRes.status === 'fulfilled' ? rtRes.value : {};
-      renderKlineChart(pred.merged_kline, pred.prediction_start_index, rtMap);
-      _appendPredictSummary(summaryEl, pk, pred.history_kline || [], rtMap);
-    })
-    .catch(() => {});
-}
-
-function _appendPredictSummaryFailed(summaryEl, err, symbol, name) {
-  if (!summaryEl) return;
-  const retry = () => selectNoticeSymbol(symbol);
-  if (state.noticeFunnel) {
-    setStatus(`预测区块加载失败：${_blockErrorText(err)}（公告详情不受影响）`, 'error');
-    return;
-  }
-  showBlockError(summaryEl, err, retry, { title: 'Kronos 预测' });
 }
 

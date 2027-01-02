@@ -1,16 +1,8 @@
-/* Alpha frontend module: predict.js — 预测选股与热门智能.
+/* Alpha frontend module: predict.js — 热门股票智能分析与 K线详情入口.
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
 
-/* ==================== 预测选股 ==================== */
-
-function _startPredictPoll() {
-  Polling.start('predict');
-}
-
-function _stopPredictPoll() {
-  Polling.stop('predict');
-}
+/* ==================== 热门股票智能分析 ==================== */
 
 function _startHotAiPoll() {
   Polling.start('hotai');
@@ -20,44 +12,7 @@ function _stopHotAiPoll() {
   Polling.stop('hotai');
 }
 
-async function loadPredictFunnel() {
-  refreshKronosStatusBadge();
-  _refreshDbEmptyBanners();
-  try {
-    const snap = await request('/api/predict-funnel');
-    state.predictFunnel = snap;
-    state.predictRunning = !!snap.running;
-    renderPredictFunnel();
-    if (state.activeTab === 'predict') setMeta();
-  } catch (err) {
-    const el = document.getElementById('predictMeta');
-    if (el) el.textContent = `加载失败: ${err.message}`;
-  }
-}
-
-/* ── Kronos 模型状态徽标 ── */
-async function refreshKronosStatusBadge() {
-  const badge = document.getElementById('kronosStatusBadge');
-  if (!badge) return;
-  try {
-    const s = await request('/api/predict/kronos/status');
-    if (s.loaded) {
-      badge.className = 'kronos-badge ready';
-      badge.textContent = 'Kronos 模型已就绪';
-    } else if (s.loading) {
-      badge.className = 'kronos-badge loading';
-      badge.textContent = 'Kronos 模型加载中（首次需下载权重）…';
-    } else {
-      badge.className = 'kronos-badge muted';
-      badge.textContent = 'Kronos 未加载 · 首次预测时自动下载模型';
-    }
-  } catch (_) {
-    badge.className = 'kronos-badge muted';
-    badge.textContent = 'Kronos 状态未知';
-  }
-}
-
-/* ── 数据库未初始化引导横幅（漏斗 / 预测页） ── */
+/* ── 数据库未初始化引导横幅（策略选股页） ── */
 async function _refreshDbEmptyBanners() {
   try {
     let stats = state.dcStats;
@@ -70,12 +25,12 @@ async function _refreshDbEmptyBanners() {
     }
     const dbEmpty = !!stats && Object.keys(stats).length > 0
       && Number(stats.row_count || 0) === 0 && !stats.max_date;
-    ['funnelDbEmptyBanner', 'predictDbEmptyBanner'].forEach((id) => {
+    ['funnelDbEmptyBanner'].forEach((id) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.style.display = dbEmpty ? '' : 'none';
       if (!dbEmpty) return;
-      el.innerHTML = '<span>本地行情数据尚未初始化，选股与预测功能暂不可用</span>';
+      el.innerHTML = '<span>本地行情数据尚未初始化，选股与分析功能暂不可用</span>';
       const btn = document.createElement('button');
       btn.className = 'btn-outline btn-sm';
       btn.textContent = '去初始化 →';
@@ -83,115 +38,6 @@ async function _refreshDbEmptyBanners() {
       el.appendChild(btn);
     });
   } catch (_) {}
-}
-
-function _predictPctCls(pct) {
-  if (pct >= 8) return 'up';
-  if (pct >= 4) return 'up';
-  if (pct >= 2) return 'up';
-  if (pct <= -2) return 'down';
-  return 'neutral';
-}
-
-function _predictCardHtml(e) {
-  const pct = Number(e.pred_max_high_pct || 0);
-  const cls = _predictPctCls(pct);
-  const boards = (e.boards || []).slice(0, 3)
-    .map(b => `<span class="predict-card-board-tag">${esc(b.name)}</span>`).join('');
-  const sign = pct >= 0 ? '+' : '';
-  return `
-    <div class="pool-card" data-symbol="${esc(e.symbol)}">
-      <div class="card-head">
-        <div class="card-name">
-          <span class="stock-name">${esc(e.name || e.symbol)}</span>
-          <span class="stock-code">${esc(e.symbol)}</span>
-        </div>
-        <div class="card-score ${cls}">${sign}${pct.toFixed(1)}%</div>
-      </div>
-      <div class="predict-card-meta">
-        <span class="predict-card-metric">今收 <b>${fmtNum(e.today_close)}</b></span>
-        <span class="predict-card-metric">3日高 <b>${fmtNum(e.pred_max_high)}</b></span>
-        <span class="predict-card-metric">末日 ${(Number(e.pred_last_close_pct) >= 0 ? '+' : '')}${fmtNum(e.pred_last_close_pct, 1)}%</span>
-        <span class="predict-card-metric">均价 ${(Number(e.pred_avg_close_pct) >= 0 ? '+' : '')}${fmtNum(e.pred_avg_close_pct, 1)}%</span>
-      </div>
-      ${boards ? `<div class="predict-card-boards">${boards}</div>` : ''}
-    </div>`;
-}
-
-function renderPredictFunnel() {
-  const snap = state.predictFunnel;
-  const metaEl = document.getElementById('predictMeta');
-  const progEl = document.getElementById('predictProgress');
-  const btn = document.getElementById('btnPredictRun');
-  if (!snap) {
-    if (metaEl) metaEl.textContent = '无数据';
-    return;
-  }
-  const cfg = snap.config || {};
-  const thC = document.getElementById('predict-th-candidate');
-  const thF = document.getElementById('predict-th-focus');
-  const thB = document.getElementById('predict-th-buy');
-  if (thC) thC.textContent = `≥${cfg.threshold_candidate || 2}%`;
-  if (thF) thF.textContent = `≥${cfg.threshold_focus || 4}%`;
-  if (thB) thB.textContent = `≥${cfg.threshold_buy || 8}%`;
-
-  const tog = document.getElementById('predictFeishuToggle');
-  if (tog && typeof cfg.feishu_enabled === 'boolean') tog.checked = cfg.feishu_enabled;
-
-  const pools = snap.pools || { candidate: [], focus: [], buy: [] };
-  const renderPool = (id, list) => {
-    const el = document.getElementById(id);
-    const cnt = document.getElementById(`predict-count-${id.split('-').pop()}`);
-    if (cnt) cnt.textContent = (list || []).length;
-    if (!el) return;
-    if (!list || list.length === 0) {
-      el.innerHTML = `<div class="empty-pool">暂无</div>`;
-      return;
-    }
-    el.innerHTML = list.map(_predictCardHtml).join('');
-    el.querySelectorAll('.pool-card[data-symbol]').forEach((card) => {
-      card.onclick = () => openPredictDetail(card.dataset.symbol);
-    });
-    // #56：预测池同样按阈值折叠长列表
-    _applyLongListCollapse(el, POOL_LIST_COLLAPSE_THRESHOLD, id);
-  };
-  renderPool('predict-pool-candidate', pools.candidate);
-  renderPool('predict-pool-focus', pools.focus);
-  renderPool('predict-pool-buy', pools.buy);
-
-  const prog = snap.progress || {};
-  const running = !!snap.running;
-  if (btn) {
-    btn.disabled = running;
-    btn.textContent = running ? '预测中…' : '立即预测';
-  }
-  if (progEl) {
-    if (running) {
-      progEl.textContent = `${prog.phase || '...'} ${prog.current || 0}/${prog.total || 0} ${prog.detail || ''}`;
-    } else if (prog.error) {
-      progEl.textContent = `失败：${prog.error}`;
-    } else if (snap.meta && snap.meta.elapsed_sec) {
-      progEl.textContent = `上次 ${snap.meta.trigger || '手动'} · ${snap.meta.elapsed_sec}s · 扫描${snap.meta.stocks_scanned || 0}股`;
-    } else {
-      progEl.textContent = '';
-    }
-  }
-  if (metaEl) {
-    const m = snap.meta || {};
-    metaEl.textContent = `交易日 ${snap.trade_date || '--'} · 命中 ${m.entries_count || 0} · 板块${m.boards_used || 0}`;
-  }
-  const summary = document.getElementById('predictPageSummary');
-  if (summary) {
-    summary.innerHTML = [
-      _psItem('候选', (pools.candidate || []).length),
-      _psSep(),
-      _psItem('关注', (pools.focus || []).length),
-      _psSep(),
-      _psItem('买入', (pools.buy || []).length, 'warning'),
-      _psSep(),
-      _psItem('板块', (snap.meta?.boards_used || 0)),
-    ].join('');
-  }
 }
 
 function _hotAiScoreCls(score) {
@@ -300,7 +146,7 @@ function _hotAiCardHtml(e, poolName) {
         <span class="metrics-sep">·</span>
         <span>热度 #<b>${e.rank ? safeInt(e.rank) : '--'}</b></span>
         <span class="metrics-sep">·</span>
-        <span>3日高 <b>${(Number(e.pred_max_high_pct || 0) >= 0 ? '+' : '')}${fmtNum(e.pred_max_high_pct, 2)}%</b></span>
+        <span>当日 <b class="${pctCls}">${pctSign}${fmtNum(pct, 2)}%</b></span>
       </div>
       <div class="metrics">
         <span>距MA20 <b>${(Number(e.dist_ma20_pct || 0) >= 0 ? '+' : '')}${fmtNum(e.dist_ma20_pct, 2)}%</b></span>
@@ -313,8 +159,6 @@ function _hotAiCardHtml(e, poolName) {
         <span>热度分 <b>${fmtNum(e.score_breakdown?.popularity, 1)}</b></span>
         <span class="metrics-sep">·</span>
         <span>趋势分 <b>${fmtNum(e.score_breakdown?.trend, 1)}</b></span>
-        <span class="metrics-sep">·</span>
-        <span>预测分 <b>${fmtNum(e.score_breakdown?.prediction, 1)}</b></span>
         <span class="metrics-sep">·</span>
         <span>风险扣分 <b>${fmtNum(e.score_breakdown?.risk_penalty, 1)}</b></span>
       </div>
@@ -451,7 +295,7 @@ function renderHotStockAI() {
       ? ` · 讨论 ${m.tradingagents_discussed || 0} · 缓存 ${m.tradingagents_cache_hits || 0}`
       : (m.tradingagents_enabled ? ' · 自动任务已跳过讨论' : '');
     const backendText = m.tradingagents_backend ? ` · ${m.tradingagents_backend}` : '';
-    metaEl.textContent = `交易日 ${snap.trade_date || '--'} · 分析 ${m.entries_count || 0}/${m.stocks_scanned || cfg.top_n || 20}${modeText} · Kronos ${m.kronos_device || '--'}${taText}${backendText} · 均分 ${fmtNum(m.avg_score || 0, 1)}`;
+    metaEl.textContent = `交易日 ${snap.trade_date || '--'} · 分析 ${m.entries_count || 0}/${m.stocks_scanned || cfg.top_n || 20}${modeText}${taText}${backendText} · 均分 ${fmtNum(m.avg_score || 0, 1)}`;
   }
   if (summary) {
     summary.innerHTML = [
@@ -497,8 +341,8 @@ async function openHotAiDetail(symbol) {
   } catch (_) {}
   try {
     await openPredictModal(symbol, detail, {
-      titleSuffix: '热门股票智能分析',
-      badge: 'Kronos 预测 + TradingAgents 讨论',
+      titleSuffix: '热门股票 K线详情',
+      badge: '热门智能 · TradingAgents 分析',
       badgeClass: 'predict-modal-badge',
     });
   } catch (err) {
@@ -520,43 +364,10 @@ async function openPredictDetail(symbol, name) {
   } catch (_) { /* fallback 到基础信息 */ }
   try {
     if (typeof openPredictModal === 'function') {
-      await openPredictModal(symbol, detail);
+      await openPredictModal(symbol, detail, { titleSuffix: '30日K线详情' });
     }
   } catch (err) {
-    setStatus(`预测加载失败: ${err?.message || err}`, 'error');
-  }
-}
-
-function _bindPredictActions() {
-  const btn = document.getElementById('btnPredictRun');
-  if (btn) {
-    btn.onclick = async () => {
-      if (state.predictRunning) return;
-      try {
-        setStatus('预测任务已启动，预计 3-5 分钟完成…', 'info');
-        await request('/api/predict-funnel/trigger', { method: 'POST' });
-        state.predictRunning = true;
-        _startPredictPoll();
-      } catch (err) {
-        setStatus(`启动失败: ${err.message}`, 'error');
-      }
-    };
-  }
-  const tog = document.getElementById('predictFeishuToggle');
-  if (tog) {
-    tog.onchange = async () => {
-      try {
-        await request('/api/predict-funnel/config', {
-          method: 'POST',
-          body: JSON.stringify({ feishu_enabled: tog.checked }),
-          headers: { 'Content-Type': 'application/json' },
-        });
-        setStatus(`飞书推送已${tog.checked ? '开启' : '关闭'}`, 'success');
-      } catch (err) {
-        setStatus(`设置失败: ${err.message}`, 'error');
-        tog.checked = !tog.checked;
-      }
-    };
+    setStatus(`K线详情加载失败: ${err?.message || err}`, 'error');
   }
 }
 
@@ -596,4 +407,3 @@ function _bindHotAiActions() {
     };
   }
 }
-

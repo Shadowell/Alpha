@@ -8,11 +8,10 @@ const { test, expect } = require('@playwright/test');
  *
  * 后端 (app/services/hot_stock_ai_service.py) 已在快照 meta 层产出：
  *   realtime_trade_date / kline_max_date / stale_kline_count / skipped_stale /
- *   prediction_enabled / prediction_available / pred_missing_count /
  *   pool_tier_mode / pool_tier_reason
- * 前端此前完全没消费。本 spec 用 page.route 全量拦截（无需本地起服务，避免与并行会话抢端口/SQLite WAL），
- * 直接以磁盘上的 app/static 提供页面，并 mock /api/strategy/hot-stock-ai 快照，
- * 分别构造「正常 / stale_kline_count>0 / quantile_degraded」三态，断言横幅文案与不误报。
+ * 本 spec 用 page.route 全量拦截（无需本地起服务），直接以磁盘上的 app/static 提供页面，
+ * 并 mock /api/strategy/hot-stock-ai 快照，分别构造「正常 / stale_kline_count>0 / quantile_degraded」三态，
+ * 断言横幅文案与不误报。
  *
  * /ws/realtime 的 WebSocket 快照会覆盖 mock 的 HTTP 数据，沿用既有 spec 的 addInitScript 打桩。
  */
@@ -44,9 +43,6 @@ function baseSnapshot({
   klineMaxDate = '2026-10-22',
   poolTierMode = 'absolute',
   poolTierReason = '',
-  predictionEnabled = true,
-  predictionAvailable = true,
-  predMissingCount = 0,
   updatedAt = '2026-10-22T10:00:00',
 } = {}) {
   return {
@@ -56,7 +52,7 @@ function baseSnapshot({
     progress: {},
     config: {
       threshold_candidate: 8, threshold_focus: 11.5, threshold_buy: 14.5,
-      top_n: 20, use_kronos: predictionEnabled, auto_refresh_enabled: true,
+      top_n: 20, auto_refresh_enabled: true,
       tradingagents_enabled: false,
     },
     pools: { candidate: [], focus: [], buy: [] },
@@ -71,19 +67,12 @@ function baseSnapshot({
       skipped_stale: skipped,
       realtime_trade_date: realtimeTradeDate,
       kline_max_date: klineMaxDate,
-      prediction_enabled: predictionEnabled,
-      prediction_available: predictionAvailable,
-      pred_missing_count: predMissingCount,
       pool_tier_mode: poolTierMode,
       pool_tier_reason: poolTierReason,
       elapsed_sec: 3.2,
       avg_score: 0,
       execution_mode: 'full_manual',
       runtime_top_n: 20,
-      kronos_enabled: predictionEnabled,
-      runtime_kronos_enabled: predictionEnabled,
-      kronos_loaded: true,
-      kronos_device: 'cpu',
       tradingagents_enabled: false,
       runtime_tradingagents_enabled: false,
       tradingagents_discussed: 0,
@@ -153,13 +142,6 @@ async function installMocks(page, hotAISnapshot) {
       if (url.pathname === '/api/jobs/kline-cache/stats') {
         return json({ row_count: 100, symbol_count: 1, min_date: '2026-01-01', max_date: '2026-10-22' });
       }
-      if (url.pathname === '/api/predict-funnel') {
-        return json({
-          trade_date: '2026-10-22', updated_at: '2026-10-22T10:00:00', running: false,
-          config: {}, pools: { candidate: [], focus: [], buy: [] }, progress: {}, meta: {},
-        });
-      }
-      if (url.pathname === '/api/predict/kronos/status') return json({ loaded: false, loading: false });
       return json({});
     }
 
@@ -236,34 +218,28 @@ test('陈旧/混期态：横幅写明被跳过标的并可展开列出 symbol/�
   expect(errors, `关键 JS 错误: ${errors.join(' / ')}`).toEqual([]);
 });
 
-test('降级分层态：明示 Kronos 不可用并带原因与缺失数量', async ({ page }) => {
+test('降级分层态：明示分位数降级分层并带原因', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await openHotAITab(page, baseSnapshot({
     poolTierMode: 'quantile_degraded',
-    poolTierReason: 'prediction_unavailable：Kronos 未启用或全部标的无预测结果，改用分位数降级分层',
-    predictionEnabled: false,
-    predictionAvailable: false,
-    predMissingCount: 5,
+    poolTierReason: 'score_distribution_skewed：分值分布异常，改用分位数降级分层',
   }));
 
   const tier = page.locator('#hotAiAlerts .hot-ai-alert--tier');
   await expect(tier).toHaveCount(1);
-  await expect(tier).toContainText('Kronos 预测不可用，三池已切换为分位数降级分层');
-  await expect(tier).toContainText('原因：prediction_unavailable');
-  await expect(tier).toContainText('预测分量缺失 5 只');
-  await expect(tier).toContainText('Kronos 当前未启用');
+  await expect(tier).toContainText('三池已切换为分位数降级分层');
+  await expect(tier).toContainText('原因：score_distribution_skewed');
 
   // 该快照无陈旧标的，不应出现陈旧横幅
   await expect(page.locator('#hotAiAlerts .hot-ai-alert--stale')).toHaveCount(0);
   expect(errors, `关键 JS 错误: ${errors.join(' / ')}`).toEqual([]);
 });
 
-test('降级态但绝对阈值不误报：absolute 模式绝不出现降级文案', async ({ page }) => {
+test('绝对阈值态不误报：absolute 模式绝不出现降级文案', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  // prediction_available=true（部分缺失也不触发降级横幅），pool_tier_mode=absolute
-  await openHotAITab(page, baseSnapshot({ predMissingCount: 4 }));
+  await openHotAITab(page, baseSnapshot({ poolTierMode: 'absolute' }));
   await expect(page.locator('#hotAiAlerts .hot-ai-alert--tier')).toHaveCount(0);
   await expect(page.locator('#hotAiAlerts')).not.toContainText('分位数降级');
   expect(errors, `关键 JS 错误: ${errors.join(' / ')}`).toEqual([]);

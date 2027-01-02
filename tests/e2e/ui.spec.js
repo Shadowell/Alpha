@@ -12,7 +12,7 @@ const TABS = [
   { key: 'data', label: '数据中心' },
   { key: 'funnel', label: '策略选股' },
   { key: 'notice', label: '公告选股' },
-  { key: 'predict', label: '预测选股' },
+  { key: 'hotai', label: '热门智能' },
   { key: 'agent', label: '智能监控' },
   { key: 'paper', label: '模拟盘' },
 ];
@@ -43,6 +43,9 @@ test.describe('页面整体加载与切换', () => {
     await expect(page.locator('.sidebar-item').first()).toBeVisible();
     // 默认 market tab active
     await expect(page.locator('#tab-market')).toHaveClass(/active/);
+    // 预测选股 Tab 已彻底移除
+    await expect(page.locator('.sidebar-item[data-tab="predict"]')).toHaveCount(0);
+    await expect(page.locator('#tab-predict')).toHaveCount(0);
     expect(errors, `关键 JS 错误: ${errors.join(' / ')}`).toEqual([]);
   });
 

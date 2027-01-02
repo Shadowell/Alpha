@@ -1,4 +1,4 @@
-/* Alpha frontend module: charts.js — ECharts K线与预测图表.
+/* Alpha frontend module: charts.js — ECharts K线图表.
  * 无构建、classic script，按 index.html 中的顺序加载，函数挂在全局作用域。
  */
 
@@ -47,7 +47,23 @@ function _klineOption(rows) {
       itemWidth: 14, itemHeight: 2, itemGap: 12,
       data: ['MA5', 'MA10', 'MA30'],
     },
-    tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+    tooltip: {
+      trigger: 'axis', axisPointer: { type: 'cross' },
+      backgroundColor: 'rgba(15,23,42,0.92)', borderColor: '#334155',
+      textStyle: { color: '#e2e8f0', fontSize: 12 },
+      formatter: function(params) {
+        if (!params || !params.length) return '';
+        const idx = params[0].dataIndex;
+        const k = rows[idx];
+        if (!k) return '';
+        const tag = k._realtime ? ' <span style="color:#38bdf8">[实时]</span>' : '';
+        let html = `<div style="font-weight:600;margin-bottom:4px">${esc(k.date)}${tag}</div>`;
+        html += `<div>收: ${fmtNum(k.close, 2)} &nbsp; 高: ${fmtNum(k.high, 2)}</div>`;
+        html += `<div>开: ${fmtNum(k.open, 2)} &nbsp; 低: ${fmtNum(k.low, 2)}</div>`;
+        if (k.volume) html += `<div>量: ${(Number(k.volume) / 10000).toFixed(0)}万</div>`;
+        return html;
+      },
+    },
     axisPointer: { link: [{ xAxisIndex: 'all' }], label: { backgroundColor: '#334155' } },
     grid: [{ left: 52, right: 18, top: 28, height: '58%' }, { left: 52, right: 18, top: '77%', height: '16%' }],
     xAxis: [
@@ -73,168 +89,33 @@ function _klineOption(rows) {
 }
 
 /**
- * 将 Kronos 返回的 merged_kline (默认 180 历史 + N 预测) 截取为"最近 30 根历史 + 全部预测"，
- * 以统一前端 K 线展示窗口为 30 天。
- * 返回 [slicedMerged, newPredStartIdx]
+ * 将当日实时行情（/api/stock/{symbol}/realtime）合并到 30 日历史 K 线末尾。
+ * 若最后一条已是同交易日则原地更新，若实时日期更新则追加为当日实时柱。
  */
-function _sliceMergedForDisplay(merged, predStartIdx, historyDays = 30) {
-  if (!Array.isArray(merged) || merged.length === 0) return [merged, predStartIdx];
-  const total = merged.length;
-  const predIdx = Number.isFinite(predStartIdx) ? predStartIdx : total;
-  const histStart = Math.max(0, predIdx - historyDays);
-  if (histStart === 0) return [merged, predIdx];
-  return [merged.slice(histStart), predIdx - histStart];
-}
-
-function _klinePredictOption(merged, predStartIdx, realtimeMap) {
-  [merged, predStartIdx] = _sliceMergedForDisplay(merged, predStartIdx);
-  realtimeMap = realtimeMap || {};
-  const dates = merged.map(x => x.date);
-
-  const candles = merged.map((x, i) => {
-    const val = [x.open, x.close, x.low, x.high];
-    if (i >= predStartIdx) {
-      const isUp = x.close >= x.open;
-      return {
-        value: val,
-        itemStyle: {
-          color: 'transparent',
-          borderColor: isUp ? 'rgba(239,68,68,0.7)' : 'rgba(22,163,106,0.7)',
-          borderWidth: 1.5,
-          borderType: 'dashed',
-        },
-      };
-    }
-    return val;
-  });
-
-  const realCandles = dates.map((d, i) => {
-    const rt = realtimeMap[d];
-    if (!rt || i < predStartIdx) return '-';
-    return { value: [rt.open, rt.close, rt.low, rt.high] };
-  });
-
-  const volumes = merged.map((x, i) => {
-    if (i >= predStartIdx) {
-      const rt = realtimeMap[dates[i]];
-      if (rt && rt.volume) return { value: [i, rt.volume, 1], itemStyle: { color: rt.close >= rt.open ? '#ef4444' : '#16a34a' } };
-      const isUp = x.close >= x.open;
-      const bc = isUp ? 'rgba(239,68,68,0.7)' : 'rgba(22,163,106,0.7)';
-      return { value: [i, x.volume || 0, 5], itemStyle: { color: 'transparent', borderColor: bc, borderWidth: 1, borderType: 'dashed' } };
-    }
-    return [i, x.volume, x.close >= x.open ? 1 : -1];
-  });
-
-  const closes = merged.map(x => x.close);
-  const ma5 = _calcMA(closes, 5);
-  const ma10 = _calcMA(closes, 10);
-  const ma30 = _calcMA(closes, 30);
-
-  const predBoundary = predStartIdx > 0 ? dates[predStartIdx] : null;
-  const lastDate = dates[dates.length - 1];
-  const hasRealtime = Object.keys(realtimeMap).length > 0;
-
-  const legendData = ['MA5', 'MA10', 'MA30'];
-  if (hasRealtime) legendData.push('实际');
-
-  return {
-    animation: false, backgroundColor: 'transparent',
-    legend: {
-      show: true, top: 0, right: 20,
-      textStyle: { color: '#8da2bb', fontSize: 11 },
-      itemWidth: 14, itemHeight: 2, itemGap: 12,
-      data: legendData,
-    },
-    tooltip: {
-      trigger: 'axis', axisPointer: { type: 'cross' },
-      backgroundColor: 'rgba(15,23,42,0.92)', borderColor: '#334155',
-      textStyle: { color: '#e2e8f0', fontSize: 12 },
-      formatter: function(params) {
-        if (!params || !params.length) return '';
-        const idx = params[0].dataIndex;
-        const isPred = idx >= predStartIdx;
-        const k = merged[idx];
-        const rt = realtimeMap[k.date];
-        let html = `<div style="font-weight:600;margin-bottom:4px">${esc(k.date)}</div>`;
-        if (isPred) {
-          html += `<div style="color:#facc15;margin-bottom:3px">── 预测 ──</div>`;
-          html += `<div>收: ${fmtNum(k.close,2)} &nbsp; 高: ${fmtNum(k.high,2)}</div>`;
-          html += `<div>开: ${fmtNum(k.open,2)} &nbsp; 低: ${fmtNum(k.low,2)}</div>`;
-          if (k.volume) html += `<div style="color:#94a3b8">量: ${(k.volume / 10000).toFixed(0)}万 (预)</div>`;
-          if (rt) {
-            html += `<div style="color:#38bdf8;margin:3px 0">── 实际 ──</div>`;
-            html += `<div>收: ${fmtNum(rt.close,2)} &nbsp; 高: ${fmtNum(rt.high,2)}</div>`;
-            html += `<div>开: ${fmtNum(rt.open,2)} &nbsp; 低: ${fmtNum(rt.low,2)}</div>`;
-            if (rt.volume) html += `<div>量: ${(rt.volume / 10000).toFixed(0)}万</div>`;
-            const diff = ((rt.close - k.close) / k.close * 100).toFixed(2);
-            const diffColor = diff >= 0 ? '#ef4444' : '#16a34a';
-            html += `<div style="color:${diffColor};margin-top:2px">偏差: ${diff >= 0 ? '+' : ''}${diff}%</div>`;
-          }
-        } else {
-          html += `<div>收: ${fmtNum(k.close,2)} &nbsp; 高: ${fmtNum(k.high,2)}</div>`;
-          html += `<div>开: ${fmtNum(k.open,2)} &nbsp; 低: ${fmtNum(k.low,2)}</div>`;
-          if (k.volume) html += `<div>量: ${(k.volume / 10000).toFixed(0)}万</div>`;
-        }
-        return html;
-      }
-    },
-    axisPointer: { link: [{ xAxisIndex: 'all' }], label: { backgroundColor: '#334155' } },
-    grid: [{ left: 52, right: 18, top: 28, height: '58%' }, { left: 52, right: 18, top: '77%', height: '16%' }],
-    xAxis: [
-      { type: 'category', data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#64748b' } }, axisLabel: { color: '#94a3b8', fontSize: 11 }, splitLine: { show: false } },
-      { type: 'category', gridIndex: 1, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#64748b' } }, axisLabel: { show: false }, splitLine: { show: false } },
-    ],
-    yAxis: [
-      { scale: true, splitArea: { show: false }, axisLine: { lineStyle: { color: '#64748b' } }, axisLabel: { color: '#94a3b8', fontSize: 11 }, splitLine: { lineStyle: { color: '#1e293b' } } },
-      { scale: true, gridIndex: 1, splitNumber: 2, axisLine: { lineStyle: { color: '#64748b' } }, axisLabel: { color: '#94a3b8', fontSize: 11 }, splitLine: { lineStyle: { color: '#1e293b' } } },
-    ],
-    dataZoom: [
-      { type: 'inside', xAxisIndex: [0, 1], start: 0, end: 100 },
-      { show: true, xAxisIndex: [0, 1], type: 'slider', bottom: '3%', borderColor: '#475569' },
-    ],
-    series: [
-      {
-        name: '日K', type: 'candlestick', data: candles,
-        itemStyle: { color: '#ef4444', color0: '#16a34a', borderColor: '#ef4444', borderColor0: '#16a34a' },
-        markArea: predBoundary ? {
-          silent: true,
-          itemStyle: { color: 'rgba(250, 204, 21, 0.14)', borderColor: 'rgba(250, 204, 21, 0.75)', borderWidth: 1.5, borderType: 'dashed' },
-          label: {
-            show: true,
-            position: 'top',
-            distance: 4,
-            formatter: '预 测',
-            color: '#0b0f19',
-            fontSize: 13,
-            fontWeight: 800,
-            backgroundColor: 'rgba(250, 204, 21, 0.98)',
-            borderRadius: 4,
-            padding: [4, 12, 4, 12],
-            shadowColor: 'rgba(250, 204, 21, 0.5)',
-            shadowBlur: 6,
-          },
-          data: [[{ xAxis: predBoundary }, { xAxis: lastDate }]],
-        } : undefined,
-        markLine: predBoundary ? {
-          silent: true, symbol: 'none',
-          data: [{
-            xAxis: predBoundary,
-            lineStyle: { type: 'dashed', color: 'rgba(250, 204, 21, 0.85)', width: 1.5 },
-            label: { show: false },
-          }],
-        } : undefined,
-      },
-      {
-        name: '实际', type: 'candlestick', data: realCandles,
-        itemStyle: { color: '#ef4444', color0: '#16a34a', borderColor: '#ef4444', borderColor0: '#16a34a' },
-        barWidth: '40%',
-      },
-      { name: 'MA5', type: 'line', data: ma5, smooth: true, symbol: 'none', lineStyle: { width: 1, color: '#fbbf24' }, connectNulls: false },
-      { name: 'MA10', type: 'line', data: ma10, smooth: true, symbol: 'none', lineStyle: { width: 1, color: '#60a5fa' }, connectNulls: false },
-      { name: 'MA30', type: 'line', data: ma30, smooth: true, symbol: 'none', lineStyle: { width: 1, color: '#a78bfa' }, connectNulls: false },
-      { name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: volumes, itemStyle: { color: (p) => { const d = Array.isArray(p.data) ? p.data : (p.data?.value || p.data); const flag = d[2]; return flag > 0 ? '#ef4444' : '#16a34a'; } } },
-    ],
+function mergeRealtimeBar(rows, rt) {
+  const base = Array.isArray(rows) ? rows.slice() : [];
+  if (!rt || !rt.found || !rt.date) return base;
+  const close = Number(rt.close);
+  if (!(close > 0)) return base;
+  const rtBar = {
+    date: String(rt.date),
+    open: Number(rt.open) > 0 ? Number(rt.open) : close,
+    high: Number(rt.high) > 0 ? Number(rt.high) : close,
+    low: Number(rt.low) > 0 ? Number(rt.low) : close,
+    close,
+    volume: Number(rt.volume) || 0,
+    amount: Number(rt.amount) || 0,
+    _realtime: true,
   };
+  if (!base.length) return [rtBar];
+  const last = base[base.length - 1];
+  const lastDate = String((last && last.date) || '');
+  if (lastDate === rtBar.date) {
+    base[base.length - 1] = { ...last, ...rtBar };
+  } else if (rtBar.date > lastDate) {
+    base.push(rtBar);
+  }
+  return base;
 }
 
 function _placeholderOption(text) {
@@ -251,15 +132,11 @@ function renderChartPlaceholder(text) {
   chart.setOption(_placeholderOption(text));
 }
 
-function renderKlineChart(rows, predStartIdx, realtimeMap) {
+function renderKlineChart(rows) {
   const chart = ensureChart();
   if (!chart) return;
-  if (!rows.length) { renderChartPlaceholder('暂无K线数据'); return; }
-  if (predStartIdx != null && predStartIdx > 0) {
-    chart.setOption(_klinePredictOption(rows, predStartIdx, realtimeMap), true);
-  } else {
-    chart.setOption(_klineOption(rows), true);
-  }
+  if (!rows || !rows.length) { renderChartPlaceholder('暂无K线数据'); return; }
+  chart.setOption(_klineOption(rows), true);
 }
 
 function renderMarketChartPlaceholder(text) {
@@ -272,7 +149,7 @@ function renderMarketChartPlaceholder(text) {
 function renderMarketKlineChart(rows) {
   const chart = ensureMarketChart();
   if (!chart) return;
-  if (!rows.length) { renderMarketChartPlaceholder('暂无K线数据'); return; }
+  if (!rows || !rows.length) { renderMarketChartPlaceholder('暂无K线数据'); return; }
   chart.setOption(_klineOption(rows), true);
 }
 

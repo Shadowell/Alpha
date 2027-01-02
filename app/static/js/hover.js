@@ -36,7 +36,7 @@ function _showHoverKline(symbol, name, anchorEl) {
   const titleEl = document.getElementById('hoverKlineTitle');
   const chartEl = document.getElementById('hoverKlineChartEl');
 
-  titleEl.textContent = `${name}(${symbol}) · 60日K线 + 预测`;
+  titleEl.textContent = `${name}(${symbol}) · 30日日K`;
   _positionHoverPopup(popup, anchorEl);
   popup.style.display = '';
   requestAnimationFrame(() => popup.classList.add('visible'));
@@ -51,11 +51,12 @@ function _showHoverKline(symbol, name, anchorEl) {
 
   (async () => {
     try {
-      let kline = [];
-      try {
-        const payload = await request(`/api/kline/${symbol}?days=30`);
-        kline = payload?.items || [];
-      } catch {}
+      const [klineRes, rtRes] = await Promise.allSettled([
+        request(`/api/kline/${symbol}?days=30`),
+        _fetchRealtimeBar(symbol),
+      ]);
+      if (signal.aborted) return;
+      let kline = (klineRes.status === 'fulfilled' && klineRes.value?.items) ? klineRes.value.items : [];
       if (!kline.length) {
         try {
           const detail = await request(`/api/stock/${symbol}/detail?kline_days=30`);
@@ -63,32 +64,19 @@ function _showHoverKline(symbol, name, anchorEl) {
         } catch {}
       }
       if (signal.aborted) return;
-      if (!kline.length) {
+      const rt = rtRes.status === 'fulfilled' ? rtRes.value : null;
+      const rows = mergeRealtimeBar(kline, rt);
+      if (!rows.length) {
         _hoverKline.chart?.setOption(_placeholderOption('暂无K线数据'));
         return;
       }
-      _hoverKline.chart?.setOption(_klineOption(kline), true);
-
-      try {
-        const pred = await request(`/api/predict/${symbol}/kronos?lookback=180&horizon=3`);
-        if (signal.aborted) return;
-        if (pred.merged_kline && pred.merged_kline.length) {
-          const pk = pred.predicted_kline || [];
-          const predDates = pk.map(x => x.date);
-          const rtMap = await _fetchRealtimeMap(symbol, predDates);
-          if (signal.aborted) return;
-          _hoverKline.chart?.setOption(_klinePredictOption(pred.merged_kline, pred.prediction_start_index, rtMap), true);
-          const hk = pred.history_kline || [];
-          const lastClose = hk.length ? hk[hk.length - 1].close : 0;
-          if (pk.length && lastClose) {
-            const day3Close = pk[pk.length - 1].close;
-            const chg = ((day3Close - lastClose) / lastClose * 100).toFixed(2);
-            const cls = Number(chg) > 0 ? 'up' : (Number(chg) < 0 ? 'down' : 'neutral');
-            const sign = Number(chg) > 0 ? '+' : '';
-            titleEl.innerHTML = `${esc(name)}(${esc(symbol)}) · <span class="${cls}">预测3日 ${sign}${chg}%</span>`;
-          }
-        }
-      } catch {}
+      _hoverKline.chart?.setOption(_klineOption(rows), true);
+      if (rt && rt.found && Number.isFinite(Number(rt.change_pct))) {
+        const pct = Number(rt.change_pct);
+        const cls = pct > 0 ? 'up' : (pct < 0 ? 'down' : 'neutral');
+        const sign = pct > 0 ? '+' : '';
+        titleEl.innerHTML = `${esc(name)}(${esc(symbol)}) · 30日日K · <span class="${cls}">${sign}${fmtNum(pct, 2)}%</span>`;
+      }
     } catch {}
   })();
 }

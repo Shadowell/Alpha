@@ -31,9 +31,6 @@ const state = {
   monitorMessages: [],
   monitorKlineChart: null,
   paperUpdatedAt: null,
-  predictFunnel: null,
-  predictConfig: null,
-  predictRunning: false,
   hotStockAI: null,
   hotStockAIConfig: null,
   hotStockAIRunning: false,
@@ -218,12 +215,6 @@ function setMeta() {
   } else if (state.activeTab === 'paper') {
     const ts = state.paperUpdatedAt || '--';
     meta.textContent = `模拟账户 · 初始资金 ¥1,000,000 · 更新 ${ts}`;
-  } else if (state.activeTab === 'predict') {
-    const snap = state.predictFunnel;
-    if (!snap) { meta.textContent = '预测选股 · 加载中…'; return; }
-    const m = snap.meta || {};
-    const extra = m.stocks_scanned ? `扫描 ${m.stocks_scanned} · 命中 ${m.entries_count || 0} · 用时 ${m.elapsed_sec || 0}s` : '尚未执行';
-    meta.textContent = `交易日 ${snap.trade_date || '--'} · 更新 ${fmtDateTime(snap.updated_at)} · ${extra}`;
   } else if (state.activeTab === 'hotai') {
     const snap = state.hotStockAI;
     if (!snap) { meta.textContent = '热门智能分析 · 加载中…'; return; }
@@ -424,7 +415,7 @@ function hotAIStaleAlert(meta, updatedAt) {
 
 /**
  * 降级分层提示模型。仅在 meta.pool_tier_mode === 'quantile_degraded' 时返回，
- * 绝对阈值（8/11.5/14.5）模式返回 null，避免误导文案。
+ * 绝对阈值模式返回 null，避免误导文案。
  * @returns {null|{kind:'tier',level:string,text:string,details:string[]}}
  */
 function hotAITierAlert(meta) {
@@ -433,15 +424,10 @@ function hotAITierAlert(meta) {
   const details = [];
   const reason = String(m.pool_tier_reason || '');
   if (reason) details.push(`原因：${reason}`);
-  const missing = Number(m.pred_missing_count) || 0;
-  if (m.prediction_available === false && missing > 0) details.push(`预测分量缺失 ${missing} 只`);
-  if (typeof m.prediction_enabled === 'boolean') {
-    details.push(m.prediction_enabled ? 'Kronos 已启用但本次无可用预测结果' : 'Kronos 当前未启用');
-  }
   return {
     kind: 'tier',
     level: 'warning',
-    text: 'Kronos 预测不可用，三池已切换为分位数降级分层',
+    text: '三池已切换为分位数降级分层',
     details,
   };
 }
