@@ -8,9 +8,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sqlite3
+import re
+import shutil
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -18,6 +22,16 @@ from app.container import ServiceContainer
 from app.dependencies import get_container
 from app.services.data_provider import AkshareDataProvider, normalize_symbol
 from app.services.kline_cache_service import KlineCacheService
+from app.services.pg_pool import (
+    check_pg_readable,
+    redact_dsn,
+    resolve_database_url,
+    resolve_schema,
+)
+
+_CONNINFO_PASSWORD_RE = re.compile(
+    r"(?i)(?:^|\s)password\s*=\s*(?:'((?:\\.|[^'])*)'|(\S+))"
+)
 
 log = logging.getLogger("routers.kline")
 
@@ -46,21 +60,13 @@ def _service(container: ServiceContainer) -> KlineCacheService:
 # ── 同步任务路由 ──────────────────────────────────────────
 
 
-def _checkpoint_sqlite_for_shutdown(paths: list[str] | None = None) -> list[dict[str, str]]:
-    targets = paths or ["data/funnel_state.db", "data/market_kline.db"]
-    results: list[dict[str, str]] = []
-    for rel in targets:
-        path = Path(rel)
-        if not path.exists():
-            continue
-        try:
-            conn = sqlite3.connect(str(path), timeout=1.0)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.close()
-            results.append({"path": rel, "status": "ok"})
-        except Exception as exc:  # noqa: BLE001 — 逐库上报失败
-            results.append({"path": rel, "status": "failed", "error": str(exc)})
-    return results
+def _prepare_pg_for_shutdown(dsn: str | Path | None = None) -> dict[str, Any]:
+    health = check_pg_readable(dsn)
+    return {
+        "engine": "postgresql",
+        "status": "ok" if health["ok"] else "failed",
+        **health,
+    }
 
 
 @router.post("/admin/shutdown-prepare")
@@ -68,11 +74,15 @@ async def admin_shutdown_prepare(
     reason: str = "restart",
     container: ServiceContainer = Depends(get_container),
 ):
-    paths = [str(path) for path in container.db_paths]
+    dsn = getattr(container, "database_url", None) or getattr(
+        getattr(container, "kline_store", None), "dsn", None
+    )
+    database = await asyncio.to_thread(_prepare_pg_for_shutdown, dsn)
     return {
         "success": True,
         "reason": reason,
-        "sqlite": await asyncio.to_thread(_checkpoint_sqlite_for_shutdown, paths),
+        "database": database,
+        "sqlite": [],
     }
 
 
@@ -348,23 +358,21 @@ async def run_enrichment_sync(
 async def kline_cache_loop(
     kline_cache_service: KlineCacheService,
     db_paths: Sequence[str | Path] | None = None,
+    *,
+    dsn: str | Path | None = None,
+    backup_dir: str | Path | None = None,
 ) -> None:
-    """后台循环：每 10 分钟检测是否需要自动同步 K 线；每天 20 点后自动备份 SQLite 库。"""
+    """后台循环：每 10 分钟检测是否需要自动同步 K 线；每天 20 点后自动执行 PostgreSQL 热备。"""
     await asyncio.sleep(10)
     last_backup_date: str = ""
-    resolved_db_paths: list[Path] | None = (
-        [Path(p) for p in db_paths] if db_paths is not None else None
+    resolved_dsn = dsn or getattr(
+        getattr(kline_cache_service, "store", None), "dsn", None
     )
-    if resolved_db_paths is None:
-        store_db = getattr(getattr(kline_cache_service, "store", None), "db_path", None)
-        if isinstance(store_db, (str, Path)):
-            data_dir = Path(store_db).parent
-            resolved_db_paths = [
-                data_dir / "funnel_state.db",
-                data_dir / "market_kline.db",
-                data_dir / "jobs.db",
-                data_dir / "alt_sentiment.db",
-            ]
+    resolved_backup_dir: Path | None = (
+        Path(backup_dir) if backup_dir is not None else None
+    )
+    if resolved_backup_dir is None and db_paths:
+        resolved_backup_dir = Path(db_paths[0]).parent / "backups"
     while True:
         try:
             result = await kline_cache_service.run_if_due()
@@ -382,17 +390,20 @@ async def kline_cache_loop(
         except Exception as exc:  # noqa: BLE001 — 循环必须存活
             log.exception("kline cache loop error: %s", exc)
 
-        # 每日备份：funnel_state 曾因容器异常退出损坏且无备份可回滚，
-        # 故每天收盘后对所有核心库做一次 sqlite backup API 热备，保留最近 7 份。
+        # 每日 20:00 后对 PostgreSQL 数据库做一次 pg_dump -Fc 热备，保留最近 7 份。
         try:
             from app.services.time_utils import now_cn as _now_cn
 
             today = _now_cn().date().isoformat()
             if _now_cn().hour >= 20 and last_backup_date != today:
-                done = await asyncio.to_thread(_backup_all_sqlite, resolved_db_paths)
+                done = await asyncio.to_thread(
+                    _backup_postgres,
+                    resolved_dsn,
+                    resolved_backup_dir,
+                )
                 last_backup_date = today
                 if done:
-                    log.info("daily sqlite backup done: %s", done)
+                    log.info("daily postgres backup done: %s", done)
         except Exception as exc:  # noqa: BLE001 — 备份失败不影响主循环
             log.warning("daily backup failed: %s", exc)
 
@@ -430,66 +441,179 @@ async def minute_sync_loop(
         await asyncio.sleep(60)
 
 
-def _backup_all_sqlite(db_paths: Sequence[str | Path] | None = None) -> list[str]:
-    import glob as _glob
-    import sqlite3 as _sqlite3
+def _split_dsn_password(dsn: str) -> tuple[str, str | None]:
+    """剥离 DSN 中的明文密码（URI ``user:pass@``、query ``password=`` 及 conninfo），改由 ``PGPASSWORD`` 传递。"""
+    text = str(dsn or "").strip()
+    if not text:
+        return "", None
+    parsed = urlsplit(text)
+    if parsed.scheme in ("postgresql", "postgres") and parsed.netloc:
+        password: str | None = None
+        netloc = parsed.netloc
+        if parsed.password is not None:
+            password = unquote(parsed.password)
+            userinfo, _, hostport = netloc.rpartition("@")
+            user_part = userinfo.split(":", 1)[0]
+            netloc = f"{user_part}@{hostport}" if user_part else hostport
 
-    from app.services.paths import (
-        ALT_SENTIMENT_DB_PATH,
-        FUNNEL_DB_PATH,
-        JOBS_DB_PATH,
-        KLINE_DB_PATH,
-    )
+        query = parsed.query
+        if query:
+            pairs = parse_qsl(query, keep_blank_values=True)
+            kept: list[tuple[str, str]] = []
+            for key, value in pairs:
+                if key.lower() == "password":
+                    password = value
+                else:
+                    kept.append((key, value))
+            query = urlencode(kept)
+
+        safe_dsn = urlunsplit(
+            (parsed.scheme, netloc, parsed.path, query, parsed.fragment)
+        )
+        return safe_dsn, password
+
+    # 兼容 libpq keyword=value 连接串
+    found_password: str | None = None
+
+    def _capture(match: re.Match[str]) -> str:
+        nonlocal found_password
+        quoted, bare = match.group(1), match.group(2)
+        if quoted is not None:
+            found_password = re.sub(r"\\(.)", r"\1", quoted)
+        elif bare is not None:
+            found_password = bare
+        return ""
+
+    stripped = _CONNINFO_PASSWORD_RE.sub(_capture, text)
+    stripped = re.sub(r"\s+", " ", stripped).strip()
+    return stripped, found_password
+
+
+def _backup_postgres(
+    dsn: str | Path | None = None,
+    backup_dir: str | Path | None = None,
+    *,
+    timeout_seconds: int = 300,
+    keep: int = 7,
+) -> list[str]:
+    """使用 ``pg_dump -Fc`` 执行 PostgreSQL 热备，保留最近 ``keep`` 份 ``.dump`` 文件。"""
+    from app.services.paths import DATA_DIR
     from app.services.time_utils import now_cn
 
-    if db_paths is None:
-        env_dir = os.getenv("ALPHA_DATA_DIR", "").strip()
-        if env_dir:
-            base = Path(env_dir).expanduser().resolve()
-            targets = [
-                base / "funnel_state.db",
-                base / "market_kline.db",
-                base / "jobs.db",
-                base / "alt_sentiment.db",
-            ]
-        else:
-            targets = [
-                FUNNEL_DB_PATH,
-                KLINE_DB_PATH,
-                JOBS_DB_PATH,
-                ALT_SENTIMENT_DB_PATH,
-            ]
-    else:
-        targets = [Path(p) for p in db_paths]
-    if not targets:
+    pg_dump_bin = shutil.which("pg_dump")
+    if not pg_dump_bin:
+        log.warning("pg_dump binary not found in PATH; skipping PostgreSQL backup")
         return []
 
-    backed_up: list[str] = []
-    backup_dir = targets[0].parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    for src_path in targets:
-        src = str(src_path)
-        if not src_path.exists():
-            continue
-        stem = src_path.stem
-        dst = str(backup_dir / f"{stem}-{now_cn().strftime('%Y%m%d-%H%M%S')}.db")
+    resolved_dsn = resolve_database_url(dsn)
+    redacted_dsn = redact_dsn(resolved_dsn)
+    safe_dsn, password = _split_dsn_password(resolved_dsn)
+    if backup_dir is not None:
+        target_dir = Path(backup_dir).expanduser().resolve()
+    else:
+        env_dir = os.getenv("ALPHA_DATA_DIR", "").strip()
+        base_dir = Path(env_dir).expanduser().resolve() if env_dir else DATA_DIR
+        target_dir = base_dir / "backups"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = now_cn().strftime("%Y%m%d-%H%M%S")
+    dump_path = target_dir / f"alpha-{timestamp}.dump"
+    suffix = 1
+    while dump_path.exists():
+        dump_path = target_dir / f"alpha-{timestamp}_{suffix:02d}.dump"
+        suffix += 1
+
+    cmd = [
+        pg_dump_bin,
+        "-Fc",
+        "--no-owner",
+        "--no-acl",
+    ]
+    if os.getenv("ALPHA_PG_SCHEMA", "").strip():
+        schema = resolve_schema("market")
+        cmd.extend(["-n", schema])
+    cmd.extend([safe_dsn, "-f", str(dump_path)])
+
+    proc_env = os.environ.copy()
+    if password is not None:
+        proc_env["PGPASSWORD"] = password
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=proc_env,
+            timeout=max(1, int(timeout_seconds)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning("pg_dump timed out after %ss for %s", timeout_seconds, redacted_dsn)
         try:
-            conn = _sqlite3.connect(src, timeout=30)
-            dest = _sqlite3.connect(dst)
-            try:
-                with dest:
-                    conn.backup(dest)
-            finally:
-                dest.close()
-                conn.close()
-            backed_up.append(dst)
-            # 每个库只保留最近 7 份
-            olds = sorted(_glob.glob(str(backup_dir / f"{stem}-*.db")))
-            for old in olds[:-7]:
-                try:
-                    Path(old).unlink()
-                except OSError:
-                    pass
-        except Exception as exc:  # noqa: BLE001 — 单库备份失败继续下一个
-            log.warning("backup %s failed: %s", src, exc)
-    return backed_up
+            dump_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return []
+    except Exception as exc:  # noqa: BLE001 — 备份失败不崩溃主循环
+        log.warning("pg_dump failed for %s: %s", redacted_dsn, exc)
+        try:
+            dump_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return []
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        if resolved_dsn:
+            err_msg = err_msg.replace(resolved_dsn, redacted_dsn)
+        if password:
+            err_msg = err_msg.replace(password, "***")
+        log.warning(
+            "pg_dump exited with code %s for %s: %s",
+            proc.returncode,
+            redacted_dsn,
+            err_msg,
+        )
+        try:
+            dump_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return []
+
+    if not dump_path.exists() or dump_path.stat().st_size == 0:
+        log.warning("pg_dump produced empty file: %s", dump_path)
+        try:
+            dump_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return []
+
+    keep_count = max(1, int(keep))
+    olds = sorted(target_dir.glob("alpha-*.dump"))
+    for old in olds[:-keep_count]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return [str(dump_path)]
+
+
+def _backup_all_sqlite(
+    db_paths: Sequence[str | Path] | str | Path | None = None,
+    *,
+    dsn: str | Path | None = None,
+    backup_dir: str | Path | None = None,
+) -> list[str]:
+    """兼容封装：转发至 PostgreSQL ``_backup_postgres`` 热备。"""
+    resolved_dsn = dsn
+    resolved_backup_dir = backup_dir
+    if isinstance(db_paths, str) and db_paths.strip().startswith(
+        ("postgresql://", "postgres://")
+    ):
+        resolved_dsn = resolved_dsn or db_paths
+    elif isinstance(db_paths, Path):
+        resolved_backup_dir = resolved_backup_dir or (db_paths.parent / "backups")
+    elif isinstance(db_paths, Sequence) and not isinstance(db_paths, (str, bytes)):
+        if db_paths and resolved_backup_dir is None:
+            resolved_backup_dir = Path(db_paths[0]).parent / "backups"
+    return _backup_postgres(dsn=resolved_dsn, backup_dir=resolved_backup_dir)

@@ -1,12 +1,12 @@
 from app.services.kline_store import KlineSQLiteStore
 
 
-def _store(tmp_path):
-    return KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def _store(pg_dsn):
+    return KlineSQLiteStore(pg_dsn)
 
 
-def test_daily_extras_partial_upserts_preserve_existing_fields(tmp_path):
-    store = _store(tmp_path)
+def test_daily_extras_partial_upserts_preserve_existing_fields(pg_dsn):
+    store = _store(pg_dsn)
     store.upsert_daily_extras(
         [
             {
@@ -43,8 +43,8 @@ def test_daily_extras_partial_upserts_preserve_existing_fields(tmp_path):
     assert row["adj_factor"] == 1.8
 
 
-def test_moneyflow_hsgt_index_and_minute_roundtrip(tmp_path):
-    store = _store(tmp_path)
+def test_moneyflow_hsgt_index_and_minute_roundtrip(pg_dsn):
+    store = _store(pg_dsn)
     store.upsert_moneyflow(
         [
             {
@@ -101,8 +101,8 @@ def test_moneyflow_hsgt_index_and_minute_roundtrip(tmp_path):
     assert bars[0]["source"] == "tushare.rt_min"
 
 
-def test_enrichment_overview_combines_state_and_table_stats(tmp_path):
-    store = _store(tmp_path)
+def test_enrichment_overview_combines_state_and_table_stats(pg_dsn):
+    store = _store(pg_dsn)
     store.upsert_daily_extras(
         [{"symbol": "600000", "trade_date": "2026-10-21", "pe_ttm": 6.1}],
         "2026-10-21T16:00:00+08:00",

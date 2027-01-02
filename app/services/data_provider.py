@@ -307,25 +307,40 @@ class AkshareDataProvider:
     async def get_hist(self, symbol: str, start_date: str, end_date: str, adjust: str = "qfq", force_remote: bool = False) -> pd.DataFrame:
         if self.kline_store is not None and not force_remote:
             try:
-                import sqlite3
                 s_fmt = start_date.replace("-", "")
                 e_fmt = end_date.replace("-", "")
                 s_iso = f"{s_fmt[:4]}-{s_fmt[4:6]}-{s_fmt[6:8]}" if len(s_fmt) == 8 else start_date
                 e_iso = f"{e_fmt[:4]}-{e_fmt[4:6]}-{e_fmt[6:8]}" if len(e_fmt) == 8 else end_date
-                conn = sqlite3.connect(str(self.kline_store.db_path))
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(
-                    """SELECT trade_date, open, high, low, close, volume, amount
-                       FROM kline_daily
-                       WHERE symbol = ? AND trade_date >= ? AND trade_date <= ?
-                       ORDER BY trade_date ASC""",
-                    (symbol, s_iso, e_iso),
-                ).fetchall()
-                conn.close()
+                rows: list[dict[str, Any]] = []
+                if hasattr(self.kline_store, "get_kline_range"):
+                    rows = await asyncio.to_thread(
+                        self.kline_store.get_kline_range, symbol, s_iso, e_iso
+                    )
+                else:
+                    target = getattr(self.kline_store, "dsn", None) or getattr(
+                        self.kline_store, "db_path", None
+                    )
+                    if target is not None:
+                        from app.services.pg_reader import open_readonly
+
+                        def _read_pg() -> list[dict[str, Any]]:
+                            with open_readonly(target) as conn:
+                                return list(
+                                    conn.execute(
+                                        """
+                                        SELECT trade_date, open, high, low, close, volume, amount
+                                        FROM kline_daily
+                                        WHERE symbol = %s AND trade_date >= %s AND trade_date <= %s
+                                        ORDER BY trade_date ASC
+                                        """,
+                                        (symbol, s_iso, e_iso),
+                                    ).fetchall()
+                                )
+
+                        rows = await asyncio.to_thread(_read_pg)
                 if rows:
-                    items = []
-                    for r in rows:
-                        items.append({
+                    items = [
+                        {
                             "日期": r["trade_date"],
                             "开盘": float(r["open"]),
                             "最高": float(r["high"]),
@@ -333,7 +348,9 @@ class AkshareDataProvider:
                             "收盘": float(r["close"]),
                             "成交量": float(r["volume"]),
                             "成交额": float(r["amount"]),
-                        })
+                        }
+                        for r in rows
+                    ]
                     return pd.DataFrame(items)
             except Exception as exc:
                 print(f"[data_provider] get_hist DB read failed for {symbol}: {exc}")

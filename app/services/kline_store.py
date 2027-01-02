@@ -2,23 +2,25 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import sqlite3
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
-from app.services.sqlite_migrations import MARKET_KLINE_DB_MIGRATIONS, migrate_database
+import psycopg
+
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, resolve_database_url, ro_connection
 
 
 class KlineSQLiteStore:
-    """market_kline.db 读写入口。
+    """PostgreSQL ``market`` Schema 读写入口（保留历史类名并导出 ``KlineStore`` 别名）。
 
     ``_OVERVIEW_QUERIES`` 是增强/打板数据集的状态看板清单：同步调度
     （``_retry_pending_enrichment``）与只读 API 都以此为唯一真相源，
     新增数据集只需要在这里加一行 + 写一条 ``enrichment_sync_state``。
     """
 
-    _OVERVIEW_QUERIES: tuple[tuple[str, str, str], ...] = (
+    _OVERVIEW_QUERIES: tuple[tuple[str, str, LiteralString], ...] = (
         (
             "daily_extras",
             "日频增强",
@@ -83,20 +85,23 @@ class KlineSQLiteStore:
         ),
     )
 
-    def __init__(self, db_path: str = "data/market_kline.db") -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Create/upgrade the schema once at startup; every query below uses a
-        # short-lived connection without DDL.
-        migrate_database(self.db_path, MARKET_KLINE_DB_MIGRATIONS)
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        dsn: str | None = None,
+    ) -> None:
+        self.dsn: str = resolve_database_url(dsn or db_path)
+        self.db_path: str | Path | None = db_path
+        # Create/upgrade the PostgreSQL market schema once at startup; every
+        # query below uses a pooled or read-only connection without DDL.
+        migrate_namespace(self.dsn, "market", MARKET_PG_MIGRATIONS)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=1.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=1000")
-        return conn
+    def _connect(self) -> AbstractContextManager[psycopg.Connection[Any]]:
+        return pg_connection(self.dsn)
+
+    def _ro_connect(self) -> AbstractContextManager[psycopg.Connection[Any]]:
+        return ro_connection(self.dsn)
 
     def upsert_symbol_klines(
         self, symbol: str, rows: list[dict[str, Any]], updated_at: str
@@ -104,45 +109,48 @@ class KlineSQLiteStore:
         if not rows:
             return 0
 
-        with self._connect() as conn:
-            payload = [
-                (
-                    symbol,
-                    str(r.get("trade_date", "")),
-                    float(r.get("open", 0.0)),
-                    float(r.get("high", 0.0)),
-                    float(r.get("low", 0.0)),
-                    float(r.get("close", 0.0)),
-                    float(r.get("volume", 0.0)),
-                    float(r.get("amount", 0.0)),
-                    str(r.get("source") or "unknown"),
-                    str(r.get("fallback_reason") or ""),
-                    updated_at,
-                )
-                for r in rows
-                if str(r.get("trade_date", ""))
-            ]
-            conn.executemany(
-                """
-                INSERT INTO kline_daily(
-                    symbol, trade_date, open, high, low, close, volume, amount,
-                    source, fallback_reason, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                    open=excluded.open,
-                    high=excluded.high,
-                    low=excluded.low,
-                    close=excluded.close,
-                    volume=excluded.volume,
-                    amount=excluded.amount,
-                    source=excluded.source,
-                    fallback_reason=excluded.fallback_reason,
-                    updated_at=excluded.updated_at
-                """,
-                payload,
+        payload = [
+            (
+                symbol,
+                str(r.get("trade_date", "")),
+                float(r.get("open", 0.0)),
+                float(r.get("high", 0.0)),
+                float(r.get("low", 0.0)),
+                float(r.get("close", 0.0)),
+                float(r.get("volume", 0.0)),
+                float(r.get("amount", 0.0)),
+                str(r.get("source") or "unknown"),
+                str(r.get("fallback_reason") or ""),
+                updated_at,
             )
-            conn.commit()
-            return len(payload)
+            for r in rows
+            if str(r.get("trade_date", ""))
+        ]
+        if not payload:
+            return 0
+
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO kline_daily(
+                        symbol, trade_date, open, high, low, close, volume, amount,
+                        source, fallback_reason, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        open=excluded.open,
+                        high=excluded.high,
+                        low=excluded.low,
+                        close=excluded.close,
+                        volume=excluded.volume,
+                        amount=excluded.amount,
+                        source=excluded.source,
+                        fallback_reason=excluded.fallback_reason,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def upsert_many_klines(
         self, items: list[tuple[str, dict[str, Any]]], updated_at: str
@@ -171,27 +179,27 @@ class KlineSQLiteStore:
             return 0
 
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO kline_daily(
-                    symbol, trade_date, open, high, low, close, volume, amount,
-                    source, fallback_reason, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                    open=excluded.open,
-                    high=excluded.high,
-                    low=excluded.low,
-                    close=excluded.close,
-                    volume=excluded.volume,
-                    amount=excluded.amount,
-                    source=excluded.source,
-                    fallback_reason=excluded.fallback_reason,
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO kline_daily(
+                        symbol, trade_date, open, high, low, close, volume, amount,
+                        source, fallback_reason, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        open=excluded.open,
+                        high=excluded.high,
+                        low=excluded.low,
+                        close=excluded.close,
+                        volume=excluded.volume,
+                        amount=excluded.amount,
+                        source=excluded.source,
+                        fallback_reason=excluded.fallback_reason,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def get_kline(self, symbol: str, days: int = 30) -> list[dict[str, Any]]:
         query_days = max(1, min(days, 365))
@@ -200,9 +208,9 @@ class KlineSQLiteStore:
                 """
                 SELECT trade_date, open, high, low, close, volume, amount, source, fallback_reason
                 FROM kline_daily
-                WHERE symbol = ?
+                WHERE symbol = %s
                 ORDER BY trade_date DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (symbol, query_days),
             ).fetchall()
@@ -223,6 +231,33 @@ class KlineSQLiteStore:
                 }
             )
         return items
+
+    def get_kline_range(
+        self, symbol: str, start_date: str, end_date: str
+    ) -> list[dict[str, Any]]:
+        """按闭区间 ``[start_date, end_date]`` 升序读取单只股票日线。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT trade_date, open, high, low, close, volume, amount
+                FROM kline_daily
+                WHERE symbol = %s AND trade_date >= %s AND trade_date <= %s
+                ORDER BY trade_date ASC
+                """,
+                (symbol, start_date, end_date),
+            ).fetchall()
+        return [
+            {
+                "trade_date": row["trade_date"],
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+                "amount": float(row["amount"]),
+            }
+            for row in rows
+        ]
 
     def set_sync_state(
         self,
@@ -247,7 +282,7 @@ class KlineSQLiteStore:
                     id, last_attempt_trade_date, last_success_trade_date, status, symbol_count,
                     total_symbols, synced_symbols, success_symbols, failed_symbols, task_id, trigger_mode,
                     updated_at, message
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
                     last_attempt_trade_date=excluded.last_attempt_trade_date,
                     last_success_trade_date=excluded.last_success_trade_date,
@@ -277,7 +312,6 @@ class KlineSQLiteStore:
                     message,
                 ),
             )
-            conn.commit()
 
     def start_sync_task(
         self,
@@ -291,14 +325,25 @@ class KlineSQLiteStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO kline_sync_tasks(
-                    task_id, trigger_mode, trade_date, status, total_symbols, synced_symbols, success_symbols, failed_symbols,
+                INSERT INTO kline_sync_tasks(
+                    task_id, trigger_mode, trade_date, status, total_symbols,
+                    synced_symbols, success_symbols, failed_symbols,
                     started_at, finished_at, message
-                ) VALUES (?, ?, ?, 'running', ?, 0, 0, 0, ?, NULL, '开始同步')
+                ) VALUES (%s, %s, %s, 'running', %s, 0, 0, 0, %s, NULL, '开始同步')
+                ON CONFLICT(task_id) DO UPDATE SET
+                    trigger_mode=excluded.trigger_mode,
+                    trade_date=excluded.trade_date,
+                    status=excluded.status,
+                    total_symbols=excluded.total_symbols,
+                    synced_symbols=excluded.synced_symbols,
+                    success_symbols=excluded.success_symbols,
+                    failed_symbols=excluded.failed_symbols,
+                    started_at=excluded.started_at,
+                    finished_at=excluded.finished_at,
+                    message=excluded.message
                 """,
                 (task_id, trigger_mode, trade_date, total_symbols, started_at),
             )
-            conn.commit()
 
     def update_sync_task_progress(
         self,
@@ -313,12 +358,11 @@ class KlineSQLiteStore:
             conn.execute(
                 """
                 UPDATE kline_sync_tasks
-                SET synced_symbols = ?, success_symbols = ?, failed_symbols = ?, message = ?
-                WHERE task_id = ?
+                SET synced_symbols = %s, success_symbols = %s, failed_symbols = %s, message = %s
+                WHERE task_id = %s
                 """,
                 (synced_symbols, success_symbols, failed_symbols, message, task_id),
             )
-            conn.commit()
 
     def finish_sync_task(
         self, *, task_id: str, status: str, finished_at: str, message: str
@@ -327,12 +371,11 @@ class KlineSQLiteStore:
             conn.execute(
                 """
                 UPDATE kline_sync_tasks
-                SET status = ?, finished_at = ?, message = ?
-                WHERE task_id = ?
+                SET status = %s, finished_at = %s, message = %s
+                WHERE task_id = %s
                 """,
                 (status, finished_at, message, task_id),
             )
-            conn.commit()
 
     def add_sync_task_detail(
         self,
@@ -352,7 +395,7 @@ class KlineSQLiteStore:
                 INSERT INTO kline_sync_task_details(
                     task_id, symbol, status, elapsed_ms, error_message,
                     data_source, fallback_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     task_id,
@@ -365,7 +408,6 @@ class KlineSQLiteStore:
                     created_at,
                 ),
             )
-            conn.commit()
 
     def add_sync_task_details(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
@@ -387,16 +429,16 @@ class KlineSQLiteStore:
         if not payload:
             return
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO kline_sync_task_details(
-                    task_id, symbol, status, elapsed_ms, error_message,
-                    data_source, fallback_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO kline_sync_task_details(
+                        task_id, symbol, status, elapsed_ms, error_message,
+                        data_source, fallback_reason, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    payload,
+                )
 
     def record_sync_batch(
         self,
@@ -451,40 +493,42 @@ class KlineSQLiteStore:
 
         with self._connect() as conn:
             if kline_payload:
-                conn.executemany(
-                    """
-                    INSERT INTO kline_daily(
-                        symbol, trade_date, open, high, low, close, volume, amount,
-                        source, fallback_reason, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                        open=excluded.open,
-                        high=excluded.high,
-                        low=excluded.low,
-                        close=excluded.close,
-                        volume=excluded.volume,
-                        amount=excluded.amount,
-                        source=excluded.source,
-                        fallback_reason=excluded.fallback_reason,
-                        updated_at=excluded.updated_at
-                    """,
-                    kline_payload,
-                )
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO kline_daily(
+                            symbol, trade_date, open, high, low, close, volume, amount,
+                            source, fallback_reason, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                            open=excluded.open,
+                            high=excluded.high,
+                            low=excluded.low,
+                            close=excluded.close,
+                            volume=excluded.volume,
+                            amount=excluded.amount,
+                            source=excluded.source,
+                            fallback_reason=excluded.fallback_reason,
+                            updated_at=excluded.updated_at
+                        """,
+                        kline_payload,
+                    )
             if detail_payload:
-                conn.executemany(
-                    """
-                    INSERT INTO kline_sync_task_details(
-                        task_id, symbol, status, elapsed_ms, error_message,
-                        data_source, fallback_reason, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    detail_payload,
-                )
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO kline_sync_task_details(
+                            task_id, symbol, status, elapsed_ms, error_message,
+                            data_source, fallback_reason, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        detail_payload,
+                    )
             conn.execute(
                 """
                 UPDATE kline_sync_tasks
-                SET synced_symbols = ?, success_symbols = ?, failed_symbols = ?, message = ?
-                WHERE task_id = ?
+                SET synced_symbols = %s, success_symbols = %s, failed_symbols = %s, message = %s
+                WHERE task_id = %s
                 """,
                 (synced_symbols, success_symbols, failed_symbols, message, task_id),
             )
@@ -494,7 +538,7 @@ class KlineSQLiteStore:
                     id, last_attempt_trade_date, last_success_trade_date, status, symbol_count,
                     total_symbols, synced_symbols, success_symbols, failed_symbols, task_id, trigger_mode,
                     updated_at, message
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
                     last_attempt_trade_date=excluded.last_attempt_trade_date,
                     last_success_trade_date=excluded.last_success_trade_date,
@@ -524,7 +568,6 @@ class KlineSQLiteStore:
                     message,
                 ),
             )
-            conn.commit()
         return len(kline_payload)
 
     def fail_running_sync_tasks(
@@ -535,8 +578,8 @@ class KlineSQLiteStore:
                 cur = conn.execute(
                     """
                     UPDATE kline_sync_tasks
-                    SET status = 'failed', finished_at = ?, message = ?
-                    WHERE status = 'running' AND task_id = ?
+                    SET status = 'failed', finished_at = %s, message = %s
+                    WHERE status = 'running' AND task_id = %s
                     """,
                     (finished_at, message, task_id),
                 )
@@ -544,13 +587,12 @@ class KlineSQLiteStore:
                 cur = conn.execute(
                     """
                     UPDATE kline_sync_tasks
-                    SET status = 'failed', finished_at = ?, message = ?
+                    SET status = 'failed', finished_at = %s, message = %s
                     WHERE status = 'running'
                     """,
                     (finished_at, message),
                 )
-            conn.commit()
-            return int(cur.rowcount or 0)
+            return max(0, int(cur.rowcount or 0))
 
     def get_sync_state(self) -> dict[str, Any]:
         with self._connect() as conn:
@@ -595,16 +637,17 @@ class KlineSQLiteStore:
         safe_size = max(1, min(int(page_size), 200))
         offset = (safe_page - 1) * safe_size
         with self._connect() as conn:
-            total = conn.execute(
+            total_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM kline_sync_tasks"
-            ).fetchone()["c"]
+            ).fetchone()
+            total = int(total_row["c"] or 0) if total_row is not None else 0
             rows = conn.execute(
                 """
                 SELECT task_id, trigger_mode, trade_date, status, total_symbols, synced_symbols, success_symbols, failed_symbols,
                        started_at, finished_at, message
                 FROM kline_sync_tasks
                 ORDER BY started_at DESC
-                LIMIT ? OFFSET ?
+                LIMIT %s OFFSET %s
                 """,
                 (safe_size, offset),
             ).fetchall()
@@ -627,7 +670,7 @@ class KlineSQLiteStore:
         return {
             "page": safe_page,
             "page_size": safe_size,
-            "total": int(total),
+            "total": total,
             "items": items,
         }
 
@@ -638,7 +681,7 @@ class KlineSQLiteStore:
                 SELECT task_id, trigger_mode, trade_date, status, total_symbols, synced_symbols, success_symbols, failed_symbols,
                        started_at, finished_at, message
                 FROM kline_sync_tasks
-                WHERE task_id = ?
+                WHERE task_id = %s
                 """,
                 (task_id,),
             ).fetchone()
@@ -648,7 +691,7 @@ class KlineSQLiteStore:
                 """
                 SELECT symbol, status, elapsed_ms, error_message, created_at
                 FROM kline_sync_task_details
-                WHERE task_id = ?
+                WHERE task_id = %s
                 ORDER BY id ASC
                 """,
                 (task_id,),
@@ -716,31 +759,31 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO kline_daily_extras(
-                    symbol, trade_date, pe_ttm, pb, ps_ttm, turnover_rate,
-                    turnover_rate_f, volume_ratio, total_mv, circ_mv,
-                    up_limit, down_limit, adj_factor, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                    pe_ttm=COALESCE(excluded.pe_ttm, kline_daily_extras.pe_ttm),
-                    pb=COALESCE(excluded.pb, kline_daily_extras.pb),
-                    ps_ttm=COALESCE(excluded.ps_ttm, kline_daily_extras.ps_ttm),
-                    turnover_rate=COALESCE(excluded.turnover_rate, kline_daily_extras.turnover_rate),
-                    turnover_rate_f=COALESCE(excluded.turnover_rate_f, kline_daily_extras.turnover_rate_f),
-                    volume_ratio=COALESCE(excluded.volume_ratio, kline_daily_extras.volume_ratio),
-                    total_mv=COALESCE(excluded.total_mv, kline_daily_extras.total_mv),
-                    circ_mv=COALESCE(excluded.circ_mv, kline_daily_extras.circ_mv),
-                    up_limit=COALESCE(excluded.up_limit, kline_daily_extras.up_limit),
-                    down_limit=COALESCE(excluded.down_limit, kline_daily_extras.down_limit),
-                    adj_factor=COALESCE(excluded.adj_factor, kline_daily_extras.adj_factor),
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO kline_daily_extras(
+                        symbol, trade_date, pe_ttm, pb, ps_ttm, turnover_rate,
+                        turnover_rate_f, volume_ratio, total_mv, circ_mv,
+                        up_limit, down_limit, adj_factor, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        pe_ttm=COALESCE(excluded.pe_ttm, kline_daily_extras.pe_ttm),
+                        pb=COALESCE(excluded.pb, kline_daily_extras.pb),
+                        ps_ttm=COALESCE(excluded.ps_ttm, kline_daily_extras.ps_ttm),
+                        turnover_rate=COALESCE(excluded.turnover_rate, kline_daily_extras.turnover_rate),
+                        turnover_rate_f=COALESCE(excluded.turnover_rate_f, kline_daily_extras.turnover_rate_f),
+                        volume_ratio=COALESCE(excluded.volume_ratio, kline_daily_extras.volume_ratio),
+                        total_mv=COALESCE(excluded.total_mv, kline_daily_extras.total_mv),
+                        circ_mv=COALESCE(excluded.circ_mv, kline_daily_extras.circ_mv),
+                        up_limit=COALESCE(excluded.up_limit, kline_daily_extras.up_limit),
+                        down_limit=COALESCE(excluded.down_limit, kline_daily_extras.down_limit),
+                        adj_factor=COALESCE(excluded.adj_factor, kline_daily_extras.adj_factor),
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def upsert_moneyflow(self, rows: list[dict[str, Any]], updated_at: str) -> int:
         fields = [
@@ -767,19 +810,32 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                f"""
-                INSERT INTO moneyflow_daily(
-                    symbol, trade_date, {", ".join(fields)}, updated_at
-                ) VALUES ({", ".join(["?"] * (len(fields) + 3))})
-                ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                    {", ".join(f"{field}=excluded.{field}" for field in fields)},
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO moneyflow_daily(
+                        symbol, trade_date,
+                        buy_sm_amount, sell_sm_amount,
+                        buy_md_amount, sell_md_amount,
+                        buy_lg_amount, sell_lg_amount,
+                        buy_elg_amount, sell_elg_amount,
+                        net_mf_amount, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        buy_sm_amount=excluded.buy_sm_amount,
+                        sell_sm_amount=excluded.sell_sm_amount,
+                        buy_md_amount=excluded.buy_md_amount,
+                        sell_md_amount=excluded.sell_md_amount,
+                        buy_lg_amount=excluded.buy_lg_amount,
+                        sell_lg_amount=excluded.sell_lg_amount,
+                        buy_elg_amount=excluded.buy_elg_amount,
+                        sell_elg_amount=excluded.sell_elg_amount,
+                        net_mf_amount=excluded.net_mf_amount,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def upsert_market_capital_flow(
         self, rows: list[dict[str, Any]], updated_at: str
@@ -799,22 +855,22 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO market_capital_flow(
-                    trade_date, hgt, sgt, north_money, south_money, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(trade_date) DO UPDATE SET
-                    hgt=excluded.hgt,
-                    sgt=excluded.sgt,
-                    north_money=excluded.north_money,
-                    south_money=excluded.south_money,
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO market_capital_flow(
+                        trade_date, hgt, sgt, north_money, south_money, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(trade_date) DO UPDATE SET
+                        hgt=excluded.hgt,
+                        sgt=excluded.sgt,
+                        north_money=excluded.north_money,
+                        south_money=excluded.south_money,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def upsert_index_daily(self, rows: list[dict[str, Any]], updated_at: str) -> int:
         payload = [
@@ -838,28 +894,28 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO index_daily(
-                    ts_code, trade_date, open, high, low, close, pre_close,
-                    change, pct_chg, volume, amount, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ts_code, trade_date) DO UPDATE SET
-                    open=excluded.open,
-                    high=excluded.high,
-                    low=excluded.low,
-                    close=excluded.close,
-                    pre_close=excluded.pre_close,
-                    change=excluded.change,
-                    pct_chg=excluded.pct_chg,
-                    volume=excluded.volume,
-                    amount=excluded.amount,
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO index_daily(
+                        ts_code, trade_date, open, high, low, close, pre_close,
+                        change, pct_chg, volume, amount, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                        open=excluded.open,
+                        high=excluded.high,
+                        low=excluded.low,
+                        close=excluded.close,
+                        pre_close=excluded.pre_close,
+                        change=excluded.change,
+                        pct_chg=excluded.pct_chg,
+                        volume=excluded.volume,
+                        amount=excluded.amount,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def upsert_minute_bars(self, rows: list[dict[str, Any]], updated_at: str) -> int:
         payload = [
@@ -882,27 +938,27 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO kline_minute(
-                    symbol, bar_time, trade_date, open, high, low, close,
-                    volume, amount, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, bar_time) DO UPDATE SET
-                    trade_date=excluded.trade_date,
-                    open=excluded.open,
-                    high=excluded.high,
-                    low=excluded.low,
-                    close=excluded.close,
-                    volume=excluded.volume,
-                    amount=excluded.amount,
-                    source=excluded.source,
-                    updated_at=excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
-            return len(payload)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO kline_minute(
+                        symbol, bar_time, trade_date, open, high, low, close,
+                        volume, amount, source, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(symbol, bar_time) DO UPDATE SET
+                        trade_date=excluded.trade_date,
+                        open=excluded.open,
+                        high=excluded.high,
+                        low=excluded.low,
+                        close=excluded.close,
+                        volume=excluded.volume,
+                        amount=excluded.amount,
+                        source=excluded.source,
+                        updated_at=excluded.updated_at
+                    """,
+                    payload,
+                )
+        return len(payload)
 
     def set_enrichment_state(
         self,
@@ -919,7 +975,7 @@ class KlineSQLiteStore:
                 """
                 INSERT INTO enrichment_sync_state(
                     dataset, trade_date, status, row_count, message, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT(dataset) DO UPDATE SET
                     trade_date=excluded.trade_date,
                     status=excluded.status,
@@ -929,7 +985,6 @@ class KlineSQLiteStore:
                 """,
                 (dataset, trade_date, status, int(row_count), message, updated_at),
             )
-            conn.commit()
 
     def get_daily_extras(self, symbol: str, days: int = 30) -> list[dict[str, Any]]:
         query_days = max(1, min(days, 365))
@@ -939,9 +994,9 @@ class KlineSQLiteStore:
                 SELECT trade_date, pe_ttm, pb, ps_ttm, turnover_rate, turnover_rate_f,
                        volume_ratio, total_mv, circ_mv, up_limit, down_limit, adj_factor
                 FROM kline_daily_extras
-                WHERE symbol = ?
+                WHERE symbol = %s
                 ORDER BY trade_date DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (symbol, query_days),
             ).fetchall()
@@ -969,9 +1024,9 @@ class KlineSQLiteStore:
             rows = conn.execute(
                 """
                 SELECT * FROM moneyflow_daily
-                WHERE symbol = ?
+                WHERE symbol = %s
                 ORDER BY trade_date DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (symbol, query_days),
             ).fetchall()
@@ -999,7 +1054,7 @@ class KlineSQLiteStore:
                 SELECT trade_date, hgt, sgt, north_money, south_money
                 FROM market_capital_flow
                 ORDER BY trade_date DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (query_days,),
             ).fetchall()
@@ -1022,9 +1077,9 @@ class KlineSQLiteStore:
                 SELECT trade_date, open, high, low, close, pre_close, change,
                        pct_chg, volume, amount
                 FROM index_daily
-                WHERE ts_code = ?
+                WHERE ts_code = %s
                 ORDER BY trade_date DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (ts_code, query_days),
             ).fetchall()
@@ -1057,9 +1112,9 @@ class KlineSQLiteStore:
                     """
                     SELECT bar_time, trade_date, open, high, low, close, volume, amount, source
                     FROM kline_minute
-                    WHERE symbol = ? AND trade_date = ?
+                    WHERE symbol = %s AND trade_date = %s
                     ORDER BY bar_time DESC
-                    LIMIT ?
+                    LIMIT %s
                     """,
                     (symbol, trade_date, query_limit),
                 ).fetchall()
@@ -1068,9 +1123,9 @@ class KlineSQLiteStore:
                     """
                     SELECT bar_time, trade_date, open, high, low, close, volume, amount, source
                     FROM kline_minute
-                    WHERE symbol = ?
+                    WHERE symbol = %s
                     ORDER BY bar_time DESC
-                    LIMIT ?
+                    LIMIT %s
                     """,
                     (symbol, query_limit),
                 ).fetchall()
@@ -1148,16 +1203,6 @@ class KlineSQLiteStore:
         金额单位统一为元；``None`` 表示源数据缺失，重复同步时用 COALESCE
         保留已有值，避免后到的空响应把已定型的封板质量字段擦掉。
         """
-        text_fields = [
-            "ts_code",
-            "name",
-            "industry",
-            "limit_flag",
-            "first_time",
-            "last_time",
-            "up_stat",
-        ]
-        int_fields = ["open_times", "limit_times"]
         num_fields = [
             "fd_amount",
             "amount",
@@ -1196,45 +1241,44 @@ class KlineSQLiteStore:
             )
         if not payload:
             return 0
-        column_list = [
-            "symbol",
-            "trade_date",
-            "ts_code",
-            "name",
-            "industry",
-            "limit_flag",
-            "first_time",
-            "last_time",
-            "open_times",
-            "limit_times",
-            "up_stat",
-            *num_fields,
-            "source",
-            "synced_at",
-        ]
-        columns = ", ".join(column_list)
-        marks = ", ".join("?" for _ in column_list)
-        updates = ", ".join(
-            f"{field}=COALESCE(excluded.{field}, limit_board_daily.{field})"
-            for field in [
-                *text_fields,
-                *int_fields,
-                *num_fields,
-                "source",
-            ]
-        )
         with self._connect() as conn:
-            conn.executemany(
-                f"""
-                INSERT INTO limit_board_daily({columns})
-                VALUES ({marks})
-                ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                    {updates},
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO limit_board_daily(
+                        symbol, trade_date, ts_code, name, industry, limit_flag,
+                        first_time, last_time, open_times, limit_times, up_stat,
+                        fd_amount, amount, limit_amount, turnover_ratio,
+                        float_mv, total_mv, close, pct_chg, source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, limit_board_daily.ts_code),
+                        name=COALESCE(excluded.name, limit_board_daily.name),
+                        industry=COALESCE(excluded.industry, limit_board_daily.industry),
+                        limit_flag=COALESCE(excluded.limit_flag, limit_board_daily.limit_flag),
+                        first_time=COALESCE(excluded.first_time, limit_board_daily.first_time),
+                        last_time=COALESCE(excluded.last_time, limit_board_daily.last_time),
+                        open_times=COALESCE(excluded.open_times, limit_board_daily.open_times),
+                        limit_times=COALESCE(excluded.limit_times, limit_board_daily.limit_times),
+                        up_stat=COALESCE(excluded.up_stat, limit_board_daily.up_stat),
+                        fd_amount=COALESCE(excluded.fd_amount, limit_board_daily.fd_amount),
+                        amount=COALESCE(excluded.amount, limit_board_daily.amount),
+                        limit_amount=COALESCE(excluded.limit_amount, limit_board_daily.limit_amount),
+                        turnover_ratio=COALESCE(excluded.turnover_ratio, limit_board_daily.turnover_ratio),
+                        float_mv=COALESCE(excluded.float_mv, limit_board_daily.float_mv),
+                        total_mv=COALESCE(excluded.total_mv, limit_board_daily.total_mv),
+                        close=COALESCE(excluded.close, limit_board_daily.close),
+                        pct_chg=COALESCE(excluded.pct_chg, limit_board_daily.pct_chg),
+                        source=COALESCE(excluded.source, limit_board_daily.source),
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def update_limit_board_theme(
@@ -1259,20 +1303,24 @@ class KlineSQLiteStore:
         ]
         if not payload:
             return 0
+        updated = 0
         with self._connect() as conn:
-            cur = conn.executemany(
-                """
-                UPDATE limit_board_daily
-                SET board_type = COALESCE(?, board_type),
-                    theme = COALESCE(?, theme),
-                    limit_reason = COALESCE(?, limit_reason),
-                    synced_at = ?
-                WHERE symbol = ? AND trade_date = ?
-                """,
-                payload,
-            )
-            conn.commit()
-        return int(cur.rowcount or 0)
+            with conn.cursor() as cur:
+                for params in payload:
+                    cur.execute(
+                        """
+                        UPDATE limit_board_daily
+                        SET board_type = COALESCE(%s, board_type),
+                            theme = COALESCE(%s, theme),
+                            limit_reason = COALESCE(%s, limit_reason),
+                            synced_at = %s
+                        WHERE symbol = %s AND trade_date = %s
+                        """,
+                        params,
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        updated += cur.rowcount
+        return updated
 
     def upsert_limit_ladder(self, rows: list[dict[str, Any]], synced_at: str) -> int:
         payload = [
@@ -1296,27 +1344,27 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO limit_ladder_daily(
-                    trade_date, ladder_level, stock_count, symbols_json,
-                    fd_amount_sum, amount_sum, avg_open_times,
-                    prev_level_count, promotion_ratio, source, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(trade_date, ladder_level) DO UPDATE SET
-                    stock_count=excluded.stock_count,
-                    symbols_json=excluded.symbols_json,
-                    fd_amount_sum=COALESCE(excluded.fd_amount_sum, limit_ladder_daily.fd_amount_sum),
-                    amount_sum=COALESCE(excluded.amount_sum, limit_ladder_daily.amount_sum),
-                    avg_open_times=COALESCE(excluded.avg_open_times, limit_ladder_daily.avg_open_times),
-                    prev_level_count=COALESCE(excluded.prev_level_count, limit_ladder_daily.prev_level_count),
-                    promotion_ratio=COALESCE(excluded.promotion_ratio, limit_ladder_daily.promotion_ratio),
-                    source=excluded.source,
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO limit_ladder_daily(
+                        trade_date, ladder_level, stock_count, symbols_json,
+                        fd_amount_sum, amount_sum, avg_open_times,
+                        prev_level_count, promotion_ratio, source, synced_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(trade_date, ladder_level) DO UPDATE SET
+                        stock_count=excluded.stock_count,
+                        symbols_json=excluded.symbols_json,
+                        fd_amount_sum=COALESCE(excluded.fd_amount_sum, limit_ladder_daily.fd_amount_sum),
+                        amount_sum=COALESCE(excluded.amount_sum, limit_ladder_daily.amount_sum),
+                        avg_open_times=COALESCE(excluded.avg_open_times, limit_ladder_daily.avg_open_times),
+                        prev_level_count=COALESCE(excluded.prev_level_count, limit_ladder_daily.prev_level_count),
+                        promotion_ratio=COALESCE(excluded.promotion_ratio, limit_ladder_daily.promotion_ratio),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def upsert_dragon_tiger(self, rows: list[dict[str, Any]], synced_at: str) -> int:
@@ -1353,37 +1401,42 @@ class KlineSQLiteStore:
             )
         if not payload:
             return 0
-        tiger_columns = [
-            "symbol",
-            "trade_date",
-            "reason",
-            "ts_code",
-            "name",
-            *numeric,
-            "source",
-            "synced_at",
-        ]
-        columns = ", ".join(tiger_columns)
-        marks = ", ".join("?" for _ in tiger_columns)
-        updates = ", ".join(
-            [
-                f"{field}=COALESCE(excluded.{field}, dragon_tiger_daily.{field})"
-                for field in ["ts_code", "name", *numeric]
-            ]
-            + ["source=excluded.source"]
-        )
         with self._connect() as conn:
-            conn.executemany(
-                f"""
-                INSERT INTO dragon_tiger_daily({columns})
-                VALUES ({marks})
-                ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
-                    {updates},
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO dragon_tiger_daily(
+                        symbol, trade_date, reason, ts_code, name,
+                        close, pct_change, turnover_rate, amount,
+                        l_buy, l_sell, l_amount, net_amount,
+                        net_rate, amount_rate, float_values,
+                        source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s,
+                        %s, %s
+                    )
+                    ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, dragon_tiger_daily.ts_code),
+                        name=COALESCE(excluded.name, dragon_tiger_daily.name),
+                        close=COALESCE(excluded.close, dragon_tiger_daily.close),
+                        pct_change=COALESCE(excluded.pct_change, dragon_tiger_daily.pct_change),
+                        turnover_rate=COALESCE(excluded.turnover_rate, dragon_tiger_daily.turnover_rate),
+                        amount=COALESCE(excluded.amount, dragon_tiger_daily.amount),
+                        l_buy=COALESCE(excluded.l_buy, dragon_tiger_daily.l_buy),
+                        l_sell=COALESCE(excluded.l_sell, dragon_tiger_daily.l_sell),
+                        l_amount=COALESCE(excluded.l_amount, dragon_tiger_daily.l_amount),
+                        net_amount=COALESCE(excluded.net_amount, dragon_tiger_daily.net_amount),
+                        net_rate=COALESCE(excluded.net_rate, dragon_tiger_daily.net_rate),
+                        amount_rate=COALESCE(excluded.amount_rate, dragon_tiger_daily.amount_rate),
+                        float_values=COALESCE(excluded.float_values, dragon_tiger_daily.float_values),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def upsert_dragon_tiger_seats(
@@ -1416,40 +1469,35 @@ class KlineSQLiteStore:
             )
         if not payload:
             return 0
-        seat_columns = [
-            "trade_date",
-            "symbol",
-            "seat_name",
-            "side",
-            "reason",
-            "ts_code",
-            "stock_name",
-            *numeric,
-            "seat_count",
-            "source",
-            "synced_at",
-        ]
-        columns = ", ".join(seat_columns)
-        marks = ", ".join("?" for _ in seat_columns)
-        updates = ", ".join(
-            [
-                f"{field}=COALESCE(excluded.{field}, dragon_tiger_seat_daily.{field})"
-                for field in ["ts_code", "stock_name", *numeric]
-            ]
-            + ["seat_count=excluded.seat_count", "source=excluded.source"]
-        )
         with self._connect() as conn:
-            conn.executemany(
-                f"""
-                INSERT INTO dragon_tiger_seat_daily({columns})
-                VALUES ({marks})
-                ON CONFLICT(trade_date, symbol, seat_name, side, reason) DO UPDATE SET
-                    {updates},
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO dragon_tiger_seat_daily(
+                        trade_date, symbol, seat_name, side, reason,
+                        ts_code, stock_name,
+                        buy_amount, buy_rate, sell_amount, sell_rate, net_amount,
+                        seat_count, source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s
+                    )
+                    ON CONFLICT(trade_date, symbol, seat_name, side, reason) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, dragon_tiger_seat_daily.ts_code),
+                        stock_name=COALESCE(excluded.stock_name, dragon_tiger_seat_daily.stock_name),
+                        buy_amount=COALESCE(excluded.buy_amount, dragon_tiger_seat_daily.buy_amount),
+                        buy_rate=COALESCE(excluded.buy_rate, dragon_tiger_seat_daily.buy_rate),
+                        sell_amount=COALESCE(excluded.sell_amount, dragon_tiger_seat_daily.sell_amount),
+                        sell_rate=COALESCE(excluded.sell_rate, dragon_tiger_seat_daily.sell_rate),
+                        net_amount=COALESCE(excluded.net_amount, dragon_tiger_seat_daily.net_amount),
+                        seat_count=excluded.seat_count,
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def upsert_hot_money_seats(self, rows: list[dict[str, Any]], synced_at: str) -> int:
@@ -1474,25 +1522,25 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO hot_money_seat(
-                    seat_name, org_code, category, description, orgs_json,
-                    appear_count, last_trade_date, source, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(seat_name, org_code) DO UPDATE SET
-                    category=COALESCE(excluded.category, hot_money_seat.category),
-                    description=COALESCE(excluded.description, hot_money_seat.description),
-                    orgs_json=excluded.orgs_json,
-                    appear_count=CASE WHEN excluded.appear_count > 0
-                        THEN excluded.appear_count ELSE hot_money_seat.appear_count END,
-                    last_trade_date=COALESCE(excluded.last_trade_date, hot_money_seat.last_trade_date),
-                    source=excluded.source,
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO hot_money_seat(
+                        seat_name, org_code, category, description, orgs_json,
+                        appear_count, last_trade_date, source, synced_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(seat_name, org_code) DO UPDATE SET
+                        category=COALESCE(excluded.category, hot_money_seat.category),
+                        description=COALESCE(excluded.description, hot_money_seat.description),
+                        orgs_json=excluded.orgs_json,
+                        appear_count=CASE WHEN excluded.appear_count > 0
+                            THEN excluded.appear_count ELSE hot_money_seat.appear_count END,
+                        last_trade_date=COALESCE(excluded.last_trade_date, hot_money_seat.last_trade_date),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def upsert_hsgt_top10(self, rows: list[dict[str, Any]], synced_at: str) -> int:
@@ -1526,38 +1574,34 @@ class KlineSQLiteStore:
             )
         if not payload:
             return 0
-        hsgt_columns = [
-            "trade_date",
-            "symbol",
-            "market_type",
-            "ts_code",
-            "name",
-            "rank_no",
-            *numeric,
-            "source",
-            "synced_at",
-        ]
-        columns = ", ".join(hsgt_columns)
-        marks = ", ".join("?" for _ in hsgt_columns)
-        updates = ", ".join(
-            [
-                f"{field}=COALESCE(excluded.{field}, hsgt_top10_daily.{field})"
-                for field in ["ts_code", "name", "rank_no", *numeric]
-            ]
-            + ["source=excluded.source"]
-        )
         with self._connect() as conn:
-            conn.executemany(
-                f"""
-                INSERT INTO hsgt_top10_daily({columns})
-                VALUES ({marks})
-                ON CONFLICT(trade_date, symbol, market_type) DO UPDATE SET
-                    {updates},
-                    synced_at=excluded.synced_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO hsgt_top10_daily(
+                        trade_date, symbol, market_type, ts_code, name, rank_no,
+                        close, change, amount, net_amount, buy_amount, sell_amount,
+                        source, synced_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s
+                    )
+                    ON CONFLICT(trade_date, symbol, market_type) DO UPDATE SET
+                        ts_code=COALESCE(excluded.ts_code, hsgt_top10_daily.ts_code),
+                        name=COALESCE(excluded.name, hsgt_top10_daily.name),
+                        rank_no=COALESCE(excluded.rank_no, hsgt_top10_daily.rank_no),
+                        close=COALESCE(excluded.close, hsgt_top10_daily.close),
+                        change=COALESCE(excluded.change, hsgt_top10_daily.change),
+                        amount=COALESCE(excluded.amount, hsgt_top10_daily.amount),
+                        net_amount=COALESCE(excluded.net_amount, hsgt_top10_daily.net_amount),
+                        buy_amount=COALESCE(excluded.buy_amount, hsgt_top10_daily.buy_amount),
+                        sell_amount=COALESCE(excluded.sell_amount, hsgt_top10_daily.sell_amount),
+                        source=excluded.source,
+                        synced_at=excluded.synced_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def get_limit_board_daily(
@@ -1569,17 +1613,18 @@ class KlineSQLiteStore:
         limit: int = 300,
     ) -> list[dict[str, Any]]:
         query_limit = max(1, min(int(limit), 3000))
-        sql = "SELECT * FROM limit_board_daily WHERE trade_date = ?"
+        query: LiteralString = "SELECT * FROM limit_board_daily WHERE trade_date = %s"
         params: list[Any] = [trade_date]
         if board:
-            sql += " AND limit_flag = ?"
+            query += " AND limit_flag = %s"
             params.append(board)
         if min_limit_times is not None:
-            sql += " AND limit_times >= ?"
+            query += " AND limit_times >= %s"
             params.append(int(min_limit_times))
-        sql += f" ORDER BY COALESCE(fd_amount, 0) DESC LIMIT {query_limit}"
+        query += " ORDER BY COALESCE(fd_amount, 0) DESC LIMIT %s"
+        params.append(query_limit)
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_limit_ladder(self, trade_date: str) -> list[dict[str, Any]]:
@@ -1589,7 +1634,7 @@ class KlineSQLiteStore:
                 SELECT trade_date, ladder_level, stock_count, symbols_json,
                        fd_amount_sum, amount_sum, avg_open_times,
                        prev_level_count, promotion_ratio, source, synced_at
-                FROM limit_ladder_daily WHERE trade_date = ?
+                FROM limit_ladder_daily WHERE trade_date = %s
                 ORDER BY ladder_level DESC
                 """,
                 (trade_date,),
@@ -1620,14 +1665,14 @@ class KlineSQLiteStore:
     def get_dragon_tiger(
         self, trade_date: str, symbol: str | None = None
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM dragon_tiger_daily WHERE trade_date = ?"
+        query: LiteralString = "SELECT * FROM dragon_tiger_daily WHERE trade_date = %s"
         params: list[Any] = [trade_date]
         if symbol:
-            sql += " AND symbol = ?"
+            query += " AND symbol = %s"
             params.append(symbol)
-        sql += " ORDER BY COALESCE(net_amount, 0) DESC"
+        query += " ORDER BY COALESCE(net_amount, 0) DESC"
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_dragon_tiger_seats(
@@ -1638,29 +1683,33 @@ class KlineSQLiteStore:
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         query_limit = max(1, min(int(limit), 3000))
-        sql = "SELECT * FROM dragon_tiger_seat_daily WHERE trade_date = ?"
+        query: LiteralString = (
+            "SELECT * FROM dragon_tiger_seat_daily WHERE trade_date = %s"
+        )
         params: list[Any] = [trade_date]
         if symbol:
-            sql += " AND symbol = ?"
+            query += " AND symbol = %s"
             params.append(symbol)
-        sql += f" ORDER BY symbol ASC, COALESCE(net_amount, 0) DESC LIMIT {query_limit}"
+        query += " ORDER BY symbol ASC, COALESCE(net_amount, 0) DESC LIMIT %s"
+        params.append(query_limit)
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_hot_money_seats(
         self, keyword: str | None = None, limit: int = 200
     ) -> list[dict[str, Any]]:
         query_limit = max(1, min(int(limit), 1000))
-        sql = "SELECT * FROM hot_money_seat"
+        query: LiteralString = "SELECT * FROM hot_money_seat"
         params: list[Any] = []
         if keyword:
-            sql += " WHERE seat_name LIKE ? OR description LIKE ?"
+            query += " WHERE seat_name ILIKE %s OR description ILIKE %s"
             like = f"%{keyword}%"
             params.extend([like, like])
-        sql += f" ORDER BY appear_count DESC, seat_name ASC LIMIT {query_limit}"
+        query += " ORDER BY appear_count DESC, seat_name ASC LIMIT %s"
+        params.append(query_limit)
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(query, params).fetchall()
         items = []
         for row in rows:
             try:
@@ -1676,7 +1725,7 @@ class KlineSQLiteStore:
     def get_hsgt_top10(self, trade_date: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM hsgt_top10_daily WHERE trade_date = ? "
+                "SELECT * FROM hsgt_top10_daily WHERE trade_date = %s "
                 "ORDER BY market_type ASC, COALESCE(rank_no, 0) ASC",
                 (trade_date,),
             ).fetchall()
@@ -1706,7 +1755,7 @@ class KlineSQLiteStore:
                 FROM kline_daily k
                 LEFT JOIN kline_daily_extras e
                     ON e.symbol = k.symbol AND e.trade_date = k.trade_date
-                WHERE k.trade_date = ?
+                WHERE k.trade_date = %s
                 """,
                 (trade_date,),
             ).fetchall()
@@ -1723,7 +1772,7 @@ class KlineSQLiteStore:
         """严格早于 ``trade_date`` 的最近一个已有涨停板数据的交易日。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT MAX(trade_date) AS d FROM limit_board_daily WHERE trade_date < ?",
+                "SELECT MAX(trade_date) AS d FROM limit_board_daily WHERE trade_date < %s",
                 (trade_date,),
             ).fetchone()
         return str(row["d"]) if row and row["d"] else ""
@@ -1751,7 +1800,7 @@ class KlineSQLiteStore:
                     COUNT(up_stat) AS up_stat_rows,
                     COUNT(theme) AS theme_rows,
                     MAX(synced_at) AS synced_at
-                FROM limit_board_daily WHERE trade_date = ?
+                FROM limit_board_daily WHERE trade_date = %s
                 """,
                 (trade_date,),
             ).fetchone()
@@ -1763,24 +1812,29 @@ class KlineSQLiteStore:
                     COUNT(open_times) AS open_times_rows,
                     COUNT(limit_times) AS limit_times_rows,
                     COUNT(fd_amount) AS fd_amount_rows
-                FROM limit_board_daily WHERE trade_date = ? AND limit_flag = 'U'
+                FROM limit_board_daily WHERE trade_date = %s AND limit_flag = 'U'
                 """,
                 (trade_date,),
             ).fetchone()
-        total = int(row["total"] or 0)
-        up_total = int(up_row["total"] or 0)
+        total = int(row["total"] or 0) if row is not None else 0
+        up_total = int(up_row["total"] or 0) if up_row is not None else 0
 
         def _ratio(key: str, base: int) -> float | None:
-            if not base:
+            if not base or row is None:
                 return None
             return round(int(row[key] or 0) / base, 4)
+
+        def _up_ratio(key: str) -> float | None:
+            if not up_total or up_row is None:
+                return None
+            return round(int(up_row[key] or 0) / up_total, 4)
 
         return {
             "trade_date": trade_date,
             "total_rows": total,
-            "up_count": int(row["up_count"] or 0),
-            "down_count": int(row["down_count"] or 0),
-            "broken_count": int(row["broken_count"] or 0),
+            "up_count": int(row["up_count"] or 0) if row is not None else 0,
+            "down_count": int(row["down_count"] or 0) if row is not None else 0,
+            "broken_count": int(row["broken_count"] or 0) if row is not None else 0,
             "non_null_ratio": {
                 "first_time": _ratio("first_time_rows", total),
                 "last_time": _ratio("last_time_rows", total),
@@ -1791,34 +1845,18 @@ class KlineSQLiteStore:
                 "theme": _ratio("theme_rows", total),
             },
             "up_non_null_ratio": {
-                "first_time": (
-                    round(int(up_row["first_time_rows"] or 0) / up_total, 4)
-                    if up_total
-                    else None
-                ),
-                "open_times": (
-                    round(int(up_row["open_times_rows"] or 0) / up_total, 4)
-                    if up_total
-                    else None
-                ),
-                "limit_times": (
-                    round(int(up_row["limit_times_rows"] or 0) / up_total, 4)
-                    if up_total
-                    else None
-                ),
-                "fd_amount": (
-                    round(int(up_row["fd_amount_rows"] or 0) / up_total, 4)
-                    if up_total
-                    else None
-                ),
+                "first_time": _up_ratio("first_time_rows"),
+                "open_times": _up_ratio("open_times_rows"),
+                "limit_times": _up_ratio("limit_times_rows"),
+                "fd_amount": _up_ratio("fd_amount_rows"),
             },
-            "synced_at": row["synced_at"] or "",
+            "synced_at": (row["synced_at"] or "") if row is not None else "",
         }
 
     # ── 数据统计 ─────────────────────────────────────────────
 
     def get_stats(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with self._ro_connect() as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -1829,16 +1867,15 @@ class KlineSQLiteStore:
                 FROM kline_daily
                 """
             ).fetchone()
-        db_size_bytes = 0
-        try:
-            db_size_bytes = os.path.getsize(str(self.db_path))
-        except OSError:
-            pass
+            size_row = conn.execute(
+                "SELECT COALESCE(pg_total_relation_size(to_regclass('kline_daily')), 0) AS size_bytes"
+            ).fetchone()
+        db_size_bytes = int(size_row["size_bytes"] or 0) if size_row is not None else 0
         return {
-            "symbol_count": int(row["symbol_count"] or 0),
-            "row_count": int(row["row_count"] or 0),
-            "min_date": row["min_date"] or "",
-            "max_date": row["max_date"] or "",
+            "symbol_count": int(row["symbol_count"] or 0) if row is not None else 0,
+            "row_count": int(row["row_count"] or 0) if row is not None else 0,
+            "min_date": (row["min_date"] or "") if row is not None else "",
+            "max_date": (row["max_date"] or "") if row is not None else "",
             "db_size_bytes": db_size_bytes,
             "db_size_mb": round(db_size_bytes / (1024 * 1024), 2),
         }
@@ -1847,7 +1884,7 @@ class KlineSQLiteStore:
         """从 kline_daily 提取所有不重复的交易日（升序）。"""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT trade_date FROM kline_daily ORDER BY trade_date ASC LIMIT ?",
+                "SELECT DISTINCT trade_date FROM kline_daily ORDER BY trade_date ASC LIMIT %s",
                 (limit,),
             ).fetchall()
         return [r["trade_date"] for r in rows]
@@ -1877,14 +1914,14 @@ class KlineSQLiteStore:
                 """
                 WITH latest AS (
                     SELECT symbol, trade_date, open, high, low, close, volume, amount
-                    FROM kline_daily WHERE trade_date = ?
+                    FROM kline_daily WHERE trade_date = %s
                 ),
                 prev AS (
                     SELECT k.symbol, k.close AS prev_close
                     FROM kline_daily k
                     INNER JOIN (
                         SELECT symbol, MAX(trade_date) AS td
-                        FROM kline_daily WHERE trade_date < ?
+                        FROM kline_daily WHERE trade_date < %s
                         GROUP BY symbol
                     ) p ON k.symbol = p.symbol AND k.trade_date = p.td
                 )
@@ -1923,17 +1960,17 @@ class KlineSQLiteStore:
         if not payload:
             return 0
         with self._connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO symbol_names(symbol, name, updated_at)
-                VALUES(?, ?, ?)
-                ON CONFLICT(symbol) DO UPDATE SET
-                    name = excluded.name,
-                    updated_at = excluded.updated_at
-                """,
-                payload,
-            )
-            conn.commit()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO symbol_names(symbol, name, updated_at)
+                    VALUES(%s, %s, %s)
+                    ON CONFLICT(symbol) DO UPDATE SET
+                        name = excluded.name,
+                        updated_at = excluded.updated_at
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def load_symbol_names(self) -> dict[str, str]:
@@ -1947,10 +1984,9 @@ class KlineSQLiteStore:
         if not trade_dates:
             return set()
         with self._connect() as conn:
-            placeholders = ",".join("?" for _ in trade_dates)
             rows = conn.execute(
-                f"SELECT symbol, trade_date FROM kline_daily WHERE trade_date IN ({placeholders})",
-                trade_dates,
+                "SELECT symbol, trade_date FROM kline_daily WHERE trade_date = ANY(%s)",
+                (list(trade_dates),),
             ).fetchall()
         return {(r["symbol"], r["trade_date"]) for r in rows}
 
@@ -1959,13 +1995,12 @@ class KlineSQLiteStore:
     def save_check_report(self, report: dict[str, Any]) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO kline_check_reports(check_time, report_json) VALUES (?, ?)",
+                "INSERT INTO kline_check_reports(check_time, report_json) VALUES (%s, %s)",
                 (report.get("check_time", ""), json.dumps(report, ensure_ascii=False)),
             )
             conn.execute(
                 "DELETE FROM kline_check_reports WHERE id NOT IN (SELECT id FROM kline_check_reports ORDER BY id DESC LIMIT 50)"
             )
-            conn.commit()
 
     def get_latest_check_report(self) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -1978,3 +2013,6 @@ class KlineSQLiteStore:
             return json.loads(row["report_json"])
         except (json.JSONDecodeError, TypeError):
             return None
+
+
+KlineStore = KlineSQLiteStore

@@ -76,8 +76,8 @@ class FakeMarketDataClient:
         )
 
 
-def test_kline_cache_service_sync_trade_date(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_kline_cache_service_sync_trade_date(pg_dsn):
+    store = KlineSQLiteStore(pg_dsn)
     service = KlineCacheService(
         provider=FakeProvider(),
         store=store,
@@ -107,8 +107,8 @@ def test_kline_cache_service_sync_trade_date(tmp_path):
     assert detail["task"]["task_id"] == task_id
 
 
-def test_kline_cache_service_marks_interrupted_tasks_failed(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_kline_cache_service_marks_interrupted_tasks_failed(pg_dsn):
+    store = KlineSQLiteStore(pg_dsn)
     service = KlineCacheService(
         provider=FakeProvider(),
         store=store,

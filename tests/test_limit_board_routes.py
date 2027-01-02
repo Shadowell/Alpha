@@ -1,13 +1,12 @@
 """打板数据底座只读 API 契约测试（issue #22）。
 
-用假 Tushare 客户端 + 真 SQLite 存储验证五个端点的形状、参数校验、
+用假 Tushare 客户端 + 真 PostgreSQL 存储验证五个端点的形状、参数校验、
 空数据（返回空 items 而非 500）与错误脱敏。
 """
 
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -199,8 +198,8 @@ class FakeClient:
         return out
 
 
-def _build(tmp_path: Path, client: FakeClient):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def _build(pg_dsn: str, client: FakeClient):
+    store = KlineSQLiteStore(pg_dsn)
     service = LimitBoardService(store=store, market_data_client=client)
     app = FastAPI()
     app.include_router(limit_board.router, prefix="/api")
@@ -215,8 +214,8 @@ def _sync(service: LimitBoardService) -> dict:
 # ── 能力矩阵 ─────────────────────────────────────────────
 
 
-def test_capabilities_endpoint_returns_matrix(tmp_path):
-    api_client, _service, _store = _build(tmp_path, FakeClient())
+def test_capabilities_endpoint_returns_matrix(pg_dsn):
+    api_client, _service, _store = _build(pg_dsn, FakeClient())
     with api_client as api:
         cached = api.get("/api/data/tushare-capabilities")
         assert cached.status_code == 200
@@ -238,14 +237,14 @@ def test_capabilities_endpoint_returns_matrix(tmp_path):
         assert "token" not in refreshed.text.lower()
 
 
-def test_capabilities_endpoint_degrades_on_probe_failure(tmp_path):
+def test_capabilities_endpoint_degrades_on_probe_failure(pg_dsn):
     class Broken:
         is_ready = True
 
         async def probe_limit_capabilities(self, trade_date, apis=None):
             raise RuntimeError("内部报文不应外泄 secret-text")
 
-    with _client(tmp_path, Broken()) as api:
+    with _client(pg_dsn, Broken()) as api:
         response = api.get("/api/data/tushare-capabilities?refresh=true")
 
     assert response.status_code == 503
@@ -256,9 +255,9 @@ def test_capabilities_endpoint_degrades_on_probe_failure(tmp_path):
 # ── 状态 ────────────────────────────────────────────────
 
 
-def test_status_endpoint_lists_datasets_and_coverage(tmp_path):
+def test_status_endpoint_lists_datasets_and_coverage(pg_dsn):
     client = FakeClient()
-    api_client, service, _store = _build(tmp_path, client)
+    api_client, service, _store = _build(pg_dsn, client)
     _sync(service)
     with api_client as api:
         response = api.get("/api/data/limit-board/status")
@@ -283,9 +282,9 @@ def test_status_endpoint_lists_datasets_and_coverage(tmp_path):
 # ── 涨停板 + 天梯 ───────────────────────────────────────
 
 
-def test_limit_board_by_date_returns_items_and_ladder(tmp_path):
+def test_limit_board_by_date_returns_items_and_ladder(pg_dsn):
     client = FakeClient()
-    api_client, service, _store = _build(tmp_path, client)
+    api_client, service, _store = _build(pg_dsn, client)
     _sync(service)
     with api_client as api:
         compact = api.get(f"/api/data/limit-board/{TRADE_DATE.replace('-', '')}")
@@ -308,8 +307,8 @@ def test_limit_board_by_date_returns_items_and_ladder(tmp_path):
     assert filtered.json()["count"] == 1
 
 
-def test_limit_board_empty_date_returns_empty_items(tmp_path):
-    with _client(tmp_path, FakeClient()) as api:
+def test_limit_board_empty_date_returns_empty_items(pg_dsn):
+    with _client(pg_dsn, FakeClient()) as api:
         response = api.get("/api/data/limit-board/2020-01-01")
 
     assert response.status_code == 200
@@ -320,8 +319,8 @@ def test_limit_board_empty_date_returns_empty_items(tmp_path):
     assert body["coverage"]["non_null_ratio"]["fd_amount"] is None
 
 
-def test_limit_board_invalid_params_return_400(tmp_path):
-    with _client(tmp_path, FakeClient()) as api:
+def test_limit_board_invalid_params_return_400(pg_dsn):
+    with _client(pg_dsn, FakeClient()) as api:
         bad_date = api.get("/api/data/limit-board/not-a-date")
         bad_month = api.get("/api/data/limit-board/2026-13-45")
         bad_board = api.get(f"/api/data/limit-board/{TRADE_DATE}?board=X")
@@ -337,9 +336,9 @@ def test_limit_board_invalid_params_return_400(tmp_path):
 # ── 龙虎榜 / 游资 ───────────────────────────────────────
 
 
-def test_dragon_tiger_by_date_returns_seats(tmp_path):
+def test_dragon_tiger_by_date_returns_seats(pg_dsn):
     client = FakeClient()
-    api_client, service, _store = _build(tmp_path, client)
+    api_client, service, _store = _build(pg_dsn, client)
     _sync(service)
     with api_client as api:
         response = api.get(f"/api/data/dragon-tiger/{TRADE_DATE}")
@@ -360,9 +359,9 @@ def test_dragon_tiger_by_date_returns_seats(tmp_path):
     assert bad_symbol.status_code == 400
 
 
-def test_hot_money_seats_endpoint(tmp_path):
+def test_hot_money_seats_endpoint(pg_dsn):
     client = FakeClient()
-    api_client, service, _store = _build(tmp_path, client)
+    api_client, service, _store = _build(pg_dsn, client)
     _sync(service)
     with api_client as api:
         response = api.get("/api/data/hot-money/seats")
@@ -376,9 +375,9 @@ def test_hot_money_seats_endpoint(tmp_path):
     assert empty.json()["items"] == []
 
 
-def test_queries_degrade_to_500_without_leaking(tmp_path, monkeypatch):
+def test_queries_degrade_to_500_without_leaking(pg_dsn, monkeypatch):
     client = FakeClient()
-    api_client, service, _store = _build(tmp_path, client)
+    api_client, service, _store = _build(pg_dsn, client)
     _sync(service)
 
     def boom(*args, **kwargs):
@@ -393,6 +392,6 @@ def test_queries_degrade_to_500_without_leaking(tmp_path, monkeypatch):
     assert response.json()["detail"] == "涨停板数据暂时不可用"
 
 
-def _client(tmp_path: Path, client):
+def _client(pg_dsn: str, client):
     """按测试习惯构造只挂载打板路由的 TestClient 上下文。"""
-    return _build(tmp_path, client)[0]
+    return _build(pg_dsn, client)[0]

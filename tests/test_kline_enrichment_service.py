@@ -115,8 +115,8 @@ class DummyProvider:
     pass
 
 
-def _service(tmp_path, client):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def _service(pg_dsn, client):
+    store = KlineSQLiteStore(pg_dsn)
     return KlineCacheService(
         provider=DummyProvider(),
         store=store,
@@ -130,8 +130,8 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_sync_enrichment_writes_datasets_and_isolates_failure(tmp_path):
-    service, store = _service(tmp_path, FakeEnrichmentClient(fail_moneyflow=True))
+def test_sync_enrichment_writes_datasets_and_isolates_failure(pg_dsn):
+    service, store = _service(pg_dsn, FakeEnrichmentClient(fail_moneyflow=True))
 
     result = _run(service.sync_enrichment(TRADE_DATE))
 
@@ -150,8 +150,8 @@ def test_sync_enrichment_writes_datasets_and_isolates_failure(tmp_path):
     assert store.get_market_capital_flow()[0]["north_money"] == 3000000.0
 
 
-def test_sync_buy_pool_minutes_uses_quote_fallback(tmp_path):
-    service, store = _service(tmp_path, FakeEnrichmentClient())
+def test_sync_buy_pool_minutes_uses_quote_fallback(pg_dsn):
+    service, store = _service(pg_dsn, FakeEnrichmentClient())
 
     result = _run(
         service.sync_buy_pool_minutes(["600000", "000001"], force=True)
@@ -165,8 +165,8 @@ def test_sync_buy_pool_minutes_uses_quote_fallback(tmp_path):
     assert bars_000001[0]["close"] == 20.2
 
 
-def test_sync_buy_pool_minutes_skips_off_hours(tmp_path, monkeypatch):
-    service, store = _service(tmp_path, FakeEnrichmentClient())
+def test_sync_buy_pool_minutes_skips_off_hours(pg_dsn, monkeypatch):
+    service, store = _service(pg_dsn, FakeEnrichmentClient())
     monkeypatch.setattr(
         KlineCacheService, "_is_trading_session", staticmethod(lambda now=None: False)
     )
@@ -191,8 +191,8 @@ def test_date_settled_accepts_compact_dates():
     assert KlineCacheService._date_settled("20261022", now) is False
 
 
-def test_sync_enrichment_accepts_compact_trade_date(tmp_path):
-    service, store = _service(tmp_path, FakeEnrichmentClient())
+def test_sync_enrichment_accepts_compact_trade_date(pg_dsn):
+    service, store = _service(pg_dsn, FakeEnrichmentClient())
 
     result = _run(service.sync_enrichment(TRADE_DATE.replace("-", "")))
 

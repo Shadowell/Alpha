@@ -455,8 +455,8 @@ def test_build_ladder_aggregates_levels_and_promotion():
 # ── 落库唯一键与重复同步幂等 ──────────────────────────────
 
 
-def test_store_upsert_is_idempotent_and_preserves_existing_values(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_store_upsert_is_idempotent_and_preserves_existing_values(pg_dsn):
+    store = KlineSQLiteStore(pg_dsn)
     rows = normalize_rows("limit_list_d", _limit_list_frame())
 
     assert store.upsert_limit_board_daily(rows, "2026-10-21T16:00:00") == 2
@@ -501,8 +501,8 @@ def test_store_upsert_is_idempotent_and_preserves_existing_values(tmp_path):
     )
 
 
-def test_store_latest_and_previous_board_dates(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_store_latest_and_previous_board_dates(pg_dsn):
+    store = KlineSQLiteStore(pg_dsn)
     assert store.latest_board_trade_date() == ""
     assert store.previous_board_trade_date(TRADE_DATE) == ""
 
@@ -528,8 +528,8 @@ def test_store_latest_and_previous_board_dates(tmp_path):
     assert store.previous_board_trade_date("2026-10-20") == ""
 
 
-def test_store_coverage_reports_up_row_ratios(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_store_coverage_reports_up_row_ratios(pg_dsn):
+    store = KlineSQLiteStore(pg_dsn)
     store.upsert_limit_board_daily(
         normalize_rows("limit_list_d", _limit_list_frame()), "2026-10-21T16:00:00"
     )

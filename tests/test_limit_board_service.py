@@ -240,8 +240,8 @@ class FakeLimitClient:
         return out
 
 
-def _service(tmp_path, client) -> tuple[LimitBoardService, KlineSQLiteStore]:
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def _service(pg_dsn, client) -> tuple[LimitBoardService, KlineSQLiteStore]:
+    store = KlineSQLiteStore(pg_dsn)
     service = LimitBoardService(store=store, market_data_client=client)
     return service, store
 
@@ -253,9 +253,9 @@ def _by_dataset(result: dict) -> dict[str, dict]:
 # ── 能力矩阵 ─────────────────────────────────────────────
 
 
-def test_probe_capabilities_reports_matrix_without_secrets(tmp_path):
+def test_probe_capabilities_reports_matrix_without_secrets(pg_dsn):
     client = FakeLimitClient(denied={"limit_step", "hm_detail"}, errors={"hsgt_top10"})
-    service, _ = _service(tmp_path, client)
+    service, _ = _service(pg_dsn, client)
 
     matrix = _run(service.probe_capabilities(trade_date=TRADE_DATE, force=True))
 
@@ -273,9 +273,9 @@ def test_probe_capabilities_reports_matrix_without_secrets(tmp_path):
     )
 
 
-def test_probe_capabilities_without_tushare_marks_not_configured(tmp_path):
+def test_probe_capabilities_without_tushare_marks_not_configured(pg_dsn):
     client = FakeLimitClient(is_ready=False)
-    service, _ = _service(tmp_path, client)
+    service, _ = _service(pg_dsn, client)
 
     matrix = _run(service.probe_capabilities(trade_date=TRADE_DATE))
 
@@ -286,9 +286,9 @@ def test_probe_capabilities_without_tushare_marks_not_configured(tmp_path):
     assert client.calls == []
 
 
-def test_probe_capabilities_is_cached_until_force_refresh(tmp_path):
+def test_probe_capabilities_is_cached_until_force_refresh(pg_dsn):
     client = FakeLimitClient()
-    service, _ = _service(tmp_path, client)
+    service, _ = _service(pg_dsn, client)
 
     _run(service.probe_capabilities(trade_date=TRADE_DATE, force=True))
     first_calls = len(client.calls)
@@ -301,8 +301,8 @@ def test_probe_capabilities_is_cached_until_force_refresh(tmp_path):
 # ── 同步主流程 ───────────────────────────────────────────
 
 
-def test_sync_writes_all_datasets_and_terminal_states(tmp_path):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_sync_writes_all_datasets_and_terminal_states(pg_dsn):
+    service, store = _service(pg_dsn, FakeLimitClient())
 
     result = _run(service.sync_trade_date(TRADE_DATE))
     states = _by_dataset(result)
@@ -351,8 +351,8 @@ def test_sync_writes_all_datasets_and_terminal_states(tmp_path):
     )
 
 
-def test_sync_is_idempotent_on_repeat(tmp_path):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_sync_is_idempotent_on_repeat(pg_dsn):
+    service, store = _service(pg_dsn, FakeLimitClient())
 
     _run(service.sync_trade_date(TRADE_DATE))
     again = _run(service.sync_trade_date(TRADE_DATE))
@@ -363,8 +363,8 @@ def test_sync_is_idempotent_on_repeat(tmp_path):
     assert len(store.get_limit_ladder(TRADE_DATE)) == 2
 
 
-def test_backfill_history_and_ladder_promotion(tmp_path):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_backfill_history_and_ladder_promotion(pg_dsn):
+    service, store = _service(pg_dsn, FakeLimitClient())
 
     _run(service.sync_trade_date(YESTERDAY))
     _run(service.sync_trade_date(TRADE_DATE))
@@ -384,9 +384,9 @@ def test_backfill_history_and_ladder_promotion(tmp_path):
     assert ladder[1]["promotion_ratio"] is None
 
 
-def test_single_dataset_exception_is_isolated(tmp_path):
+def test_single_dataset_exception_is_isolated(pg_dsn):
     client = FakeLimitClient(raise_on={"top_list"})
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
 
     result = _run(service.sync_trade_date(TRADE_DATE))
     states = _by_dataset(result)
@@ -400,9 +400,9 @@ def test_single_dataset_exception_is_isolated(tmp_path):
     assert len(store.get_limit_board_daily(TRADE_DATE)) == 2
 
 
-def test_denied_limit_board_degrades_to_self_calc(tmp_path):
+def test_denied_limit_board_degrades_to_self_calc(pg_dsn):
     client = FakeLimitClient(denied={"limit_list_d"})
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
     store.upsert_symbol_klines(
         "000001",
         [
@@ -447,13 +447,13 @@ def test_denied_limit_board_degrades_to_self_calc(tmp_path):
     assert ladder[0]["source"] == "aggregate.self_calc"
 
 
-def test_empty_response_is_success_without_rows(tmp_path):
+def test_empty_response_is_success_without_rows(pg_dsn):
     client = FakeLimitClient(
         responses={
             "limit_list_d": [LimitApiResult(pd.DataFrame(), "empty", "empty_response")]
         }
     )
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
 
     result = _run(service.sync_trade_date(TRADE_DATE))
 
@@ -461,7 +461,7 @@ def test_empty_response_is_success_without_rows(tmp_path):
     assert store.get_limit_board_daily(TRADE_DATE) == []
 
 
-def test_error_is_retried_with_backoff_then_degrades(tmp_path, monkeypatch):
+def test_error_is_retried_with_backoff_then_degrades(pg_dsn, monkeypatch):
     client = FakeLimitClient(
         responses={
             "limit_list_d": [
@@ -470,7 +470,7 @@ def test_error_is_retried_with_backoff_then_degrades(tmp_path, monkeypatch):
             ]
         }
     )
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
@@ -486,9 +486,9 @@ def test_error_is_retried_with_backoff_then_degrades(tmp_path, monkeypatch):
     assert len(store.get_limit_board_daily(TRADE_DATE)) == 2
 
 
-def test_denied_api_is_not_recalled_when_matrix_is_fresh(tmp_path):
+def test_denied_api_is_not_recalled_when_matrix_is_fresh(pg_dsn):
     client = FakeLimitClient(denied={"top_list"})
-    service, _ = _service(tmp_path, client)
+    service, _ = _service(pg_dsn, client)
     _run(service.probe_capabilities(trade_date=TRADE_DATE, force=True))
     client.calls.clear()
 
@@ -498,8 +498,8 @@ def test_denied_api_is_not_recalled_when_matrix_is_fresh(tmp_path):
     assert [api for api, _ in client.calls] == []  # 已知无权限：短路，不打必然失败请求
 
 
-def test_intraday_sync_is_refused(tmp_path, monkeypatch):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_intraday_sync_is_refused(pg_dsn, monkeypatch):
+    service, store = _service(pg_dsn, FakeLimitClient())
     today = dt.date.today().isoformat()
     monkeypatch.setattr(
         LimitBoardService,
@@ -514,8 +514,8 @@ def test_intraday_sync_is_refused(tmp_path, monkeypatch):
     assert store.get_limit_board_daily(today) == []
 
 
-def test_force_allows_explicit_backfill_of_unsettled_date(tmp_path, monkeypatch):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_force_allows_explicit_backfill_of_unsettled_date(pg_dsn, monkeypatch):
+    service, store = _service(pg_dsn, FakeLimitClient())
     today = dt.date.today().isoformat()
     monkeypatch.setattr(
         LimitBoardService,
@@ -529,7 +529,7 @@ def test_force_allows_explicit_backfill_of_unsettled_date(tmp_path, monkeypatch)
     assert len(store.get_limit_board_daily(today)) == 2
 
 
-def test_seat_dataset_falls_back_to_hm_detail(tmp_path):
+def test_seat_dataset_falls_back_to_hm_detail(pg_dsn):
     client = FakeLimitClient(
         denied={"top_inst"},
         responses={
@@ -554,7 +554,7 @@ def test_seat_dataset_falls_back_to_hm_detail(tmp_path):
             ]
         },
     )
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
 
     result = _run(
         service.sync_trade_date(TRADE_DATE, datasets=[DATASET_DRAGON_TIGER_SEAT])
@@ -570,9 +570,9 @@ def test_seat_dataset_falls_back_to_hm_detail(tmp_path):
     assert seats[0]["reason"] == ""  # 缺失上榜原因归一为空串，保证主键可写
 
 
-def test_hot_money_proxy_from_seats_when_hm_list_denied(tmp_path):
+def test_hot_money_proxy_from_seats_when_hm_list_denied(pg_dsn):
     client = FakeLimitClient(denied={"hm_list"})
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
 
     _run(
         service.sync_trade_date(
@@ -586,7 +586,7 @@ def test_hot_money_proxy_from_seats_when_hm_list_denied(tmp_path):
     assert seats[0]["appear_count"] >= 1
 
 
-def test_ladder_uses_limit_step_when_permitted(tmp_path):
+def test_ladder_uses_limit_step_when_permitted(pg_dsn):
     client = FakeLimitClient(
         responses={
             "limit_step": [
@@ -614,7 +614,7 @@ def test_ladder_uses_limit_step_when_permitted(tmp_path):
         }
     )
     client.denied.discard("limit_step")
-    service, store = _service(tmp_path, client)
+    service, store = _service(pg_dsn, client)
 
     result = _run(service.sync_trade_date(TRADE_DATE, datasets=[DATASET_LIMIT_LADDER]))
 
@@ -627,8 +627,8 @@ def test_ladder_uses_limit_step_when_permitted(tmp_path):
     assert ladder[0]["source"] == "limit_step"
 
 
-def test_sync_disabled_returns_explanation(tmp_path):
-    service, _ = _service(tmp_path, FakeLimitClient())
+def test_sync_disabled_returns_explanation(pg_dsn):
+    service, _ = _service(pg_dsn, FakeLimitClient())
     service._enabled = False
 
     result = _run(service.sync_trade_date(TRADE_DATE))
@@ -637,9 +637,9 @@ def test_sync_disabled_returns_explanation(tmp_path):
     assert result["datasets"] == []
 
 
-def test_status_payload_exposes_matrix_states_and_coverage(tmp_path):
+def test_status_payload_exposes_matrix_states_and_coverage(pg_dsn):
     client = FakeLimitClient(denied={"limit_step", "hm_detail"})
-    service, _ = _service(tmp_path, client)
+    service, _ = _service(pg_dsn, client)
     _run(service.probe_capabilities(trade_date=TRADE_DATE, force=True))
     _run(service.sync_trade_date(TRADE_DATE))
 
@@ -669,8 +669,8 @@ class DummyProvider:
     pass
 
 
-def _cache_service(tmp_path, client, limit_service):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def _cache_service(pg_dsn, client, limit_service):
+    store = KlineSQLiteStore(pg_dsn)
     return KlineCacheService(
         provider=DummyProvider(),
         store=store,
@@ -679,7 +679,7 @@ def _cache_service(tmp_path, client, limit_service):
     ), store
 
 
-def test_kline_cache_runs_limit_board_after_enrichment(tmp_path):
+def test_kline_cache_runs_limit_board_after_enrichment(pg_dsn):
     class EnrichClient(FakeLimitClient):
         async def fetch_daily_basic_by_trade_date(self, trade_date):
             return pd.DataFrame(
@@ -710,8 +710,8 @@ def test_kline_cache_runs_limit_board_after_enrichment(tmp_path):
             )
 
     client = EnrichClient()
-    limit_service, _store = _service(tmp_path, client)
-    cache, store = _cache_service(tmp_path, client, limit_service)
+    limit_service, _store = _service(pg_dsn, client)
+    cache, store = _cache_service(pg_dsn, client, limit_service)
 
     enrichment = _run(cache.sync_enrichment(TRADE_DATE))
     _run(cache._run_enrichment_safely(TRADE_DATE, "auto"))
@@ -721,7 +721,7 @@ def test_kline_cache_runs_limit_board_after_enrichment(tmp_path):
     assert store.get_enrichment_overview()
 
 
-def test_limit_board_failure_does_not_break_kline_enrichment(tmp_path):
+def test_limit_board_failure_does_not_break_kline_enrichment(pg_dsn):
     class BoomService:
         async def sync_trade_date(self, trade_date, **kwargs):
             raise RuntimeError("should not break kline sync")
@@ -755,7 +755,7 @@ def test_limit_board_failure_does_not_break_kline_enrichment(tmp_path):
                 [{"ts_code": "000001.SH", "trade_date": trade_date, "close": 3900.0}]
             )
 
-    cache, _store = _cache_service(tmp_path, EnrichClient(), BoomService())
+    cache, _store = _cache_service(pg_dsn, EnrichClient(), BoomService())
 
     # 主 K 线增强同步必须照常完成，打板异常被吞掉
     result = _run(cache.sync_enrichment(TRADE_DATE))
@@ -763,9 +763,9 @@ def test_limit_board_failure_does_not_break_kline_enrichment(tmp_path):
     assert result["success"] is True
 
 
-def test_pending_retry_skips_terminal_limit_board_states(tmp_path):
+def test_pending_retry_skips_terminal_limit_board_states(pg_dsn):
     service, store = _service(
-        tmp_path, FakeLimitClient(denied={"limit_step", "hm_detail"})
+        pg_dsn, FakeLimitClient(denied={"limit_step", "hm_detail"})
     )
     _run(service.probe_capabilities(trade_date=TRADE_DATE, force=True))
     _run(service.sync_trade_date(TRADE_DATE))
@@ -787,9 +787,9 @@ def test_pending_retry_skips_terminal_limit_board_states(tmp_path):
     assert KlineCacheService._dataset_satisfied(failed, TRADE_DATE) is False
 
 
-def test_service_can_be_disabled_by_env(tmp_path, monkeypatch):
+def test_service_can_be_disabled_by_env(pg_dsn, monkeypatch):
     monkeypatch.setenv("ENABLE_LIMIT_BOARD_DATA", "false")
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+    store = KlineSQLiteStore(pg_dsn)
     service = LimitBoardService(store=store, market_data_client=FakeLimitClient())
 
     assert service.is_enabled is False
@@ -810,8 +810,8 @@ def test_service_can_be_disabled_by_env(tmp_path, monkeypatch):
         DATASET_HSGT_TOP10,
     ],
 )
-def test_each_dataset_can_be_backfilled_alone(tmp_path, dataset):
-    service, store = _service(tmp_path, FakeLimitClient())
+def test_each_dataset_can_be_backfilled_alone(pg_dsn, dataset):
+    service, store = _service(pg_dsn, FakeLimitClient())
 
     result = _run(service.sync_trade_date(TRADE_DATE, datasets=[dataset]))
 
