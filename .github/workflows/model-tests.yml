@@ -1,11 +1,9 @@
-name: Kronos Model Imports
+name: Sequence Model Tests
 
 on:
   push:
     branches: [main]
     paths:
-      - 'app/services/kronos_model/**'
-      - 'app/services/kronos_predict_service.py'
       - 'app/services/first_limit_alpha_service.py'
       - 'strategy/first_limit_alpha/train_sequence.py'
       - 'tests/test_first_limit_alpha.py'
@@ -17,11 +15,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: kronos-imports-${{ github.event.pull_request.number || github.ref }}
+  group: model-tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  import-model-runtime:
+  sequence-model-tests:
     runs-on: ubuntu-24.04
 
     services:
@@ -55,22 +53,12 @@ jobs:
           cache-dependency-path: |
             requirements*.txt
 
-      - name: Install model runtime
+      - name: Install sequence model runtime
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-ci.txt -r requirements-kronos.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r requirements-ci.txt
           pip check
-
-      - name: Import Kronos runtime
-        run: |
-          python - <<'PY'
-          from app.services.kronos_model import Kronos, KronosPredictor, KronosTokenizer
-
-          assert Kronos is not None
-          assert KronosPredictor is not None
-          assert KronosTokenizer is not None
-          print("Kronos runtime imports: ok")
-          PY
 
       - name: Test Torch sequence training
         run: python -m pytest tests/test_first_limit_alpha.py -q -k sequence

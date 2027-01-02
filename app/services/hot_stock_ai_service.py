@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
 from datetime import date, timedelta
 from typing import Any
@@ -11,7 +10,6 @@ import pandas as pd
 
 from app.services.data_provider import AkshareDataProvider, normalize_symbol
 from app.services.kline_store import KlineSQLiteStore
-from app.services.kronos_predict_service import KronosPredictService
 from app.services.pool_transition import buy_pool_full_message, validate_pool_transition
 from app.services.sqlite_store import SQLiteStateStore
 from app.services.time_utils import now_cn, parse_cn_datetime
@@ -47,13 +45,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_n": 20,
     "lookback": 90,
     "horizon": 3,
-    "threshold_candidate": 8.0,
-    "threshold_focus": 11.5,
-    "threshold_buy": 14.5,
+    "threshold_candidate": 6.5,
+    "threshold_focus": 9.0,
+    "threshold_buy": 11.0,
     "max_buy_pool_size": 5,
     "auto_refresh_enabled": True,
     "refresh_interval_minutes": 5,
-    "use_kronos": True,
     "tradingagents_enabled": True,
     "tradingagents_top_n": 20,
     "tradingagents_timeout_seconds": 240,
@@ -101,14 +98,12 @@ class HotStockAIService:
         self,
         provider: AkshareDataProvider,
         kline_store: KlineSQLiteStore,
-        kronos_service: KronosPredictService,
         state_store: SQLiteStateStore,
         tradingagents_adapter: TradingAgentsAdapter | None = None,
         realtime_trade_date: str | None = None,
     ) -> None:
         self.provider = provider
         self.kline_store = kline_store
-        self.kronos = kronos_service
         self.state_store = state_store
         self.tradingagents = tradingagents_adapter
         # Issue #51：可注入的「决策交易日」（测试/回放用）；为空时按交易日历取 <= 今日 的最近交易日。
@@ -149,7 +144,11 @@ class HotStockAIService:
 
     def get_config(self) -> dict[str, Any]:
         cfg = dict(DEFAULT_CONFIG)
-        cfg.update(self._snapshot.get("config", {}))
+        saved = self._snapshot.get("config", {})
+        if isinstance(saved, dict):
+            for key, value in saved.items():
+                if key in DEFAULT_CONFIG:
+                    cfg[key] = value
         return cfg
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -167,7 +166,6 @@ class HotStockAIService:
         cfg["max_buy_pool_size"] = max(1, min(int(cfg["max_buy_pool_size"]), 10))
         cfg["refresh_interval_minutes"] = max(1, min(int(cfg["refresh_interval_minutes"]), 60))
         cfg["auto_refresh_enabled"] = bool(cfg["auto_refresh_enabled"])
-        cfg["use_kronos"] = bool(cfg["use_kronos"])
         cfg["tradingagents_enabled"] = bool(cfg["tradingagents_enabled"])
         cfg["tradingagents_top_n"] = max(0, min(int(cfg["tradingagents_top_n"]), 20))
         cfg["tradingagents_timeout_seconds"] = max(30, min(int(cfg["tradingagents_timeout_seconds"]), 900))
@@ -335,9 +333,6 @@ class HotStockAIService:
                     "kline_max_date": None,
                     "stale_kline_count": 0,
                     "skipped_stale": [],
-                    "prediction_enabled": bool(runtime_cfg["use_kronos"]),
-                    "prediction_available": False,
-                    "pred_missing_count": 0,
                     "pool_tier_mode": "absolute",
                 },
             }
@@ -382,10 +377,7 @@ class HotStockAIService:
         discussion_meta = await self._attach_tradingagents_discussions(entries, runtime_cfg, trigger=trigger)
         entries.sort(key=lambda item: item.get("score", 0.0), reverse=True)
 
-        prediction_enabled = bool(runtime_cfg["use_kronos"])
-        prediction_available = any(item.get("predicted_kline") for item in entries)
-        pred_missing_count = sum(1 for item in entries if not item.get("predicted_kline"))
-        pools = self._build_pools(entries, cfg, prediction_available=prediction_available)
+        pools = self._build_pools(entries, cfg)
         manual_overrides = self._extract_manual_pool_overrides(realtime_trade_date)
         if manual_overrides:
             pools = self._apply_manual_pool_overrides(
@@ -423,17 +415,8 @@ class HotStockAIService:
                 "realtime_bar_appended_count": sum(1 for item in entries if item.get("realtime_bar_appended")),
                 "elapsed_sec": round(time.time() - t0, 2),
                 "avg_score": avg_score,
-                "prediction_enabled": prediction_enabled,
-                "prediction_available": prediction_available,
-                "pred_missing_count": pred_missing_count,
-                "pool_tier_mode": "absolute" if prediction_available else "quantile_degraded",
-                "pool_tier_reason": (
-                    "" if prediction_available else "prediction_unavailable：Kronos 未启用或全部标的无预测结果，改用分位数降级分层"
-                ),
-                "kronos_enabled": bool(cfg["use_kronos"]),
-                "runtime_kronos_enabled": bool(runtime_cfg["use_kronos"]),
-                "kronos_loaded": self.kronos.is_loaded(),
-                "kronos_device": self.kronos.get_device(),
+                "pool_tier_mode": "absolute",
+                "pool_tier_reason": "",
                 "tradingagents_enabled": bool(cfg["tradingagents_enabled"]),
                 "runtime_tradingagents_enabled": bool(runtime_cfg["tradingagents_enabled"]),
                 "tradingagents_discussed": discussion_meta.get("discussed_count", 0),
@@ -463,7 +446,6 @@ class HotStockAIService:
         runtime_cfg = dict(cfg)
         if trigger == "auto":
             runtime_cfg["top_n"] = min(int(runtime_cfg.get("top_n", 20)), AUTO_LIGHT_TOP_N)
-            runtime_cfg["use_kronos"] = False
             runtime_cfg["tradingagents_enabled"] = False
         return runtime_cfg
 
@@ -750,20 +732,6 @@ class HotStockAIService:
         pullback_from_high20 = _safe_pct(high20 - latest_price, high20)
         swing20 = _safe_pct(high20 - low20, low20)
 
-        pred_max_high_pct = 0.0
-        pred_last_close_pct = 0.0
-        pred_avg_close_pct = 0.0
-        predicted = []
-        if cfg.get("use_kronos", True):
-            pred = await self.kronos.predict(symbol, lookback=int(cfg["lookback"]), horizon=int(cfg["horizon"]))
-            predicted = pred.get("predicted_kline") or []
-            if predicted:
-                highs = [float(item.get("high", 0.0)) for item in predicted]
-                closes = [float(item.get("close", 0.0)) for item in predicted]
-                pred_max_high_pct = _safe_pct(max(highs) - current_close, current_close)
-                pred_last_close_pct = _safe_pct(closes[-1] - current_close, current_close)
-                pred_avg_close_pct = _safe_pct((sum(closes) / len(closes)) - current_close, current_close)
-
         popularity_score = _clamp(4.8 - max(rank - 1, 0) * 0.19, 0.6, 4.8)
         momentum_score = _clamp(max(change_pct, 0.0) * 0.22, 0.0, 3.4)
         trend_score = 0.0
@@ -777,24 +745,17 @@ class HotStockAIService:
         if avg_amount20 >= 150_000_000:
             liquidity_score += 0.5
 
-        prediction_score = 0.0
-        prediction_score += _clamp(pred_max_high_pct * 0.33, -0.6, 2.4)
-        prediction_score += _clamp(pred_last_close_pct * 0.28, -0.8, 1.6)
-        prediction_score += _clamp(pred_avg_close_pct * 0.24, -0.7, 1.4)
-
         risk_penalty = 0.0
         if change_pct >= 9.8:
             risk_penalty += min((change_pct - 9.8) * 0.35, 1.4)
         if dist_ma20 >= 12.0:
             risk_penalty += min((dist_ma20 - 12.0) * 0.18, 1.5)
-        if pred_last_close_pct < 0:
-            risk_penalty += min(abs(pred_last_close_pct) * 0.25, 1.8)
         if latest_price < ma10:
             risk_penalty += 0.8
         if amount_ratio20 < 0.85:
             risk_penalty += 0.6
 
-        raw_score = popularity_score + momentum_score + trend_score + liquidity_score + prediction_score - risk_penalty
+        raw_score = popularity_score + momentum_score + trend_score + liquidity_score - risk_penalty
         score = round(_clamp(raw_score, 0.0, 20.0), 2)
 
         tags: list[str] = []
@@ -806,10 +767,6 @@ class HotStockAIService:
             tags.append("强趋势")
         if amount_ratio20 >= 1.3:
             tags.append("量能放大")
-        if pred_max_high_pct >= 4.0:
-            tags.append("Kronos看多")
-        if pred_last_close_pct < 0:
-            tags.append("预测回撤")
         if dist_ma20 >= 10.0:
             tags.append("高位偏离")
 
@@ -821,9 +778,6 @@ class HotStockAIService:
         ]
         if appended_bar is not None:
             analysis_parts.append(f"当日指标基于实时价补算（K线缓存至{kline_max_date}）")
-        if cfg.get("use_kronos", True) and predicted:
-            analysis_parts.append(f"Kronos 3日高点{pred_max_high_pct:+.2f}%")
-            analysis_parts.append(f"末日收盘{pred_last_close_pct:+.2f}%")
 
         return {
             "symbol": symbol,
@@ -845,10 +799,6 @@ class HotStockAIService:
             "pullback_from_high20_pct": round(pullback_from_high20, 2),
             "ret5_pct": round(ret5, 2),
             "swing20_pct": round(swing20, 2),
-            "pred_max_high_pct": round(pred_max_high_pct, 2),
-            "pred_last_close_pct": round(pred_last_close_pct, 2),
-            "pred_avg_close_pct": round(pred_avg_close_pct, 2),
-            "predicted_kline": predicted,
             "base_score": score,
             "tradingagents_bonus": 0.0,
             "tradingagents": {"status": "pending"},
@@ -857,7 +807,6 @@ class HotStockAIService:
                 "momentum": round(momentum_score, 2),
                 "trend": round(trend_score, 2),
                 "liquidity": round(liquidity_score, 2),
-                "prediction": round(prediction_score, 2),
                 "risk_penalty": round(risk_penalty, 2),
             },
             "tags": tags,
@@ -868,13 +817,7 @@ class HotStockAIService:
     def _build_pools(
         entries: list[dict[str, Any]],
         cfg: dict[str, Any],
-        *,
-        prediction_available: bool = True,
     ) -> dict[str, list[dict[str, Any]]]:
-        if not prediction_available:
-            # Issue #52：无任何预测分量时，绝对阈值（focus 11.5 / buy 14.5）实际不可达，
-            # 改用「排名分位数 + 候选阈值下限」的降级分层，避免重点/买入池静默恒空。
-            return HotStockAIService._build_pools_quantile(entries, cfg)
         pools = {POOL_CANDIDATE: [], POOL_FOCUS: [], POOL_BUY: []}
         max_buy = int(cfg["max_buy_pool_size"])
         for item in entries:
@@ -893,34 +836,6 @@ class HotStockAIService:
                 item["pool"] = POOL_CANDIDATE
                 pools[POOL_CANDIDATE].append(item)
             elif item.get("tradingagents", {}).get("status") == "ok":
-                item["pool"] = POOL_CANDIDATE
-                pools[POOL_CANDIDATE].append(item)
-        return pools
-
-    @staticmethod
-    def _build_pools_quantile(entries: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-        pools = {POOL_CANDIDATE: [], POOL_FOCUS: [], POOL_BUY: []}
-        ordered = sorted(entries, key=lambda item: float(item.get("score", 0.0)), reverse=True)
-        total = len(ordered)
-        max_buy = int(cfg["max_buy_pool_size"])
-        floor = float(cfg["threshold_candidate"])
-        # 分位数边界：买入 top 10%（至少 3 只样本才启用，受池容量约束），重点 top 30%。
-        buy_take = min(max_buy, max(1, math.ceil(total * 0.10))) if total >= 3 else 0
-        focus_end = min(total, max(buy_take + 1, math.ceil(total * 0.30))) if total >= 3 else buy_take
-        for idx, item in enumerate(ordered):
-            score = float(item.get("score", 0.0))
-            if score < floor:
-                if item.get("tradingagents", {}).get("status") == "ok":
-                    item["pool"] = POOL_CANDIDATE
-                    pools[POOL_CANDIDATE].append(item)
-                continue
-            if idx < buy_take:
-                item["pool"] = POOL_BUY
-                pools[POOL_BUY].append(item)
-            elif idx < focus_end:
-                item["pool"] = POOL_FOCUS
-                pools[POOL_FOCUS].append(item)
-            else:
                 item["pool"] = POOL_CANDIDATE
                 pools[POOL_CANDIDATE].append(item)
         return pools

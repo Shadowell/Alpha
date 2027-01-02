@@ -38,7 +38,6 @@ files = [
     "app/services/sqlite_store.py",
     "app/services/kline_store.py",
     "app/services/paper_trading.py",
-    "app/services/kronos_predict_service.py",
 ]
 # Scoped type gate: imported modules outside the list are treated as Any so a
 # pre-existing annotation bug elsewhere cannot block this check.
@@ -54,9 +53,6 @@ testpaths = ["tests"]
 
 [tool.coverage.run]
 source = ["app"]
-# Vendored Kronos model implementation needs torch weights and is exercised by
-# the separate model-tests workflow, not by the coverage gate.
-omit = ["app/services/kronos_model/*"]
 
 [tool.coverage.report]
 show_missing = true

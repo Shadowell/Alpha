@@ -12,7 +12,6 @@ APP_UID="${APP_UID:-10001}"
 APP_GID="${APP_GID:-10001}"
 DATA_DIR="${ALPHA_DATA_DIR:-/app/data}"
 LOG_DIR="${ALPHA_LOG_DIR:-/app/logs}"
-HF_CACHE_DIR="${HF_HOME:-/root/.cache/huggingface}"
 
 warn() {
     echo "[docker-entrypoint] $*" >&2
@@ -37,13 +36,6 @@ for dir in "$DATA_DIR" "$LOG_DIR"; do
         warn "cannot chown $dir to $APP_UID:$APP_GID; continuing (read-only mount or host-fixed ownership)"
     fi
 done
-
-# HuggingFace cache mount (compose named volume). Best effort: a failure only
-# means model weights may be re-downloaded instead of persisted.
-if [ -d "$HF_CACHE_DIR" ]; then
-    chown -R "$APP_UID:$APP_GID" "$HF_CACHE_DIR" 2>/dev/null \
-        || warn "cannot chown $HF_CACHE_DIR; HuggingFace cache may not be writable"
-fi
 
 if command -v gosu >/dev/null 2>&1; then
     exec gosu "$APP_UID:$APP_GID" "$@"

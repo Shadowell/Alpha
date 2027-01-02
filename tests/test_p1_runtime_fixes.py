@@ -319,39 +319,6 @@ def test_minute_sync_loop_uses_async_trading_session_and_no_print(monkeypatch):
     assert "print(" not in src
 
 
-def test_predict_funnel_scheduler_loop_skips_non_trading_day(
-    monkeypatch, tmp_path: Path, pg_dsn: str
-):
-    """predict_funnel_scheduler_loop 在法定节假日与周末 16:20 不应触发预测扫描。"""
-    import app.container as container_mod
-
-    run_calls: list[str] = []
-
-    class _FakePredictService:
-        def get_config(self) -> dict:
-            return {"auto_after_close": True}
-
-        def get_snapshot(self) -> dict:
-            return {"trade_date": "2026-09-30", "entries": []}
-
-        async def run(self, trigger: str = "auto") -> dict:
-            run_calls.append(trigger)
-            return {"ok": True}
-
-    container = build_container(tmp_path, database_url=pg_dsn)
-    container.provider = _FakeProvider(["2026-09-30", "2026-10-08"])  # type: ignore[assignment]
-    container.predict_funnel_service = _FakePredictService()  # type: ignore[assignment]
-
-    holiday_1620 = datetime(2026, 10, 1, 16, 20, tzinfo=APP_TZ)
-    monkeypatch.setattr(container_mod, "now_cn", lambda: holiday_1620)
-    monkeypatch.setattr(container_mod.asyncio, "sleep", _make_sleep_stopper(2))
-
-    with pytest.raises(_StopLoop):
-        asyncio.run(container.predict_funnel_scheduler_loop())
-
-    assert run_calls == []
-
-
 # ── 4. PostgreSQL pg_dump 热备与容器全栈 PG 注入 ──
 
 

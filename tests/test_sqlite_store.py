@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from app.services.hermes_memory import HermesMemory
-from app.services.predict_funnel_service import PredictFunnelService
 from app.services.sqlite_store import SQLiteStateStore, StateStore
 
 
@@ -155,23 +152,3 @@ def test_hermes_memory_roundtrip_and_returning_ids(pg_dsn: str) -> None:
     latest = memory.get_latest_monitor_message()
     assert latest is not None
     assert latest["id"] == mid2
-
-
-def test_predict_funnel_service_persists_config_via_pg_dsn(pg_dsn: str) -> None:
-    svc1 = PredictFunnelService(
-        provider=SimpleNamespace(),  # type: ignore[arg-type]
-        kronos_service=SimpleNamespace(),  # type: ignore[arg-type]
-        dsn=pg_dsn,
-    )
-    updated = svc1.update_config({"top_k_boards": 6, "threshold_buy": 9.5})
-    assert updated["top_k_boards"] == 6
-    assert updated["threshold_buy"] == 9.5
-
-    svc2 = PredictFunnelService(
-        provider=SimpleNamespace(),  # type: ignore[arg-type]
-        kronos_service=SimpleNamespace(),  # type: ignore[arg-type]
-        persist_db_path=pg_dsn,
-    )
-    reloaded = svc2.get_config()
-    assert reloaded["top_k_boards"] == 6
-    assert reloaded["threshold_buy"] == 9.5

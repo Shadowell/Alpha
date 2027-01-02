@@ -31,7 +31,6 @@ from .gate import GateConfig, GateVerdict, evaluate_gate
 from .metrics import ScoreMetrics, evaluate_scores
 from .models import (
     ConstantScoreModel,
-    KronosImageAdapter,
     ModelArtifactError,
     OptionalDependencyError,
     RankBlendModel,
@@ -168,7 +167,6 @@ _FACTORIES: dict[str, Any] = {
     # optional-dependency adapters: constructing them never imports torch, only
     # fit/predict does, and that raises OptionalDependencyError -> status="skipped"
     "TorchSequenceAdapter": TorchSequenceAdapter,
-    "KronosImageAdapter": KronosImageAdapter,
 }
 
 

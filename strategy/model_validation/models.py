@@ -14,10 +14,10 @@ baseline / candidate are closed-form numpy estimators:
   "不保留".
 
 Heavy models are never imported at module import time:
-``TorchSequenceAdapter`` (GRU / Transformer) and ``KronosImageAdapter`` (K-line
-image CNN) import ``torch`` lazily and raise :class:`OptionalDependencyError`,
-which the runner records as a *skipped candidate* instead of failing the run.
-That keeps ``requirements*.txt`` untouched and keeps torch out of CI.
+``TorchSequenceAdapter`` (GRU / Transformer) imports ``torch`` lazily and raises
+:class:`OptionalDependencyError`, which the runner records as a *skipped
+candidate* instead of failing the run. That keeps ``requirements*.txt``
+untouched and keeps torch out of CI.
 """
 
 from __future__ import annotations
@@ -587,15 +587,6 @@ class TorchSequenceAdapter(_BaseModel):
             predict_seconds=time.perf_counter() - started, rows=inputs.n_rows
         )
         return np.where(np.isfinite(result), result, 0.0)
-
-
-class KronosImageAdapter(TorchSequenceAdapter):
-    """Placeholder for the K-line image / ViT branch (same optional-import discipline)."""
-
-    input_kind = "sequence"
-
-    def __init__(self, *, name: str = "kronos_image_optional") -> None:
-        super().__init__(name=name, hidden_size=0, epochs=0)
 
 
 def build_model(spec: dict[str, Any]) -> _BaseModel:

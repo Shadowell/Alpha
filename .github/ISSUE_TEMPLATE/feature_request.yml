@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Feature ideas that fit A-share screening, Kronos, Hermes Agent, or maintainability are most likely to be accepted.
+        Feature ideas that fit A-share screening, Hermes Agent, or maintainability are most likely to be accepted.
   - type: textarea
     id: problem
     attributes:
@@ -32,7 +32,6 @@ body:
       label: Primary area
       options:
         - Screening / funnel
-        - Kronos prediction
         - Hermes Agent / MCP
         - Data pipeline / cache
         - Paper trading

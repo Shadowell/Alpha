@@ -42,7 +42,7 @@ jobs:
         run: ruff check app strategy scripts tests
 
       - name: Ruff format check (migrated modules)
-        # Repo-wide `ruff format` is pending; the gate covers the PostgreSQL/Kronos/
+        # Repo-wide `ruff format` is pending; the gate covers the PostgreSQL/
         # deployment modules and their tests that are already normalized.
         run: |
           ruff format --check \
@@ -53,12 +53,10 @@ jobs:
             app/services/sqlite_store.py \
             app/services/kline_store.py \
             app/services/paper_trading.py \
-            app/services/kronos_predict_service.py \
             tests/test_deployment_guard.py \
             tests/test_pg_migrations.py \
             tests/test_sqlite_store.py \
             tests/test_kline_store.py \
-            tests/test_kronos_cache.py \
             tests/test_paper_trading_settings.py
 
       - name: Mypy (scoped type gate)

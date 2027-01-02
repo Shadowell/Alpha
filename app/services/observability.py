@@ -120,7 +120,6 @@ _TASK_LABELS = {
     "minute_sync_task": "分钟线同步",
     "hermes_task": "Hermes 调度",
     "monitor_task": "智能监控",
-    "predict_funnel_task": "预测选股调度",
     "hot_stock_ai_task": "热门股票 AI 调度",
 }
 
@@ -176,7 +175,6 @@ def _kline_check(
 def collect_health(
     *,
     dsn: str | Path | None,
-    kronos_status: dict[str, Any],
     job_stats: Callable[[], dict[str, int]],
     task_states: dict[str, bool | None],
     now: datetime | None = None,
@@ -214,14 +212,6 @@ def collect_health(
         "status": "ok" if not not_running else "degraded",
         "tasks": task_items,
         "not_running": not_running,
-    }
-
-    loaded = bool(kronos_status.get("loaded"))
-    loading = bool(kronos_status.get("loading"))
-    checks["kronos"] = {
-        "status": "ok" if loaded else ("loading" if loading else "idle"),
-        "loaded": loaded,
-        "loading": loading,
     }
 
     if not db_probe["ok"]:

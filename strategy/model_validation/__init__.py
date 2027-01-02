@@ -15,7 +15,7 @@ Public surface:
 * :func:`~strategy.model_validation.runner.run_validation` - orchestration +
   report / model-card output.
 
-Heavy models (torch GRU / Transformer, K-line image CNN, Kronos) are only ever
+Heavy models (torch GRU / Transformer, K-line image CNN) are only ever
 reachable through an adapter that imports its dependency lazily; a missing
 dependency marks that candidate as ``skipped`` instead of failing the run, so CI
 (Python 3.11, CPU only, no new requirements) stays green.

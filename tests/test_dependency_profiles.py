@@ -15,7 +15,6 @@ def _requirement_lines(name: str) -> set[str]:
 def test_full_install_includes_all_supported_profiles():
     assert _requirement_lines("requirements.txt") == {
         "-r requirements-base.txt",
-        "-r requirements-kronos.txt",
         "-r requirements-mcp.txt",
         "-r requirements-training.txt",
     }
@@ -44,14 +43,18 @@ def test_model_workflow_tracks_model_paths_and_dependencies():
         encoding="utf-8"
     )
 
-    assert "app/services/kronos_model/**" in workflow
-    assert "app/services/kronos_predict_service.py" in workflow
     assert "strategy/first_limit_alpha/train_sequence.py" in workflow
     assert "requirements*.txt" in workflow
     assert "requirements-ci.txt" in workflow
-    assert "requirements-kronos.txt" in workflow
-    assert "from app.services.kronos_model import" in workflow
+    assert "torch" in workflow
     assert "-k sequence" in workflow
+    assert sorted(p.name for p in ROOT.glob("requirements*.txt")) == [
+        "requirements-base.txt",
+        "requirements-ci.txt",
+        "requirements-mcp.txt",
+        "requirements-training.txt",
+        "requirements.txt",
+    ]
 
 
 def test_core_service_lazy_loads_torch_sequence_backend():

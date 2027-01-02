@@ -36,7 +36,7 @@ def log_exception(
 ) -> str:
     """记录异常（含堆栈）并返回错误 ID。
 
-    context 应为稳定的静态描述（如 "kronos predict failed"），不要拼接用户输入；
+    context 应为稳定的静态描述（如 "notice screen failed"），不要拼接用户输入；
     原始异常信息只进入日志，不进入 HTTP 响应。
     """
     eid = error_id or new_error_id()

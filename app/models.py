@@ -329,22 +329,6 @@ class CustomStrategyUpsert(BaseModel):
         return cleaned or None
 
 
-class PredictFunnelConfigUpdate(BaseModel):
-    """预测选股配置（仅更新显式传入字段）。"""
-
-    model_config = ConfigDict(extra="allow")
-
-    top_k_boards: int | None = Field(default=None, ge=1, le=50)
-    top_m_stocks: int | None = Field(default=None, ge=1, le=50)
-    threshold_candidate: float | None = Field(default=None, ge=0, le=100)
-    threshold_focus: float | None = Field(default=None, ge=0, le=100)
-    threshold_buy: float | None = Field(default=None, ge=0, le=100)
-    horizon: int | None = Field(default=None, ge=1, le=10)
-    lookback: int | None = Field(default=None, ge=30, le=240)
-    feishu_enabled: bool | None = None
-    auto_after_close: bool | None = None
-
-
 class HotStockAIConfigUpdate(BaseModel):
     """热门股票智能分析配置（仅更新显式传入字段）。"""
 
@@ -359,7 +343,6 @@ class HotStockAIConfigUpdate(BaseModel):
     max_buy_pool_size: int | None = Field(default=None, ge=1, le=10)
     auto_refresh_enabled: bool | None = None
     refresh_interval_minutes: int | None = Field(default=None, ge=1, le=60)
-    use_kronos: bool | None = None
     tradingagents_enabled: bool | None = None
     tradingagents_top_n: int | None = Field(default=None, ge=0, le=20)
     tradingagents_timeout_seconds: int | None = Field(default=None, ge=30, le=900)

@@ -85,9 +85,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.monitor_task = asyncio.create_task(
         monitor_loop(container.hermes_runtime, container.hub), name="hermes-monitor"
     )
-    app.state.predict_funnel_task = asyncio.create_task(
-        container.predict_funnel_scheduler_loop(), name="predict-funnel-scheduler"
-    )
     app.state.hot_stock_ai_task = asyncio.create_task(
         container.hot_stock_ai_scheduler_loop(), name="hot-stock-ai-scheduler"
     )

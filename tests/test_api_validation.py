@@ -50,7 +50,6 @@ def client() -> TestClient:
     container = SimpleNamespace(
         paper_trading=FakePaperTrading(),
         funnel_service=SimpleNamespace(state_store=FakeStateStore()),
-        predict_funnel_service=FakeConfigService({"top_k_boards": 10, "feishu_enabled": True}),
         hot_stock_ai_service=FakeConfigService({"top_n": 20, "tradingagents_enabled": True}),
         hermes_memory=SimpleNamespace(),
     )
@@ -126,27 +125,6 @@ def test_paper_settings_accepts_boundaries(client: TestClient):
 @pytest.mark.parametrize(
     "payload",
     [
-        {"top_k_boards": 0},
-        {"top_k_boards": 51},
-        {"top_k_boards": "abc"},
-        {"horizon": 11},
-        {"lookback": 10},
-        {"feishu_enabled": "not-a-bool"},
-    ],
-)
-def test_predict_funnel_config_rejects_invalid(client: TestClient, payload):
-    _assert_422(client.post("/api/predict-funnel/config", json=payload))
-
-
-def test_predict_funnel_config_allows_extra_fields(client: TestClient):
-    response = client.post("/api/predict-funnel/config", json={"top_k_boards": 8, "future_flag": True})
-    assert response.status_code == 200
-    assert response.json()["config"]["top_k_boards"] == 8
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
         {"top_n": 4},
         {"top_n": 31},
         {"lookback": 10},
@@ -158,6 +136,15 @@ def test_predict_funnel_config_allows_extra_fields(client: TestClient):
 )
 def test_hot_stock_ai_config_rejects_invalid(client: TestClient, payload):
     _assert_422(client.post("/api/strategy/hot-stock-ai/config", json=payload))
+
+
+def test_hot_stock_ai_config_allows_extra_fields(client: TestClient):
+    response = client.post(
+        "/api/strategy/hot-stock-ai/config",
+        json={"top_n": 15, "future_flag": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["config"]["top_n"] == 15
 
 
 # ── 自定义策略规则 ──
@@ -289,7 +276,6 @@ def test_openapi_exposes_request_models(client: TestClient):
         "PaperBuyRequest",
         "PaperSellRequest",
         "PaperSettingsUpdate",
-        "PredictFunnelConfigUpdate",
         "HotStockAIConfigUpdate",
         "CustomStrategyUpsert",
         "AgentRunRequest",

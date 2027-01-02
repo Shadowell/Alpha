@@ -81,41 +81,6 @@ class FakeKlineStore:
         return self.rows.get(symbol, [])[-days:]
 
 
-class FakeKronos:
-    def __init__(self):
-        self.calls: list[tuple[str, int, int]] = []
-
-    def is_loaded(self) -> bool:
-        return True
-
-    def get_device(self) -> str:
-        return "cpu"
-
-    async def predict(self, symbol: str, lookback: int = 90, horizon: int = 3) -> dict:
-        self.calls.append((symbol, lookback, horizon))
-        bases = {
-            "600001": [19.0, 19.6, 20.1],
-            "600002": [12.7, 12.8, 12.85],
-            "600003": [10.82, 10.9, 10.96],
-        }
-        closes = bases[symbol]
-        predicted = []
-        for idx, close in enumerate(closes, start=1):
-            predicted.append(
-                {
-                    "date": f"2026-04-{20+idx}",
-                    "open": close * 0.99,
-                    "high": close * 1.02,
-                    "low": close * 0.98,
-                    "close": close,
-                    "volume": 0,
-                    "amount": 0,
-                    "type": "predicted",
-                }
-            )
-        return {"predicted_kline": predicted}
-
-
 class FakeTradingAgentsAdapter:
     def __init__(self):
         self.calls: list[tuple[str, str]] = []
@@ -155,7 +120,6 @@ def test_hot_stock_ai_builds_three_pools(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
@@ -164,11 +128,14 @@ def test_hot_stock_ai_builds_three_pools(pg_dsn: str):
 
     assert snap["meta"]["entries_count"] == 3
     assert snap["meta"]["failed_count"] == 0
+    assert snap["meta"]["pool_tier_mode"] == "absolute"
     assert snap["pools"]["buy"][0]["symbol"] == "600001"
     assert snap["pools"]["focus"][0]["symbol"] == "600002"
     assert snap["pools"]["candidate"][0]["symbol"] == "600003"
     assert "analysis" in snap["entries"][0]
     assert "score_breakdown" in snap["entries"][0]
+    assert "prediction" not in snap["entries"][0]["score_breakdown"]
+    assert "predicted_kline" not in snap["entries"][0]
 
 
 def test_hot_stock_ai_move_candidate_to_focus_pool(pg_dsn: str):
@@ -176,7 +143,6 @@ def test_hot_stock_ai_move_candidate_to_focus_pool(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
@@ -193,7 +159,6 @@ def test_hot_stock_ai_move_candidate_to_focus_pool(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     assert any(item["symbol"] == "600003" for item in reloaded.get_snapshot()["pools"]["focus"])
@@ -205,7 +170,6 @@ def test_hot_stock_ai_applies_tradingagents_bonus_and_cache(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
@@ -240,7 +204,6 @@ def test_hot_stock_ai_config_is_clamped(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
@@ -272,27 +235,23 @@ def test_hot_stock_ai_config_is_clamped(pg_dsn: str):
 
 
 def test_hot_stock_ai_auto_run_uses_light_mode(pg_dsn: str):
-    kronos = FakeKronos()
     adapter = FakeTradingAgentsAdapter()
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=kronos,
         state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
-    service.update_config({"use_kronos": True, "tradingagents_enabled": True, "top_n": 20})
+    service.update_config({"tradingagents_enabled": True, "top_n": 20})
 
     asyncio.run(service.run(trigger="auto"))
     snap = service.get_snapshot()
 
     assert snap["meta"]["execution_mode"] == "light_auto"
     assert snap["meta"]["runtime_top_n"] == 12
-    assert snap["meta"]["runtime_kronos_enabled"] is False
     assert snap["meta"]["runtime_tradingagents_enabled"] is False
     assert snap["meta"]["tradingagents_discussed"] == 0
-    assert kronos.calls == []
     assert adapter.calls == []
 
 
@@ -302,7 +261,6 @@ def test_hot_stock_ai_meta_exposes_tradingagents_backend(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
@@ -320,7 +278,6 @@ def test_hot_stock_ai_keeps_discussed_result_in_candidate_pool(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
@@ -339,17 +296,6 @@ def test_hot_stock_ai_keeps_discussed_result_in_candidate_pool(pg_dsn: str):
     assert snap["pools"]["candidate"][0]["evaluation_text"] == "买入"
 
 
-class EmptyKronos:
-    def is_loaded(self) -> bool:
-        return False
-
-    def get_device(self) -> str:
-        return "cpu"
-
-    async def predict(self, symbol: str, lookback: int = 90, horizon: int = 3) -> dict:
-        return {"predicted_kline": []}
-
-
 def test_hot_stock_ai_skips_stale_kline_symbols(pg_dsn: str):
     """Issue #51：缓存严重落后（约一个月）时，实时价不得与陈旧窗口混算——整只跳过并计入 skipped_stale。"""
     stale_rows = {
@@ -361,7 +307,6 @@ def test_hot_stock_ai_skips_stale_kline_symbols(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(stale_rows),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
@@ -399,7 +344,6 @@ def test_hot_stock_ai_appends_only_verifiable_realtime_bar(pg_dsn: str):
         provider=provider,
         realtime_trade_date="2026-04-06",
         kline_store=FakeKlineStore(kline_rows),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
@@ -427,70 +371,50 @@ def test_hot_stock_ai_appends_only_verifiable_realtime_bar(pg_dsn: str):
     assert abs(entry["dist_ma20_pct"]) < 10.0
 
 
-def test_hot_stock_ai_quantile_tiering_when_prediction_missing(pg_dsn: str):
-    """Issue #52：Kronos 无预测结果时，改用分位数降级分层，重点/买入池不再静默恒空。"""
+def test_hot_stock_ai_absolute_tiering_in_manual_and_auto_modes(pg_dsn: str):
+    """校准后的四维基础分阈值（6.5/9.0/11.0）在手动与自动轻量模式下均稳定分出三池。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=EmptyKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
-    asyncio.run(service.run(trigger="manual"))
-    snap = service.get_snapshot()
-    meta = snap["meta"]
+    for trigger in ("manual", "auto"):
+        asyncio.run(service.run(trigger=trigger))
+        snap = service.get_snapshot()
+        meta = snap["meta"]
 
-    assert meta["prediction_enabled"] is True
-    assert meta["prediction_available"] is False
-    assert meta["pred_missing_count"] == len(snap["entries"])
-    assert meta["pool_tier_mode"] == "quantile_degraded"
-    assert "prediction_unavailable" in meta["pool_tier_reason"]
-    # 降级分层保证有区分度（旧绝对阈值下 focus/buy 恒空）
-    assert snap["pools"]["buy"], "无预测时买入池不应静默恒空"
-    assert snap["pools"]["focus"], "无预测时重点池不应静默恒空"
-    assert len(snap["pools"]["buy"]) == 1
-    assert snap["pools"]["buy"][0]["symbol"] == "600001"
+        assert meta["pool_tier_mode"] == "absolute"
+        assert meta["pool_tier_reason"] == ""
+        assert snap["pools"]["buy"][0]["symbol"] == "600001"
+        assert snap["pools"]["focus"][0]["symbol"] == "600002"
+        assert snap["pools"]["candidate"][0]["symbol"] == "600003"
 
 
-def test_hot_stock_ai_absolute_tiering_kept_when_prediction_available(pg_dsn: str):
-    """Issue #52：有 Kronos 预测时保持原绝对阈值语义（向后兼容）。"""
+def test_hot_stock_ai_strips_legacy_unknown_config_keys(pg_dsn: str):
+    """历史持久化配置中残留的未知键不应透出到 get_config()。"""
+    store = SQLiteStateStore(dsn=pg_dsn)
+    store.set_kv(
+        "hot_stock_ai",
+        {
+            "trade_date": FRESH_TRADE_DATE,
+            "updated_at": "",
+            "config": {"top_n": 15, "legacy_flag": True},
+            "pools": {"candidate": [], "focus": [], "buy": []},
+            "entries": [],
+            "meta": {},
+        },
+    )
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(dsn=pg_dsn),
+        state_store=store,
     )
-
-    asyncio.run(service.run(trigger="manual"))
-    snap = service.get_snapshot()
-    meta = snap["meta"]
-
-    assert meta["prediction_available"] is True
-    assert meta["pred_missing_count"] == 0
-    assert meta["pool_tier_mode"] == "absolute"
-    assert snap["pools"]["buy"][0]["symbol"] == "600001"
-    assert snap["pools"]["focus"][0]["symbol"] == "600002"
-
-
-def test_hot_stock_ai_auto_light_run_reports_prediction_disabled(pg_dsn: str):
-    """Issue #52：自动轻量模式（未启用 Kronos）同样暴露降级状态而非静默。"""
-    service = HotStockAIService(
-        provider=FakeProvider(),
-        realtime_trade_date=FRESH_TRADE_DATE,
-        kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(dsn=pg_dsn),
-    )
-
-    asyncio.run(service.run(trigger="auto"))
-    snap = service.get_snapshot()
-    meta = snap["meta"]
-
-    assert meta["prediction_enabled"] is False
-    assert meta["prediction_available"] is False
-    assert meta["pool_tier_mode"] == "quantile_degraded"
+    cfg = service.get_config()
+    assert cfg["top_n"] == 15
+    assert "legacy_flag" not in cfg
 
 
 def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(pg_dsn: str):
@@ -499,7 +423,6 @@ def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     asyncio.run(service.run(trigger="manual"))
@@ -535,7 +458,6 @@ def test_hot_stock_ai_move_rejects_when_buy_pool_full(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"max_buy_pool_size": 1})
@@ -563,7 +485,6 @@ def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"max_buy_pool_size": 2})
@@ -583,7 +504,7 @@ def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(pg_dsn: str):
         if item["symbol"] == "600002"
     )
 
-    # 同日自动刷新（light_auto 降级分位数分层）不应覆盖手动迁池结果
+    # 同日自动刷新（light_auto 模式）不应覆盖手动迁池结果
     asyncio.run(service.run(trigger="auto"))
     snap = service.get_snapshot()
     buy_syms = [item["symbol"] for item in snap["pools"]["buy"]]
@@ -625,7 +546,6 @@ def test_hot_stock_ai_discussion_cache_prunes_expired_and_oversized(pg_dsn: str)
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     anchor = date(2026, 4, 24)
@@ -686,7 +606,6 @@ def test_hot_stock_ai_is_stale_handles_naive_timestamps(pg_dsn: str):
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
-        kronos_service=FakeKronos(),
         state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"refresh_interval_minutes": 5})

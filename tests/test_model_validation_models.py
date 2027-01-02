@@ -17,7 +17,6 @@ from strategy.model_validation.contracts import (
 from strategy.model_validation.models import (
     ARTIFACT_VERSION,
     ConstantScoreModel,
-    KronosImageAdapter,
     ModelArtifactError,
     OptionalDependencyError,
     RankBlendModel,
@@ -184,10 +183,8 @@ def test_optional_torch_dependency_is_reported_not_imported(
     values = np.random.default_rng(1).normal(size=(4, 5, 2))
     with pytest.raises(OptionalDependencyError, match="torch is not installed"):
         model.fit(_seq_input(values), np.array([1.0, 0.0, 1.0, 0.0]))
-
-    image = KronosImageAdapter()
-    with pytest.raises(OptionalDependencyError):
-        image.predict(_seq_input(values))
+    with pytest.raises(OptionalDependencyError, match="torch is not installed"):
+        model.predict(_seq_input(values))
 
 
 def test_artifacts_do_not_require_torch_at_import_time() -> None:

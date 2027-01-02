@@ -2,8 +2,7 @@
 
 1. 写操作访问控制（access_guard）
 2. notice_llm 失败语义：任何异常都必须返回 ( {}, False)，不得伪装成功
-3. KronosPredictService.status() 状态面
-4. 批量增量同步的节假日过滤（含日历降级路径）
+3. 批量增量同步的节假日过滤（含日历降级路径）
 """
 from __future__ import annotations
 
@@ -95,22 +94,6 @@ class TestNoticeLlmFailureSemantics:
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
         scores, enabled = asyncio.run(nl.score_with_llm([]))
         assert scores == {} and enabled is True
-
-
-# ── Kronos status ─────────────────────────────────────────────
-
-class TestKronosStatus:
-    def test_status_reflects_state(self):
-        from app.services.kronos_predict_service import KronosPredictService
-
-        svc = KronosPredictService(kline_store=object(), provider=object())
-        s = svc.status()
-        assert s["loaded"] is False
-        assert s["loading"] is False
-        # #17: cache statistics are exposed alongside the load state.
-        assert {"cache_hits", "cache_misses", "cache_hit_rate", "cache_entries"} <= s.keys()
-        assert s["cache_entries"] == 0
-        assert s["cache"]["hits"] == 0
 
 
 # ── enqueue_incremental_range 日历过滤 ────────────────────────

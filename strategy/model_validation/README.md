@@ -111,8 +111,8 @@ python -m ruff format --check strategy/model_validation tests/test_model_validat
 2. **准备序列张量**：`(n_rows, seq_len, n_channels)`，行序必须与面板一致
    （`validate_panel` 会硬校验并对不齐直接报错）。
 3. **挂真实模型**：新增 `ModelSpec(name, role="candidate", factory="<类名>", params={...})`，
-   适配器必须**在方法内部**导入 torch（参考 `models.TorchSequenceAdapter` /
-   `KronosImageAdapter`），缺失依赖时抛 `OptionalDependencyError`，由 runner 记为
+   适配器必须**在方法内部**导入 torch（参考 `models.TorchSequenceAdapter`），
+   缺失依赖时抛 `OptionalDependencyError`，由 runner 记为
    `skipped`。**禁止**在 `models.py` 顶层 import 重依赖，也禁止改 `requirements*.txt` 来迁就实验。
 4. **校准阈值**：`GateConfig` 的 `min_delta` / 延迟预算需按 #6 评估框架和线上 API 超时
    要求复核后固化成一次专门 commit（当前是保守默认值）。

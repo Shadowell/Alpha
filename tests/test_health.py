@@ -41,7 +41,6 @@ def _running_tasks(**overrides: bool | None) -> dict[str, bool | None]:
         "minute_sync_task",
         "hermes_task",
         "monitor_task",
-        "predict_funnel_task",
         "hot_stock_ai_task",
     )
     states: dict[str, bool | None] = {key: False for key in keys}
@@ -53,7 +52,6 @@ def test_health_ok(pg_dsn: str):
     _seed_kline_sync_state(pg_dsn, now_cn().date().isoformat())
     payload, status_code = collect_health(
         dsn=pg_dsn,
-        kronos_status={"loaded": True, "loading": False},
         job_stats=lambda: {
             "queued": 0,
             "running": 1,
@@ -70,16 +68,21 @@ def test_health_ok(pg_dsn: str):
     assert payload["checks"]["database"]["latency_ms"] >= 0.0
     assert payload["checks"]["database"]["error"] == ""
     assert payload["checks"]["background_tasks"]["status"] == "ok"
+    assert len(payload["checks"]["background_tasks"]["tasks"]) == 6
     assert payload["checks"]["background_tasks"]["tasks"]["分钟线同步"] == "running"
     assert payload["checks"]["kline_data"]["status"] == "ok"
-    assert payload["checks"]["kronos"]["loaded"] is True
+    assert set(payload["checks"]) == {
+        "database",
+        "background_tasks",
+        "kline_data",
+        "jobs",
+    }
 
 
 def test_health_degraded_for_dead_task(pg_dsn: str):
     _seed_kline_sync_state(pg_dsn, now_cn().date().isoformat())
     payload, status_code = collect_health(
         dsn=pg_dsn,
-        kronos_status={"loaded": False, "loading": False},
         job_stats=lambda: {
             "queued": 0,
             "running": 0,
@@ -100,7 +103,6 @@ def test_health_degraded_for_stale_kline(pg_dsn: str):
     _seed_kline_sync_state(pg_dsn, stale)
     payload, status_code = collect_health(
         dsn=pg_dsn,
-        kronos_status={"loaded": False, "loading": False},
         job_stats=lambda: {
             "queued": 0,
             "running": 0,
@@ -119,7 +121,6 @@ def test_health_error_when_core_db_unavailable():
     bad_dsn = "postgresql://alpha:supersecret@127.0.0.1:1/nonexistent_alpha"
     payload, status_code = collect_health(
         dsn=bad_dsn,
-        kronos_status={"loaded": False, "loading": False},
         job_stats=lambda: {
             "queued": 0,
             "running": 0,
@@ -145,7 +146,6 @@ def test_health_degraded_when_job_stats_fail(pg_dsn: str):
 
     payload, status_code = collect_health(
         dsn=pg_dsn,
-        kronos_status={"loaded": False, "loading": False},
         job_stats=broken_stats,
         task_states=_running_tasks(),
     )
@@ -164,9 +164,6 @@ class _FakeTask:
 def _health_app(dsn: str) -> TestClient:
     container = SimpleNamespace(
         database_url=dsn,
-        kronos_service=SimpleNamespace(
-            status=lambda: {"loaded": False, "loading": False}
-        ),
         job_manager=SimpleNamespace(
             stats=lambda: {
                 "queued": 1,
@@ -186,7 +183,6 @@ def _health_app(dsn: str) -> TestClient:
         "minute_sync_task",
         "hermes_task",
         "monitor_task",
-        "predict_funnel_task",
         "hot_stock_ai_task",
     ):
         setattr(app.state, key, _FakeTask(key == "ticker_task"))
@@ -248,11 +244,11 @@ def test_full_app_health_and_request_id(monkeypatch, tmp_path: Path, pg_dsn: str
         assert payload["checks"]["database"]["status"] == "ok"
         assert payload["checks"]["database"]["dsn"] == redact_dsn(pg_dsn)
         assert payload["checks"]["database"]["latency_ms"] >= 0.0
+        assert len(payload["checks"]["background_tasks"]["tasks"]) == 6
         assert "分钟线同步" in payload["checks"]["background_tasks"]["tasks"]
-        assert set(payload["checks"]) >= {
+        assert set(payload["checks"]) == {
             "database",
             "background_tasks",
-            "kronos",
             "kline_data",
             "jobs",
         }

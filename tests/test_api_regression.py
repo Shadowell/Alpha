@@ -119,36 +119,8 @@ class TestFunnel:
 
 
 # ─────────────────────────────────────────────
-# 4. 预测选股 + Kronos
+# 4. 热门股票智能分析
 # ─────────────────────────────────────────────
-
-class TestPredict:
-    def test_predict_funnel(self, client):
-        r = client.get("/api/predict-funnel")
-        assert r.status_code == 200
-        data = r.json()
-        assert isinstance(data, dict)
-
-    def test_predict_funnel_config(self, client):
-        r = client.get("/api/predict-funnel/config")
-        assert r.status_code == 200
-        data = r.json()
-        assert isinstance(data, dict)
-
-    def test_predict_funnel_config_update(self, client):
-        """读旧值 → 回写同值（非破坏性）"""
-        r = client.get("/api/predict-funnel/config")
-        cfg = r.json()
-        # 只回写一个允许的字段
-        payload = {"feishu_enabled": bool(cfg.get("feishu_enabled", False))}
-        r2 = client.post("/api/predict-funnel/config", json=payload)
-        assert r2.status_code == 200
-
-    def test_kronos_predict(self, client):
-        """Kronos 预测首次请求会加载模型，可能需要 30 秒。"""
-        r = client.get(f"/api/predict/{TEST_SYMBOL}/kronos?lookback=30&horizon=3", timeout=120)
-        # 空缓存返回 400；模型运行环境未就绪返回 503。
-        assert r.status_code in (200, 400, 503)
 
 
 class TestHotStockAI:
@@ -417,8 +389,8 @@ class TestSystemObservability:
         assert r.status_code in (200, 503)
         data = r.json()
         assert data["status"] in ("ok", "degraded", "error")
-        assert set(data["checks"]) >= {
-            "database", "background_tasks", "kronos", "kline_data", "jobs",
+        assert set(data["checks"]) == {
+            "database", "background_tasks", "kline_data", "jobs",
         }
         # 回归环境数据库必须可读；数据未同步允许 degraded
         assert data["checks"]["database"]["status"] == "ok"
@@ -462,8 +434,8 @@ class TestRequestValidation:
         r = client.post("/api/paper/buy", json={"symbol": "600519", "qty": "abc"})
         assert r.status_code == 422
 
-    def test_predict_config_invalid(self, client):
-        r = client.post("/api/predict-funnel/config", json={"top_k_boards": 0})
+    def test_hot_stock_ai_config_invalid(self, client):
+        r = client.post("/api/strategy/hot-stock-ai/config", json={"top_n": 1})
         assert r.status_code == 422
 
     def test_custom_strategy_invalid_rule(self, client):

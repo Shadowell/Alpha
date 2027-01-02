@@ -1,5 +1,4 @@
-# Full Alpha installation: API/data runtime + Kronos + MCP + training backends.
+# Full Alpha installation: API/data runtime + MCP + training backends.
 -r requirements-base.txt
--r requirements-kronos.txt
 -r requirements-mcp.txt
 -r requirements-training.txt

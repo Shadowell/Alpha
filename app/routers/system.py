@@ -17,7 +17,6 @@ _HEALTH_TASK_KEYS = (
     "minute_sync_task",
     "hermes_task",
     "monitor_task",
-    "predict_funnel_task",
     "hot_stock_ai_task",
 )
 
@@ -35,7 +34,6 @@ def _task_states(app_state) -> dict[str, bool | None]:
 async def health(request: Request, container: ServiceContainer = Depends(get_container)):
     payload, http_status = collect_health(
         dsn=container.database_url,
-        kronos_status=container.kronos_service.status(),
         job_stats=container.job_manager.stats,
         task_states=_task_states(request.app.state),
     )

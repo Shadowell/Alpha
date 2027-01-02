@@ -192,37 +192,3 @@ async def notify_sync_complete(
         "trade_date": trade_date,
         "mode": mode,
     }
-
-
-async def notify_predict_top(
-    trade_date: str,
-    top_entries: list[dict],
-    meta: dict,
-) -> dict:
-    """预测选股 Top 推送 — 卡片样式。"""
-    lines = []
-    for i, e in enumerate(top_entries[:10], start=1):
-        boards = "、".join(b["name"] for b in e.get("boards", [])[:2]) or "-"
-        lines.append(
-            f"`{i:>2}` **{e['name']}**({e['symbol']})  高 +{e['pred_max_high_pct']:.1f}%  "
-            f"收 +{e['pred_last_close_pct']:.1f}%  · {boards}"
-        )
-    elapsed = meta.get("elapsed_sec", 0)
-    boards_used = meta.get("boards_used", 0)
-    stocks_scanned = meta.get("stocks_scanned", 0)
-
-    card = (
-        CardBuilder(title="🔮 预测选股 Top 10", subtitle=f"交易日 {trade_date}", template="purple")
-        .add_kv_inline(
-            [
-                ("板块", f"{boards_used}"),
-                ("个股", f"{stocks_scanned}"),
-                ("耗时", f"{elapsed}s"),
-            ]
-        )
-        .add_hr()
-        .add_markdown("\n".join(lines) if lines else "_无预测结果_")
-        .add_note(f"Kronos · {meta.get('kronos_device', 'unknown')}")
-        .build()
-    )
-    return await send_feishu_card(card)

@@ -1,11 +1,10 @@
-# Alpha — A-share quant screening (API / data runtime with Kronos CPU inference)
+# Alpha — A-share quant screening (API / data runtime)
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/home/alpha \
-    HF_HOME=/root/.cache/huggingface \
     APP_USER=alpha \
     APP_UID=10001 \
     APP_GID=10001
@@ -25,15 +24,10 @@ RUN groupadd --gid "$APP_GID" "$APP_USER" \
     && useradd --uid "$APP_UID" --gid "$APP_GID" --create-home \
         --shell /usr/sbin/nologin "$APP_USER"
 
-# CPU-only torch first so the kronos requirement is already satisfied
-# (kronos_predict_service defaults to device="cpu"; avoids the multi-GB CUDA image).
-COPY requirements-kronos.txt ./requirements-kronos.txt
-RUN pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-# API / data runtime + Kronos + MCP. Training backend (lightgbm) stays optional.
+# API / data runtime + MCP. Training backend (lightgbm) stays optional.
 COPY requirements-base.txt ./requirements-base.txt
 COPY requirements-mcp.txt ./requirements-mcp.txt
-RUN pip install -r requirements-base.txt -r requirements-kronos.txt -r requirements-mcp.txt
+RUN pip install -r requirements-base.txt -r requirements-mcp.txt
 
 COPY app/ ./app/
 COPY strategy/ ./strategy/
@@ -42,12 +36,10 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Writable directories for the non-root user. /app/data and /app/logs are
 # normally overridden by compose volumes; the entrypoint re-chowns those at
-# startup. /root/.cache/huggingface stays the HF_HOME path so the existing
-# compose named volume keeps working; /root only needs traversal (o+x).
+# startup.
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
-    && mkdir -p /app/data /app/logs /root/.cache/huggingface \
-    && chown -R "$APP_UID:$APP_GID" /app/data /app/logs /root/.cache/huggingface \
-    && chmod 0755 /root
+    && mkdir -p /app/data /app/logs \
+    && chown -R "$APP_UID:$APP_GID" /app/data /app/logs
 
 EXPOSE 18888
 

@@ -30,17 +30,14 @@ from app.services.paths import DATA_DIR
 from app.services.jobs import JobManager
 from app.services.kline_cache_service import KlineCacheService
 from app.services.kline_store import KlineSQLiteStore
-from app.services.kronos_predict_service import KronosPredictService
 from app.services.alt_sentiment import AltSentimentService, AltSentimentStore
 from app.services.limit_board_service import LimitBoardService
 from app.services.market_data_client import EastmoneyMarketDataClient
-from app.services.market_session import resolve_market_session
 from app.services.notice_service import NoticeService
 from app.services.observability import BackgroundTaskRegistry
 from app.services.paper_trading import PaperTradingService
 from app.services.pg_migrations import migrate_all
 from app.services.pg_pool import close_all_pools, resolve_database_url
-from app.services.predict_funnel_service import PredictFunnelService
 from app.services.quiet_breakout_scanner import QuietBreakoutScanner
 from app.services.realtime import RealtimeHub
 from app.services.time_utils import now_cn
@@ -60,9 +57,7 @@ COMPAT_ALIASES = {
     "service",
     "notice_service",
     "hub",
-    "kronos_service",
     "paper_trading",
-    "predict_funnel_service",
     "tradingagents_adapter",
     "hot_stock_ai_service",
     "first_limit_alpha_service",
@@ -96,7 +91,6 @@ LOOP_TASK_KEYS = (
     "minute_sync_task",
     "hermes_task",
     "monitor_task",
-    "predict_funnel_task",
     "hot_stock_ai_task",
 )
 
@@ -128,9 +122,7 @@ class ServiceContainer:
     funnel_service: FunnelService
     notice_service: NoticeService
     hub: RealtimeHub
-    kronos_service: KronosPredictService
     paper_trading: PaperTradingService
-    predict_funnel_service: PredictFunnelService
     tradingagents_adapter: TradingAgentsAdapter
     hot_stock_ai_service: HotStockAIService
     first_limit_alpha_service: FirstLimitAlphaService
@@ -258,50 +250,6 @@ class ServiceContainer:
                 log.exception("ticker loop error: %s", exc)
             await asyncio.sleep(60)
 
-    async def predict_funnel_scheduler_loop(self) -> None:
-        """收盘后 16:15 自动触发预测选股扫描（每日一次，仅交易日）。"""
-        await asyncio.sleep(60)
-        last_run_date: str | None = None
-        while True:
-            try:
-                service = self.predict_funnel_service
-                cfg = service.get_config()
-                if cfg.get("auto_after_close"):
-                    n = now_cn()
-                    today = n.date().isoformat()
-                    if n.hour == 16 and 15 <= n.minute < 30 and last_run_date != today:
-                        try:
-                            session = await resolve_market_session(self.provider, now=n)
-                            is_trading_day = bool(session.get("is_trading_day"))
-                        except Exception as exc:  # noqa: BLE001 — 日历不可用退化为工作日近似
-                            log.warning(
-                                "predict funnel resolve_market_session failed: %s", exc
-                            )
-                            is_trading_day = n.weekday() < 5
-                        if not is_trading_day:
-                            last_run_date = today
-                        else:
-                            snap = service.get_snapshot()
-                            if (snap.get("trade_date") != today) or not snap.get(
-                                "entries"
-                            ):
-                                log.info(
-                                    "predict funnel scheduled auto run at %s",
-                                    n.isoformat(),
-                                )
-                                try:
-                                    await service.run(trigger="auto")
-                                    last_run_date = today
-                                except Exception as exc:  # noqa: BLE001 — 单次调度失败下次重试
-                                    log.exception(
-                                        "predict funnel scheduled run failed: %s", exc
-                                    )
-                            else:
-                                last_run_date = today
-            except Exception as exc:  # noqa: BLE001 — 调度循环必须存活
-                log.exception("predict funnel scheduler error: %s", exc)
-            await asyncio.sleep(300)
-
     async def hot_stock_ai_scheduler_loop(self) -> None:
         """热门股票智能分析自动刷新，每 60s 检查一次是否到达配置刷新窗口。"""
         await asyncio.sleep(90)
@@ -405,20 +353,13 @@ def build_container(
         provider=provider,
     )
     hub = RealtimeHub()
-    kronos_service = KronosPredictService(kline_store=kline_store, provider=provider)
     paper_trading = PaperTradingService(dsn=dsn)
-    predict_funnel_service = PredictFunnelService(
-        provider=provider,
-        kronos_service=kronos_service,
-        state_store=funnel_service.state_store,
-    )
     tradingagents_adapter = TradingAgentsAdapter(
         runtime_root=directory / "tradingagents_runtime"
     )
     hot_stock_ai_service = HotStockAIService(
         provider=provider,
         kline_store=kline_store,
-        kronos_service=kronos_service,
         state_store=funnel_service.state_store,
         tradingagents_adapter=tradingagents_adapter,
     )
@@ -447,7 +388,6 @@ def build_container(
         funnel_service=funnel_service,
         notice_service=notice_service,
         kline_cache_service=kline_cache_service,
-        kronos_service=kronos_service,
     )
 
     job_store = JobStore(dsn=dsn)
@@ -473,9 +413,7 @@ def build_container(
         funnel_service=funnel_service,
         notice_service=notice_service,
         hub=hub,
-        kronos_service=kronos_service,
         paper_trading=paper_trading,
-        predict_funnel_service=predict_funnel_service,
         tradingagents_adapter=tradingagents_adapter,
         hot_stock_ai_service=hot_stock_ai_service,
         first_limit_alpha_service=first_limit_alpha_service,
