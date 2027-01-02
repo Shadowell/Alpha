@@ -1,2 +1,2 @@
 # Optional standalone MCP server runtime.
-mcp==2.3.0
+mcp==2.4.1
