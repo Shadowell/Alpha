@@ -312,8 +312,6 @@ def _baseline_rate(label_frame: pd.DataFrame, head: str, tier: str) -> dict[str,
     随机口径 = 0.5 之外的先验，即该 head 在全池的边际分布。
     """
 
-    from .tiers import board_tier_of
-
     column = {
         "p_promotion_step": ("is_1_to_2", "is_2_to_3", "is_3_to_4"),
         "p_continue": ("is_continuation",),

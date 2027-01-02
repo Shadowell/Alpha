@@ -18,7 +18,7 @@ docker compose up -d --remove-orphans
 
 echo "[deploy] health check"
 for attempt in $(seq 1 60); do
-  if curl -fsS --max-time 3 http://127.0.0.1:18888/ >/dev/null 2>&1; then
+  if curl -fsS --max-time 5 http://127.0.0.1:18888/api/health -o /dev/null -w '%{http_code}' 2>/dev/null | grep -qx '200'; then
     echo "[deploy] healthy after ${attempt} checks"
     docker compose ps
     exit 0

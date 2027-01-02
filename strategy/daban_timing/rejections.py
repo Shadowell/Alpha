@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .constraints import AllocationDecision, AllocationResult
+from .constraints import AllocationResult
 from .models import to_float
 
 

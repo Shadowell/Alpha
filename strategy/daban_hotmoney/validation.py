@@ -31,6 +31,7 @@ P3 属研究性质：**不达标就不上线**。本模块把 issue 的验收标
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import statistics
@@ -42,6 +43,7 @@ from typing import Any, Iterable, Sequence
 from strategy.daban_hotmoney.factors import HotMoneyFactorConfig, build_hot_money_factors
 from strategy.daban_hotmoney.follow import (
     FollowConfig,
+    assert_entry_scene,
     build_follow_signals,
     explain_stock_hot_money,
 )

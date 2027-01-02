@@ -3,6 +3,8 @@ name: Python Tests
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -37,7 +39,7 @@ jobs:
           pip check
 
       - name: Ruff lint
-        run: ruff check app tests
+        run: ruff check app strategy tests
 
       - name: Ruff format check (migrated modules)
         # Repo-wide `ruff format` is pending; the gate covers the SQLite/Kronos/

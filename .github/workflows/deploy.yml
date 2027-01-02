@@ -1,7 +1,9 @@
 name: Deploy Alpha
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Python Tests"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -20,28 +22,60 @@ concurrency:
 
 jobs:
   deploy:
+    if: >-
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: [self-hosted, alpha-production]
     timeout-minutes: 60
 
     steps:
       - name: Require main branch
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
-          test "${GITHUB_REF}" = "refs/heads/main"
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            test "${WORKFLOW_RUN_HEAD_BRANCH}" = "main"
+            test "${WORKFLOW_RUN_HEAD_REPO}" = "${GITHUB_REPOSITORY}"
+            case "${WORKFLOW_RUN_EVENT}" in
+              push|workflow_dispatch) ;;
+              *)
+                echo "refusing workflow_run event: ${WORKFLOW_RUN_EVENT}" >&2
+                exit 1
+                ;;
+            esac
+          else
+            test "${GITHUB_REF}" = "refs/heads/main"
+          fi
 
       - name: Check deployment gate
         id: gate
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
           FORCE_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_deploy == true }}
         run: |
           set -euo pipefail
-          current_sha="${GITHUB_SHA}"
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            TARGET_SHA="${WORKFLOW_RUN_HEAD_SHA}"
+          else
+            TARGET_SHA="${DISPATCH_SHA}"
+          fi
+          test -n "${TARGET_SHA}"
+          echo "target_sha=${TARGET_SHA}" >> "${GITHUB_OUTPUT}"
           last_sha="$(cat /opt/alpha/deploy/last_deployed_sha 2>/dev/null | tr -d '[:space:]' || true)"
-          echo "current_sha=${current_sha}"
+          echo "target_sha=${TARGET_SHA}"
           echo "last_deployed_sha=${last_sha:-<none>}"
           if [ "${FORCE_DEPLOY}" = "true" ]; then
             echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
-          elif [ "${last_sha}" = "${current_sha}" ]; then
+          elif [ "${last_sha}" = "${TARGET_SHA}" ]; then
             echo "should_deploy=false" >> "${GITHUB_OUTPUT}"
           else
             echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
@@ -55,7 +89,7 @@ jobs:
         if: ${{ steps.gate.outputs.should_deploy == 'true' }}
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.gate.outputs.target_sha }}
           fetch-depth: 1
           clean: true
 
@@ -84,14 +118,28 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsS --max-time 25 --retry 2 --retry-delay 2 http://127.0.0.1:18888/ >/dev/null
+          health_resp="$(curl -fsS --max-time 25 --retry 2 --retry-delay 2 -w '\n%{http_code}' http://127.0.0.1:18888/api/health)"
+          health_code="$(printf '%s\n' "${health_resp}" | tail -n 1)"
+          health_json="$(printf '%s\n' "${health_resp}" | sed '$d')"
+          test "${health_code}" = "200"
+          printf '%s' "${health_json}" | python3 -c '
+          import json, sys
+          payload = json.load(sys.stdin)
+          status = payload.get("status")
+          if not status or status == "error":
+              raise SystemExit(f"unhealthy /api/health status: {status!r}")
+          print(f"/api/health ok (status={status})")
+          '
           curl -fsS --max-time 25 --retry 2 --retry-delay 2 http://127.0.0.1:18888/api/jobs/kline-cache/enrichment-status >/dev/null
           curl -fsS --max-time 25 --retry 2 --retry-delay 2 http://127.0.0.1:18888/api/strategy/rules >/dev/null
           echo "alpha smoke checks passed"
 
       - name: Record deployed SHA
         if: ${{ steps.gate.outputs.should_deploy == 'true' }}
+        env:
+          TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
         run: |
           set -euo pipefail
           mkdir -p /opt/alpha/deploy
-          printf '%s\n' "${GITHUB_SHA}" > /opt/alpha/deploy/last_deployed_sha
+          printf '%s\n' "${TARGET_SHA}" > /opt/alpha/deploy/last_deployed_sha
           cat /opt/alpha/deploy/last_deployed_sha

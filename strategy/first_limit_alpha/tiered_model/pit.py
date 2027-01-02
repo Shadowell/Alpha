@@ -250,7 +250,6 @@ def attach_factors(
     dropped_future = int((right["_pit_key"] > last_label_key).sum())
     right = right.sort_values([symbol, "_pit_key"], kind="mergesort")
 
-    payload_cols = [symbol, "_pit_key", "_pit_as_of", *features]
     right["_pit_as_of"] = right[factor_date].astype(str)
     left[symbol] = left[symbol].astype(str)
 
@@ -407,7 +406,6 @@ __all__ = [
     "attach_factors",
     "find_leakage_columns",
     "is_missing_column",
-    "left_date_max",
     "missing_ratio_report",
     "select_factor_features",
 ]

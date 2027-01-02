@@ -15,7 +15,7 @@ E. 交互项：``concept_heat_x_fd_ratio``、``board_position_x_market_regime``�
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd

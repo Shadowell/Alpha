@@ -62,10 +62,9 @@ def evaluate_tier_predictions(
     y = pd.to_numeric(frame[y_col], errors="coerce").to_numpy()
     p = pd.to_numeric(frame[prob_col], errors="coerce").to_numpy()
     s = pd.to_numeric(frame[score_col], errors="coerce").to_numpy()
-    r = pd.to_numeric(frame[return_col], errors="coerce").to_numpy()
 
     valid = np.isfinite(y) & np.isfinite(p) & np.isfinite(s)
-    y_v, p_v, s_v = y[valid], p[valid], s[valid]
+    y_v, p_v = y[valid], p[valid]
     rel = reliability_curve(y_v, p_v)
     auc = roc_auc_score_binary(y_v, p_v)
 
