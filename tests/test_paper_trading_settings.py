@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
+from datetime import datetime
 
 import pytest
 
@@ -9,6 +12,7 @@ from app.services.paper_trading import (
     DEFAULT_MIN_COMMISSION,
     DEFAULT_SLIPPAGE_RATE,
     DEFAULT_STAMP_TAX_RATE,
+    SETTINGS_KV_KEY,
     PaperTradingService,
 )
 
@@ -110,3 +114,187 @@ def test_unknown_keys_are_ignored_for_backward_compatibility(service):
     service.update_settings(unknown_field=123, commission_rate=0.002)
 
     assert service.get_settings()["commission_rate"] == pytest.approx(0.002)
+
+
+def test_summary_total_asset_does_not_double_count_fees(tmp_path):
+    svc = PaperTradingService(tmp_path / "paper.db")
+    svc.update_settings(
+        commission_rate=0.001,
+        min_commission=5.0,
+        stamp_tax_rate=0.001,
+        slippage_rate=0.0,
+    )
+
+    # 持仓 1（已平仓）：10 元买 1000 股（buy_fee=10），12 元卖 1000 股（sell_fee=12+12=24）
+    # realized_pnl = (12 - 10) * 1000 - (10 + 24) = 1966.0
+    pos1 = svc.open_position("600001", "已平仓样本", 10.0, qty=1000)
+    closed1 = svc.close_position(pos1["id"], 12.0)
+    assert closed1 is not None
+    assert closed1["realized_pnl"] == pytest.approx(1966.0)
+
+    # 持仓 2（未平仓）：20 元买 500 股（buy_fee=10），最新价 22 元（est_sell_fee=11+11=22）
+    # float_pnl = (22 - 20) * 500 - (10 + 22) = 968.0
+    svc.open_position("600002", "持仓中样本", 20.0, qty=500)
+    svc.update_prices({"600002": 22.0})
+
+    summary = svc.get_summary()
+    assert summary["total_realized_pnl"] == pytest.approx(1966.0)
+    assert summary["total_float_pnl"] == pytest.approx(968.0)
+    assert summary["total_fee"] == pytest.approx(66.0)
+    assert summary["total_asset"] == pytest.approx(
+        summary["initial_capital"] + 1966.0 + 968.0
+    )
+
+
+def test_summary_max_drawdown_uses_chronological_close_order(tmp_path, monkeypatch):
+    svc = PaperTradingService(tmp_path / "paper.db")
+    svc.update_settings(
+        commission_rate=0.0,
+        min_commission=0.0,
+        stamp_tax_rate=0.0,
+        slippage_rate=0.0,
+    )
+
+    trades = [
+        (
+            "600001",
+            10.0,
+            15.0,
+            "2026-10-12T10:00:00+08:00",
+        ),  # +5000, cum=5000, peak=5000
+        ("600002", 10.0, 8.5, "2026-10-13T10:00:00+08:00"),  # -1500, cum=3500, dd=1500
+        (
+            "600003",
+            10.0,
+            13.0,
+            "2026-10-14T10:00:00+08:00",
+        ),  # +3000, cum=6500, peak=6500
+        ("600004", 10.0, 6.0, "2026-10-15T10:00:00+08:00"),  # -4000, cum=2500, dd=4000
+        ("600005", 10.0, 8.0, "2026-10-16T10:00:00+08:00"),  # -2000, cum=500,  dd=6000
+        ("600006", 10.0, 11.0, "2026-10-17T10:00:00+08:00"),  # +1000, cum=1500, dd=5000
+    ]
+    closed_updates: list[tuple[str, str]] = []
+    for symbol, buy_px, sell_px, closed_at in trades:
+        pos = svc.open_position(symbol, symbol, buy_px, qty=1000)
+        svc.close_position(pos["id"], sell_px)
+        closed_updates.append((closed_at, pos["id"]))
+
+    conn = sqlite3.connect(str(tmp_path / "paper.db"))
+    try:
+        conn.executemany(
+            "UPDATE paper_positions SET closed_at = ? WHERE id = ?",
+            closed_updates,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    closed = svc.get_closed_positions(limit=10)
+    assert [p["closed_at"] for p in closed] == [t[3] for t in reversed(trades)]
+
+    summary = svc.get_summary()
+    assert summary["total_realized_pnl"] == pytest.approx(1500.0)
+    assert summary["max_drawdown"] == pytest.approx(6000.0)
+
+    # 即使上游返回顺序错乱，也必须按 closed_at 正序计算：
+    # 正序 [+2000, -3000, -1000] -> peak=2000, 最低=-2000 -> max_drawdown=4000
+    # （若未排序按 [-1000, +2000, -3000] 算会错得 3000）
+    unordered = [
+        {"closed_at": "2026-10-03T10:00:00+08:00", "realized_pnl": -1000.0},
+        {"closed_at": "2026-10-01T10:00:00+08:00", "realized_pnl": 2000.0},
+        {"closed_at": "2026-10-02T10:00:00+08:00", "realized_pnl": -3000.0},
+    ]
+    monkeypatch.setattr(svc, "get_closed_positions", lambda limit=50: unordered)
+    assert svc.get_summary()["max_drawdown"] == pytest.approx(4000.0)
+
+
+def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
+    db_path = tmp_path / "paper.db"
+    svc1 = PaperTradingService(db_path)
+    svc1.update_settings(
+        commission_rate=0.0005,
+        min_commission=8.0,
+        stamp_tax_rate=0.001,
+        slippage_rate=0.002,
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT value_json, updated_at FROM kv_store WHERE key = ?",
+            (SETTINGS_KV_KEY,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert json.loads(row[0]) == {
+        "commission_rate": 0.0005,
+        "min_commission": 8.0,
+        "stamp_tax_rate": 0.001,
+        "slippage_rate": 0.002,
+    }
+    parsed_ts = datetime.fromisoformat(row[1])
+    assert parsed_ts.tzinfo is not None
+
+    # 跨新建实例加载
+    svc2 = PaperTradingService(db_path)
+    assert svc2.get_settings() == svc1.get_settings()
+
+    # 部分更新同样持久化，且非法更新不污染 kv_store
+    svc2.update_settings(commission_rate=0.0008)
+    with pytest.raises(ValueError, match="slippage_rate"):
+        svc2.update_settings(commission_rate=0.003, slippage_rate=0.9)
+
+    svc3 = PaperTradingService(db_path)
+    assert svc3.get_settings() == {
+        "commission_rate": 0.0008,
+        "min_commission": 8.0,
+        "stamp_tax_rate": 0.001,
+        "slippage_rate": 0.002,
+    }
+
+    # kv_store 写入非法 JSON 时回退默认值
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "UPDATE kv_store SET value_json = ? WHERE key = ?",
+            ("{invalid-json", SETTINGS_KV_KEY),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    svc_bad_json = PaperTradingService(db_path)
+    assert svc_bad_json.get_settings() == {
+        "commission_rate": DEFAULT_COMMISSION_RATE,
+        "min_commission": DEFAULT_MIN_COMMISSION,
+        "stamp_tax_rate": DEFAULT_STAMP_TAX_RATE,
+        "slippage_rate": DEFAULT_SLIPPAGE_RATE,
+    }
+
+    # kv_store 中个别字段越界或类型非法时，非法字段回退默认值，合法字段正常加载
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "UPDATE kv_store SET value_json = ? WHERE key = ?",
+            (
+                json.dumps(
+                    {
+                        "commission_rate": -0.5,
+                        "min_commission": 12.0,
+                        "stamp_tax_rate": "not-a-number",
+                        "slippage_rate": True,
+                    }
+                ),
+                SETTINGS_KV_KEY,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    svc_partial_invalid = PaperTradingService(db_path)
+    assert svc_partial_invalid.get_settings() == {
+        "commission_rate": DEFAULT_COMMISSION_RATE,
+        "min_commission": 12.0,
+        "stamp_tax_rate": DEFAULT_STAMP_TAX_RATE,
+        "slippage_rate": DEFAULT_SLIPPAGE_RATE,
+    }

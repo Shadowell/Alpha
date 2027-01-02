@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import uuid
@@ -31,9 +32,12 @@ SETTINGS_LIMITS: dict[str, tuple[float, float]] = {
     "stamp_tax_rate": (0.0, 1.0),
     "slippage_rate": (0.0, 0.1),
 }
+SETTINGS_KV_KEY = "paper_trading_settings"
 
 
 def _coerce_setting(name: str, value: Any, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number between {minimum} and {maximum}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -82,8 +86,57 @@ class PaperTradingService:
         # funnel_state.db is shared with SQLiteStateStore: both stores run the
         # same migration registry so PRAGMA user_version stays consistent.
         migrate_database(self.db_path, FUNNEL_DB_MIGRATIONS)
+        self._load_settings()
 
-    def update_settings(self, **kwargs):
+    def _load_settings(self) -> None:
+        """从 kv_store 加载已持久化的费用配置，不存在或非法时回退默认值。"""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT value_json FROM kv_store WHERE key = ?",
+                (SETTINGS_KV_KEY,),
+            ).fetchone()
+        except sqlite3.Error:
+            return
+        finally:
+            conn.close()
+        if row is None:
+            return
+        try:
+            raw = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for name, (minimum, maximum) in SETTINGS_LIMITS.items():
+            if name not in raw:
+                continue
+            try:
+                value = _coerce_setting(name, raw[name], minimum, maximum)
+            except ValueError:
+                continue
+            setattr(self, name, value)
+
+    def _save_settings(self, settings: dict[str, float]) -> None:
+        payload = json.dumps(settings, ensure_ascii=False)
+        updated_at = now_cn().isoformat()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO kv_store (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (SETTINGS_KV_KEY, payload, updated_at),
+                )
+        finally:
+            conn.close()
+
+    def update_settings(self, **kwargs: Any) -> None:
         """Update fee settings atomically after range validation.
 
         Raises ``ValueError`` for unknown types, NaN/inf or out-of-range
@@ -94,10 +147,15 @@ class PaperTradingService:
         for name, (minimum, maximum) in SETTINGS_LIMITS.items():
             if name in kwargs:
                 validated[name] = _coerce_setting(name, kwargs[name], minimum, maximum)
+        if not validated:
+            return
+        next_settings = self.get_settings()
+        next_settings.update(validated)
+        self._save_settings(next_settings)
         for name, value in validated.items():
             setattr(self, name, value)
 
-    def get_settings(self) -> dict:
+    def get_settings(self) -> dict[str, float]:
         return {
             "commission_rate": self.commission_rate,
             "min_commission": self.min_commission,
@@ -289,9 +347,13 @@ class PaperTradingService:
 
         total_trades = len(closed)
         initial_capital = 1_000_000
-        total_asset = initial_capital + total_realized + total_float_pnl - total_fee
+        # total_realized 与 total_float_pnl 均已扣除买入/卖出费用，不能重复减 total_fee
+        total_asset = initial_capital + total_realized + total_float_pnl
 
-        rpnl_list = [p.get("realized_pnl") or 0 for p in closed]
+        closed_chronological = sorted(
+            reversed(closed), key=lambda p: str(p.get("closed_at") or "")
+        )
+        rpnl_list = [p.get("realized_pnl") or 0 for p in closed_chronological]
         max_drawdown = 0.0
         if rpnl_list:
             cumulative = 0.0

@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+from fastapi import HTTPException
 
 import app.routers.paper as paper_routes
+from app.models import PaperBuyRequest, PaperSellRequest
+from app.services import market_session, time_utils
 from app.services.paper_trading import PaperTradingService
+
+CN = ZoneInfo("Asia/Shanghai")
 
 
 def _hanging_provider():
@@ -44,3 +54,100 @@ def test_paper_summary_returns_db_records_when_realtime_times_out(monkeypatch, t
 
     assert payload["open_count"] == 1
     assert "timeout" in payload["price_source"]
+
+
+class _CalendarQuoteProvider:
+    realtime_snapshot_source = "em_live"
+
+    def __init__(self, trade_days: list[str], price: float = 10.5):
+        self._trade_days = trade_days
+        self._price = price
+
+    async def get_trade_days(self):
+        return pd.DataFrame({"trade_date": self._trade_days})
+
+    async def get_realtime_snapshot(self, *args, **kwargs):
+        return pd.DataFrame({"代码": ["600001"], "最新价": [self._price]})
+
+
+def test_paper_buy_and_sell_blocked_on_statutory_holiday(monkeypatch, tmp_path: Path):
+    # 2026-10-01 为周四（工作日盘中 10:12），但属于国庆法定节假日，不在交易日历内
+    holiday_now = datetime(2026, 10, 1, 10, 12, tzinfo=CN)
+    monkeypatch.setattr(market_session, "now_cn", lambda: holiday_now)
+
+    paper = PaperTradingService(tmp_path / "paper.db")
+    existing = paper.open_position("600001", "浦发银行", 10.0, qty=100)
+    provider = _CalendarQuoteProvider(
+        ["2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09"]
+    )
+    container = SimpleNamespace(paper_trading=paper, provider=provider)
+
+    with pytest.raises(HTTPException) as buy_exc:
+        asyncio.run(
+            paper_routes.paper_buy(
+                PaperBuyRequest(symbol="600001", name="浦发银行", qty=100),
+                container,
+            )
+        )
+    assert buy_exc.value.status_code == 400
+    assert "非交易时段" in str(buy_exc.value.detail)
+    assert len(paper.get_open_positions()) == 1
+
+    with pytest.raises(HTTPException) as sell_exc:
+        asyncio.run(
+            paper_routes.paper_sell(
+                PaperSellRequest(position_id=existing["id"]),
+                container,
+            )
+        )
+    assert sell_exc.value.status_code == 400
+    assert "非交易时段" in str(sell_exc.value.detail)
+    assert len(paper.get_open_positions()) == 1
+
+
+def test_paper_buy_and_sell_allowed_on_trading_day_and_degrade_safely(
+    monkeypatch, tmp_path: Path
+):
+    trading_now = datetime(2026, 10, 8, 10, 12, tzinfo=CN)
+    monkeypatch.setattr(market_session, "now_cn", lambda: trading_now)
+
+    paper = PaperTradingService(tmp_path / "paper.db")
+    provider = _CalendarQuoteProvider(["2026-09-30", "2026-10-08", "2026-10-09"])
+    container = SimpleNamespace(paper_trading=paper, provider=provider)
+
+    buy_resp = asyncio.run(
+        paper_routes.paper_buy(
+            PaperBuyRequest(symbol="600001", name="浦发银行", qty=100),
+            container,
+        )
+    )
+    assert buy_resp["success"] is True
+    pos_id = buy_resp["position"]["id"]
+
+    sell_resp = asyncio.run(
+        paper_routes.paper_sell(
+            PaperSellRequest(position_id=pos_id),
+            container,
+        )
+    )
+    assert sell_resp["success"] is True
+
+    # provider 无 get_trade_days 时安全退化到 _is_a_market_open()
+    monkeypatch.setattr(time_utils, "now_cn", lambda: trading_now)
+    assert asyncio.run(paper_routes._is_a_market_open_async(SimpleNamespace())) is True
+
+    weekend_now = datetime(2026, 10, 10, 10, 12, tzinfo=CN)
+    monkeypatch.setattr(time_utils, "now_cn", lambda: weekend_now)
+    assert asyncio.run(paper_routes._is_a_market_open_async(SimpleNamespace())) is False
+
+    # resolve_market_session 意外报错时安全退化到 _is_a_market_open()
+    async def broken_resolve(_provider):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(market_session, "resolve_market_session", broken_resolve)
+    monkeypatch.setattr(time_utils, "now_cn", lambda: trading_now)
+    assert asyncio.run(paper_routes._is_a_market_open_async(provider)) is True
+
+    # 同步测试 monkeypatch _is_a_market_open 返回 False 时直接拦截
+    monkeypatch.setattr(paper_routes, "_is_a_market_open", lambda: False)
+    assert asyncio.run(paper_routes._is_a_market_open_async(provider)) is False
