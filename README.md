@@ -33,7 +33,7 @@
 | Kronos prediction | K-line forecast inference integrated into the research UI and APIs |
 | Hermes Agent + MCP | Scheduled post-market review, announcement review, and live monitoring |
 | Paper trading | Simulated execution for strategy validation without live capital |
-| FastAPI + Web UI | 50+ REST endpoints, WebSocket snapshots, and an 8-tab dark dashboard |
+| FastAPI + Web UI | 105 REST endpoints, WebSocket snapshots, and an 8-tab dark dashboard |
 
 **Why it matters for the OSS ecosystem:** most open quant stacks are US/crypto-centric. Alpha fills a practical gap for A-share research—local data pipelines, LLM-agent workflows, and reproducible screening loops that researchers and builders can fork, audit, and extend under MIT.
 
@@ -79,18 +79,18 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 │  │  存储层      │    │  KronosPredictService  K线预测推理           │  │
 │  │             │    │  HotStockAIService     热门股智能分析        │  │
 │  │             │    │  HermesRuntime         Agent调度+LLM推理     │  │
-│  │  SQLite ×3  │◀──▶│  HermesMemory          任务/监控记忆持久化  │  │
+│  │  SQLite ×4  │◀──▶│  HermesMemory          任务/监控记忆持久化  │  │
 │  │  市场K线    │    │  JobStore/Manager      长任务队列与进度       │  │
-│  │  漏斗状态   │    │                                             │  │
-│  │  任务队列   │    │                                             │  │
+│  │  漏斗状态   │    │  LimitBoard/AltSent    打板数据与另类情绪     │  │
+│  │  任务/另类  │    │                                             │  │
 │  └─────────────┘    └───────────────┬─────────────────────────────┘  │
 │                                     │                                │
 │  ┌─────────────┐    ┌───────────────▼─────────────────────────────┐  │
 │  │  Kronos     │    │               接口层                         │  │
 │  │  (102.3M)   │    │                                             │  │
-│  │  K线基础    │◀──▶│  FastAPI REST API（84 条路由，领域 Router）    │  │
+│  │  K线基础    │◀──▶│  FastAPI REST API（105 条路由，领域 Router）   │  │
 │  │  模型       │    │  /api/health + /api/metrics + 请求 ID        │  │
-│  └─────────────┘    │  WS /ws/realtime · MCP Server (20+ tools)    │  │
+│  └─────────────┘    │  WS /ws/realtime · MCP Server (16 tools)     │  │
 │                     │                                             │  │
 │  ┌─────────────┐    └───────────────┬─────────────────────────────┘  │
 │  │  Hermes     │                    │                                │
@@ -114,11 +114,11 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 |------|------|------|
 | **启动回填** | 一次性 | 补齐缺失的股票名称并刷新本地 symbol name cache |
 | **Ticker Loop** | 60s | 调用 `FunnelService.tick()` 刷新漏斗评分，变更时 WebSocket 广播快照 |
-| **K线同步 Loop** | 每日 15:20 | 自动检测是否需要同步，仅补最新交易日缺口，进度写入数据中心 |
-| **分钟线 Loop** | 60s | 交易时段仅为买入池标的同步 1 分钟 K 线，非交易时段空转 |
-| **Hermes 调度 Loop** | 300s | 15:30 盘后复盘 · 21:00 公告复盘 |
-| **智能监控 Loop** | 30s | 盘中按配置间隔（5~30min）执行 LLM 监控 tick，结果 WebSocket 推送 |
-| **预测选股 Loop** | 300s 检查 | 交易日 16:15 自动触发预测选股扫描，同日只跑一次 |
+| **K线同步 Loop** | 每日 15:20 / 20:00 | 自动检测是否需要同步，仅补最新交易日缺口；每日 20 点后对 4 个核心 SQLite 库执行热备 |
+| **分钟线 Loop** | 60s | 基于交易日历（识别法定节假日）仅在开盘时段为买入池标的同步 1 分钟 K 线，非交易时段空转 |
+| **Hermes 调度 Loop** | 300s | 仅交易日执行：15:30 盘后复盘 · 21:00 公告复盘 |
+| **智能监控 Loop** | 30s | 仅交易日盘中按配置间隔（5~30min）执行 LLM 监控 tick，结果 WebSocket 推送 |
+| **预测选股 Loop** | 300s 检查 | 仅交易日 16:15 自动触发预测选股扫描，同日只跑一次 |
 | **热门智能 Loop** | 60s 检查 / 5min 执行 | 检查热门股票智能分析是否过期，按配置自动刷新 Top20 个股，并对前排标的触发 TradingAgents 多代理讨论 |
 
 ---
@@ -217,7 +217,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 - **数据新鲜度防线**：评分禁止实时价与陈旧 K 线混算——K 线恰好缺决策当日且实时价昨收口径可对账（偏差 ≤2%）时追加当日实时 bar 统一计算均线/振幅；落后超过容忍交易日窗口或对账失败的标的整只跳过并计入 `meta.skipped_stale`；快照暴露 `meta.realtime_trade_date` / `meta.kline_max_date` / `meta.stale_kline_count`，逐股暴露 `kline_max_date` / `stale_kline` / `realtime_bar_appended` / `amount_base_date`
 - **候选池评价**：`TradingAgents` 返回结果会落到第一池候选池展示，并明确给出 `买入 / 卖出 / 观望` 评价
 - **三池拆分**：默认阈值 `8 / 11.5 / 14.5` 分，对应候选 / 重点关注 / 买入候选；当本次运行完全没有 Kronos 预测分量（未加载 / 未启用 / 全部预测失败）时自动改用「排名分位数（买入 top 10%、重点 top 30%，候选阈值为下限）」的降级分层，`meta.prediction_enabled` / `prediction_available` / `pred_missing_count` / `pool_tier_mode` 标明分层模式与原因，不再静默空池
-- **手动迁池**：候选池卡片复用普通候选池样式，可一键加入重点关注池，并支持重点 / 买入池之间调整
+- **手动迁池与同日保留**：候选池卡片复用普通候选池样式，迁池与策略池/公告池共用逐级晋升与买入池容量限制（`max_buy_pool_size`）；同日 5 分钟自动刷新会保留用户当日手动迁池结果（超买入池上限时自动降回重点池），讨论缓存自动按 7 天窗口与 200 条上限裁剪
 - **自动刷新**：默认每 5 分钟自动扫描一次；为保证站点响应，后台自动任务走轻量模式（缩小样本并跳过 `TradingAgents` / `Kronos`），页面手动触发仍执行完整分析
 - **点击个股**：直接弹出历史 K 线 + `Kronos` 三日预测详情
 
@@ -246,7 +246,8 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 - **账户总览**：总资产（初始 100 万）、持仓市值、浮动盈亏、已实现盈亏、总费用、最大回撤
 - **统计指标**：持仓数、交易数、胜率、胜/负比
 - **持仓卡片**：成本/现价/数量/市值/盈亏，一键模拟卖出
-- **费用模型**：佣金（默认万 2.5，最低 5 元）+ 印花税 + 滑点，均可自定义
+- **费用模型**：佣金（默认万 2.5，最低 5 元）+ 印花税 + 滑点，均可自定义并持久化到 `funnel_state.db` 的 `kv_store`（重启不丢失）
+- **交易时段校验**：下单与盘中刷新联动交易日历（`resolve_market_session`），准确识别周末与法定节假日
 - **实时价格**：下单 / 持仓刷新均走东财 spot（失败自动降级新浪 spot），响应字段附带 `price_source`（`em_live` / `db_fallback` / `stale_cache`）
 - **读取降级**：持仓 / 汇总接口优先返回本地模拟盘记录，实时行情超时只影响价格刷新，不阻塞历史持仓和成交记录展示
 - **自动刷新**：盘中 30s 轮询，盘后 10min 轮询；页面隐藏时暂停、回到前台自动恢复
@@ -495,7 +496,7 @@ K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在�
 | **策略建模** | FirstLimit Alpha · LightGBM · scikit-learn · GRU |
 | **智能体** | Hermes Agent（CLI `hermes chat -q` / HTTP API）· MCP 协议 · OpenAI 兼容 LLM |
 | **数据源** | Tushare Pro（股票主数据 / 交易日历 / 日线 / 估值 / 涨跌停 / 复权 / 资金流 / 北向 / 指数 / 分钟线）· 东财 async HTTP（实时行情与降级 K 线）· 新浪（交易日历降级）· AkShare / 同花顺（公告、概念等业务路径） |
-| **存储** | SQLite × 3：`market_kline.db`（K 线与增强数据）+ `funnel_state.db`（漏斗/公告/持仓/Agent 记忆）+ `jobs.db`（长任务状态），均带 `PRAGMA user_version` 启动迁移 |
+| **存储** | SQLite × 4：`market_kline.db`（K 线、增强数据与打板/情绪表）+ `funnel_state.db`（漏斗/公告/持仓/费用配置/Agent 记忆，v3 迁移）+ `jobs.db`（长任务状态）+ `alt_sentiment.db`（另类情绪因子），均纳入启动迁移、停服 WAL checkpoint 与每日 20 点热备 |
 | **前端** | 原生 HTML/CSS/JS（无构建 classic modules）· ECharts 5 · CSP · Glassmorphism 暗色主题 · WebSocket 实时推送 |
 | **通知** | 飞书 Webhook **交互式卡片**（K 线同步 / 预测选股 / 周报） |
 
@@ -512,19 +513,28 @@ Alpha/
 │   ├── models.py                      # Pydantic 请求/响应与写接口边界
 │   ├── mcp_server.py                  # Alpha MCP Server（16 个工具 → Hermes Agent）
 │   ├── routers/
-│   │   ├── market.py                  # 漏斗、热点概念/个股、个股详情、实时行情
+│   │   ├── market.py                  # 漏斗、热点概念/个股、个股详情、实时行情、交易时段、入池/移出
 │   │   ├── predict.py                 # Kronos 预测、预测选股、热门股票 AI
 │   │   ├── strategy.py                # 规则目录、自定义策略、扫描、回测
 │   │   ├── notice.py                  # 公告漏斗、关键词、筛选与迁池
 │   │   ├── agent.py                   # Hermes Agent、监控配置/消息/触发
-│   │   ├── paper.py                   # 模拟盘买卖、持仓、汇总、费用设置
-│   │   ├── system.py                  # /api/health、/api/metrics
+│   │   ├── paper.py                   # 模拟盘买卖、持仓、汇总、费用设置（含节假日校验）
+│   │   ├── system.py                  # /api/health、/api/metrics（含 external_io）
 │   │   ├── jobs.py                    # 通用任务提交/列表/状态查询
 │   │   ├── realtime_ws.py             # /ws/realtime WebSocket
-│   │   ├── kline.py                   # K 线缓存、增强数据、同步与分钟线循环
+│   │   ├── kline.py                   # K 线缓存、增强数据、同步、分钟线循环与 4 库热备
+│   │   ├── limit_board.py             # 涨跌停/连板天梯/龙虎榜/游资席位与 Tushare 能力探测
+│   │   ├── daban.py                   # 市场情绪周期、打板可成交性回测、微观结构质量、标签与模型验证
+│   │   ├── alt_sentiment.py           # 互动易/全市场关注度另类情绪因子 API
 │   │   └── first_limit_alpha.py       # FirstLimit Alpha API 路由
 │   └── services/
 │       ├── first_limit_alpha_service.py # FirstLimit Alpha 服务编排（数据/特征/训练/推理/回测）
+│       ├── limit_board_service.py     # 打板与龙虎榜数据同步/查询服务（权限探测与降级）
+│       ├── sentiment_factors.py       # 市场情绪周期与连板梯队因子计算
+│       ├── market_regime.py           # 六阶段市场情绪 Regime 划分
+│       ├── limit_up_backtest.py       # 打板可成交性与容量约束回测引擎
+│       ├── alt_sentiment/             # 另类情绪因子采集、归一化、存储（alt_sentiment.db）与报告
+│       ├── market_session.py          # 交易日历与 A 股盘中/休市/节假日会话解析
 │       ├── kronos_predict_service.py  # Kronos 预测（惰性加载·TTL/LRU 缓存·可配置采样·专用推理池）
 │       ├── kronos_model/              # Kronos 模型实现（Tokenizer + Transformer）
 │       ├── hermes_runtime.py          # Agent 调度（双模式·熔断·定时任务·监控tick）
@@ -571,18 +581,25 @@ Alpha/
 ├── data/                              # SQLite 数据库（运行时生成，Git 忽略）
 ├── legacy/daban/                      # 旧版打板脚本归档（不参与运行）
 ├── strategy/
-│   └── first_limit_alpha/
-│       ├── README.md                  # 首板介入连板预测模块设计文档
-│       └── AI_PROMPTS.md              # 可直接交给 AI 的分阶段实施提示词
-│       ├── data_builder.py            # 首板样本扫描 + 标准化训练样本集
-│       ├── labeling.py                # 连板延续 / 3日强势 / 断板风险标签
-│       ├── features.py                # 结构化特征工程（70+ 特征）
-│       ├── modeling.py                # baseline 训练、时间切分、评分融合
-│       ├── backtest.py                # TopK 回测 + 风控规则
-│       ├── inference.py               # 模型加载与在线打分
-│       ├── sequence_dataset.py        # 时序样本构建
-│       ├── sequence_model.py          # GRU 时序模型
-│       └── train_sequence.py          # 时序训练入口
+│   ├── first_limit_alpha/
+│   │   ├── README.md                  # 首板介入连板预测模块设计文档
+│   │   ├── AI_PROMPTS.md              # 可直接交给 AI 的分阶段实施提示词
+│   │   ├── data_builder.py            # 首板样本扫描 + 标准化训练样本集
+│   │   ├── labeling.py                # 连板延续 / 3日强势 / 断板风险标签
+│   │   ├── label_engine.py            # T 日涨停排队 / T+1 竞价多 horizon 可执行标签
+│   │   ├── microstructure_features.py # 封板强度/板型/股性 46 微观结构因子
+│   │   ├── features.py                # 结构化特征工程（70+ 特征）
+│   │   ├── modeling.py                # baseline 训练、时间切分、评分融合
+│   │   ├── backtest.py                # TopK 回测 + 风控规则
+│   │   ├── inference.py               # 模型加载与在线打分
+│   │   ├── sequence_dataset.py        # 时序样本构建
+│   │   ├── sequence_model.py          # GRU 时序模型
+│   │   ├── train_sequence.py          # 时序训练入口
+│   │   └── tiered_model/              # 五档分层晋级概率模型、PIT 对齐、校准与评估
+│   ├── daban_factors/                 # 资金流/题材生命周期/竞价分时/筹码事件四套 PIT 因子族
+│   ├── daban_hotmoney/                # 游资席位画像、跟随信号与增量验证入口
+│   ├── daban_timing/                  # 盘中择时与约束拒绝分析
+│   └── model_validation/              # Walk-forward + embargo 基线 vs 候选模型增量验证
 ├── deploy/deploy.sh                   # 服务器端 Docker Compose 构建、启动与健康检查
 ├── .github/workflows/                 # tests / model-tests / e2e / deploy
 ├── pyproject.toml                     # ruff / mypy / pytest / coverage 配置
@@ -635,7 +652,7 @@ docker compose logs -f  # 查看启动日志
 
 **数据卷说明**：数据库存放在 `alpha_data` 命名卷（VM 内 ext4）——macOS 上 SQLite 放 VirtioFS bind mount 会在容器异常退出或宿主机并发访问时页级损坏（实测两次）。宿主机取数据用 `docker compose cp alpha:/app/data/xxx.db .`；**禁止**在容器运行时从宿主机直接读写卷内 DB 文件。从裸金属迁移时用 SQLite backup API 复制（`sqlite3.connect(src).backup(dst)`），不要用 `cp` 直接拷贝挂载中的文件。
 
-**自动备份**：每天 20 点后自动对 `funnel_state.db`、`market_kline.db` 做 SQLite backup API 热备到 `<ALPHA_DATA_DIR>/backups/`（默认项目 `data/backups/`），每库保留最近 7 份；路径基于项目根目录解析，不依赖启动 cwd。容器健康检查使用 `/api/health`，会同时检查 SQLite、后台循环、Kronos 和最近数据日期。
+**自动备份**：每天 20 点后自动对 `funnel_state.db`、`market_kline.db`、`jobs.db`、`alt_sentiment.db` 全部 4 个核心数据库做 SQLite backup API 热备到 `<ALPHA_DATA_DIR>/backups/`（默认项目 `data/backups/`），每库保留最近 7 份；路径基于项目根目录与 `ALPHA_DATA_DIR` 解析，不依赖启动 cwd。容器健康检查与部署探针均使用 `/api/health`，同时检查全部 4 个 SQLite 库、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度与任务队列状态。
 
 ### 零配置体验矩阵
 
@@ -659,7 +676,9 @@ docker compose logs -f  # 查看启动日志
 | `PORT` | `18890` | 服务端口，可通过环境变量覆盖 |
 | `HOST` | `127.0.0.1` | 监听地址；如需局域网访问改为 `0.0.0.0` 并阅读下方「安全提示」。Docker 内固定 `0.0.0.0`，暴露面由 compose 端口映射控制 |
 | `RELOAD` | `0` | 热重载（开发模式设为 `1`） |
-| `ALPHA_WRITE_TOKEN` | — | 写操作令牌。配置后所有 POST/PUT/DELETE 需携带 `X-Alpha-Token` 头（MCP Server 会自动读取同一变量附加请求头）；留空时写操作仅允许本机回环来源 |
+| `ALPHA_WRITE_TOKEN` | — | 写操作令牌。配置后所有 POST/PUT/DELETE 需携带 `X-Alpha-Token` 头（Web UI 可点击顶栏「写口令」按钮配置，仅存当前标签页 `sessionStorage`；MCP Server 会自动读取同一变量附加请求头）；留空时写操作仅允许本机回环来源 |
+| `TRADINGAGENTS_REPO_PATH` | — | TradingAgents 本地仓库路径（用于热门股票智能分析多代理讨论）；留空时跳过外部仓库硬编码并在触发讨论时给出清晰配置提示 |
+| `ALPHA_ALT_SENTIMENT_ENABLED` | `false` | 是否启用互动易/全市场关注度另类情绪在线采集（默认关闭，只读查询与离线评估不受影响） |
 | `ENABLE_TUSHARE` | `false`（示例文件默认） | 是否启用 Tushare（日线主源与增强数据）；不配置时系统通过东财 / 新浪完整运行 |
 | `TUSHARE_TOKEN` | — | Tushare Pro Token；留空时日线走东财，增强数据同步自动跳过 |
 | `ENABLE_LIVE_MARKET_DATA` | `true` | 是否允许实时外部行情请求；CI / 离线环境设为 `false` 时快速使用本地缓存 |
@@ -688,7 +707,7 @@ docker compose logs -f  # 查看启动日志
 ### 安全提示
 
 - **默认仅本机可用**：裸机启动监听 `127.0.0.1`；Docker compose 默认端口映射只绑定 `127.0.0.1:18888`，并显式声明 `ALPHA_EDGE_EXPOSURE=loopback`。
-- **写操作防护**：未配置 `ALPHA_WRITE_TOKEN` 时，所有写请求（POST/PUT/DELETE）仅接受本机回环来源，局域网/外网返回 403。远程写入需在 `.env` 配置令牌并让请求携带 `X-Alpha-Token: <token>` 头；令牌比较使用 `hmac.compare_digest`，避免非常量时间侧信道。
+- **写操作防护与 Web UI 解锁**：未配置 `ALPHA_WRITE_TOKEN` 时，所有写请求（POST/PUT/DELETE）仅接受本机回环来源，局域网/外网返回 403。远程写入需在 `.env` 配置令牌并让请求携带 `X-Alpha-Token: <token>` 头（使用 `hmac.compare_digest` 常量时间比较）。Web UI 顶栏提供「写口令」按钮与设置弹窗，将令牌仅保存在当前标签页 `sessionStorage('alpha_write_token')`（关闭页面自动清除），并在所有非 `GET`/`HEAD` 请求自动附带 `X-Alpha-Token`；若遇 403 令牌拒绝会高亮提示解锁。
 - **Docker 暴露边界**：`ALPHA_TRUST_EDGE=1` 只信任宿主机端口绑定。若改为 `18888:18888` 对局域网/公网开放，必须同时设置 `ALPHA_EDGE_EXPOSURE=public` 和 `ALPHA_WRITE_TOKEN`；缺少令牌会在启动期由 `deployment_guard` fail-fast，不再静默开放写接口。
 - **容器非 root**：Dockerfile 创建 uid/gid `10001` 的 `alpha` 用户；root entrypoint 仅修复命名卷/日志目录权限，随后通过 gosu 降权运行 uvicorn。默认部署不要添加 compose `user:`，否则会绕过权限修复。
 - **外部输入与 CSP**：公告标题/类型/理由/风险、板块名、个股名及 LLM 输出均按不可信输入转义，外链只允许 http(s)；`javascript:` 等伪协议降级为文本。两个页面均声明 CSP，内联脚本被阻断；MCP 工具对股票代码强制 6 位数字校验。
@@ -739,6 +758,7 @@ python3 scripts/repair_market_cache.py
 |------|------|------|
 | GET | `/api/market/hot-concepts` | 热门概念 Top10 |
 | GET | `/api/market/hot-stocks` | 热门个股 Top30（含当日涨幅与 10 日累计涨幅） |
+| GET | `/api/market/session` | 当前 A 股交易时段与交易日历状态（识别周末/法定节假日） |
 | GET | `/api/stock/{symbol}/realtime` | 盘中实时行情 |
 | GET | `/api/strategy/profile` | 策略配置快照 |
 
@@ -747,7 +767,9 @@ python3 scripts/repair_market_cache.py
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/funnel` | 漏斗三池状态；`trade_date` 只读，历史日期返回空快照且不会重置当前池 |
-| POST | `/api/pool/move` | 股票迁池（手动覆盖自动推荐）；与公告迁池共享层级校验：逐级晋升（候选→重点→买入）、跨级/非法迁移返回 400 |
+| POST | `/api/pool/move` | 股票迁池（手动覆盖自动推荐）；与公告池/热门智能池共享层级校验：逐级晋升（候选→重点→买入）、跨级/非法迁移返回 400 |
+| POST | `/api/pool/enroll` | 校验标的存在性与名称后手动入池 |
+| POST/DELETE | `/api/pool/remove` · `/api/pool/{symbol}` | 将指定标的移出漏斗池 |
 | POST | `/api/score/recompute` | 重算评分（满足阈值时自动升/降池） |
 | GET | `/api/stock/{symbol}/detail` | 个股详情（含 K 线）；历史日期不匹配当前池时返回 404 |
 | GET | `/api/strategy/rules` | 原子规则目录（12 条，含参数 schema） |
@@ -848,14 +870,36 @@ python3 scripts/repair_market_cache.py
 | GET | `/api/paper/trades` | 成交记录 |
 | GET/POST | `/api/paper/settings` | 费用设置（请求模型校验费率、佣金、滑点边界） |
 
+### 打板数据、市场情绪与另类情绪
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/data/tushare-capabilities` | Tushare 权限能力探测矩阵 |
+| GET | `/api/data/limit-board/status` | 涨跌停 / 连板天梯 / 龙虎榜落库状态 |
+| POST | `/api/data/limit-board/sync` | 手动同步指定交易日打板与龙虎榜数据 |
+| GET | `/api/data/limit-board/{trade_date}` | 指定交易日涨停 / 跌停 / 炸板明细 |
+| GET | `/api/data/dragon-tiger/{trade_date}` | 指定交易日龙虎榜与营业部席位明细 |
+| GET | `/api/data/hot-money/seats` | 游资席位名录 |
+| GET/POST | `/api/market/sentiment/{latest,history,compute}` | 市场情绪周期与连板梯队快照 / 历史 / 计算落库 |
+| GET | `/api/daban/microstructure/quality` | 涨停微观结构与股性因子质量报告 |
+| POST | `/api/daban/labels/build` | 构建打板可执行标签数据集与分布报告 |
+| POST | `/api/daban/backtest` | 打板可成交性、容量与真实交易约束回测（`strict` / `loose`） |
+| POST | `/api/daban/validation/run` | 序列与多模态模型 walk-forward 增量验证 |
+| GET | `/api/alt-sentiment/sources` | 另类情绪数据源评估与开关状态 |
+| POST | `/api/alt-sentiment/sync` | 触发另类情绪日频采集（需 `ALPHA_ALT_SENTIMENT_ENABLED=true`） |
+| GET | `/api/alt-sentiment/factors/{symbol}` | 查询个股另类情绪日频因子 |
+| GET | `/api/alt-sentiment/coverage` | 查询另类情绪覆盖率统计 |
+| GET | `/api/alt-sentiment/offline-report` | 获取另类情绪离线评估报告（Markdown） |
+
 ### 通用任务与健康检查
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/jobs` | 最近任务列表（`kind`、`limit`） |
 | GET | `/api/jobs/{job_id}` | 任务状态/进度/结果；重启后运行中任务标记 interrupted |
-| GET | `/api/health` | SQLite、7 个后台循环、Kronos、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
-| GET | `/api/metrics` | 请求、外部超时/降级、任务失败与 Kronos 缓存命中计数 |
+| GET | `/api/health` | 4 个 SQLite 库（含 `alt_sentiment.db`）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
+| GET | `/api/metrics` | 请求、外部超时/降级、任务失败、Kronos 缓存命中计数与 `external_io` 外部调用熔断/线程池统计 |
+| POST | `/api/admin/shutdown-prepare` | 停服前请求应用释放数据库资源并执行 SQLite WAL checkpoint |
 
 ### 实时推送
 
@@ -872,7 +916,7 @@ python3 scripts/repair_market_cache.py
 
 - `tests/test_api_regression.py`：84 个端点/契约用例，覆盖静态页面、行情、策略、Kronos、K 线增强、公告、Agent、模拟盘、任务 API、已移除接口和性能巡检。
 - 其余单元测试：覆盖 SQLite 迁移、部署安全、外部调用超时/熔断、任务生命周期、参数校验、健康检查、前端模块结构、Kronos 缓存与策略规则。
-- 当前集成验证：`329` 个非 API 用例通过，API 回归 `84/84` 通过。
+- 当前集成验证：`1090` 个非 API 单元测试通过，API 回归 `84/84` 通过（合计 `1174` passed）。
 
 启动本地 API 后运行：
 
@@ -902,10 +946,11 @@ ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 npx playwright test
 
 ### 3. CI 质量门禁
 
-- `ruff check`：全库 lint。
-- `ruff format --check`：迁移、部署、Kronos、SQLite 等已规范化模块。
+- `ruff check app strategy tests`：覆盖 `app/`、`strategy/`、`tests/` 全库 lint，并在 `push` / `pull_request`（main）自动触发。
+- `ruff format --check`：迁移、部署、Kronos、SQLite、模拟盘等已规范化模块。
 - `mypy`：models/config 与新增迁移/部署/存储/预测模块的 scoped 类型门禁。
-- `pytest --cov=app --cov-fail-under=45`：当前基线约 48%，覆盖率 XML 作为 artifact 上传。
+- `pytest --cov=app --cov-fail-under=45`：覆盖率 XML 作为 artifact 上传。
+- 自动部署门禁（`Deploy Alpha`）：仅在 `main` 分支的 `Python Tests` 通过后经 `workflow_run` 自动触发（校验 `head_branch == main`、同仓库且拒绝 `pull_request` 事件，保留 `workflow_dispatch` 手动入口）；服务器脚本与部署冒烟均校验 `/api/health` HTTP 200 且状态非 `error`。
 - E2E workflow：每日定时 + `workflow_dispatch`，带 `run-e2e` label 的 PR 可手动触发。
 - 依赖：`requirements*.txt` 直接依赖精确 pin，CI 执行 `pip check`，Dependabot 覆盖 pip/npm/Actions。
 
