@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, LiteralString
 
 import psycopg
+from psycopg.rows import tuple_row
 
+from app.services.perf_cache import PERF_CACHE
 from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
-from app.services.pg_pool import pg_connection, resolve_database_url, ro_connection
+from app.services.pg_pool import (
+    active_search_path,
+    pg_connection,
+    resolve_database_url,
+    ro_connection,
+)
+from app.services.time_utils import now_cn
 
 
 class KlineSQLiteStore:
@@ -85,6 +94,13 @@ class KlineSQLiteStore:
         ),
     )
 
+    _STATS_TTL_SECONDS: float = 30.0
+    _SYMBOLS_TTL_SECONDS: float = 60.0
+    _NAMES_TTL_SECONDS: float = 60.0
+    _KLINE_SINGLE_TTL_SECONDS: float = 30.0
+    _KLINE_BATCH_TTL_SECONDS: float = 60.0
+    _MAX_BATCH_CACHE_ROWS: int = 400_000
+
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -102,6 +118,45 @@ class KlineSQLiteStore:
 
     def _ro_connect(self) -> AbstractContextManager[psycopg.Connection[Any]]:
         return ro_connection(self.dsn)
+
+    def _cache_prefix(self) -> tuple[str, str, str]:
+        return ("kline_store", self.dsn, active_search_path())
+
+    @staticmethod
+    def _clear_db_stats_cache_conn(conn: psycopg.Connection[Any]) -> None:
+        conn.execute("DELETE FROM kline_stats_cache WHERE id = 1")
+
+    def _invalidate_kline_cache_mem(self, symbols: Sequence[str] | None = None) -> None:
+        prefix = self._cache_prefix()
+        PERF_CACHE.invalidate((*prefix, "stats"))
+        PERF_CACHE.invalidate((*prefix, "all_symbols"))
+        PERF_CACHE.invalidate_prefix((*prefix, "trade_dates"))
+        PERF_CACHE.invalidate_prefix((*prefix, "batch_window"))
+        PERF_CACHE.invalidate_prefix((*prefix, "kline_batch"))
+        if symbols is not None:
+            unique_syms = tuple(dict.fromkeys(str(s) for s in symbols if s))
+            if len(unique_syms) <= 64:
+                for sym in unique_syms:
+                    PERF_CACHE.invalidate_prefix((*prefix, "kline", sym))
+            else:
+                PERF_CACHE.invalidate_prefix((*prefix, "kline"))
+        else:
+            PERF_CACHE.invalidate_prefix((*prefix, "kline"))
+
+    def invalidate_cache(
+        self,
+        symbols: Sequence[str] | None = None,
+        *,
+        clear_db_stats: bool = True,
+        include_names: bool = False,
+    ) -> None:
+        """显式失效 K 线与统计缓存（供写路径、维护脚本或单测调用）。"""
+        if clear_db_stats:
+            with self._connect() as conn:
+                self._clear_db_stats_cache_conn(conn)
+        self._invalidate_kline_cache_mem(symbols)
+        if include_names:
+            PERF_CACHE.invalidate((*self._cache_prefix(), "symbol_names"))
 
     def upsert_symbol_klines(
         self, symbol: str, rows: list[dict[str, Any]], updated_at: str
@@ -150,6 +205,8 @@ class KlineSQLiteStore:
                     """,
                     payload,
                 )
+            self._clear_db_stats_cache_conn(conn)
+        self._invalidate_kline_cache_mem([symbol])
         return len(payload)
 
     def upsert_many_klines(
@@ -199,38 +256,238 @@ class KlineSQLiteStore:
                     """,
                     payload,
                 )
+            self._clear_db_stats_cache_conn(conn)
+        self._invalidate_kline_cache_mem([p[0] for p in payload])
         return len(payload)
+
+    def delete_symbol_klines(
+        self,
+        symbol: str,
+        trade_dates: Sequence[str] | None = None,
+    ) -> int:
+        """删除单只股票全部或指定日期的日线，并同步失效统计与 K 线缓存。"""
+        clean_symbol = str(symbol or "").strip()
+        if not clean_symbol:
+            return 0
+        with self._connect() as conn:
+            if trade_dates is not None:
+                date_list = [str(d) for d in trade_dates if d]
+                if not date_list:
+                    return 0
+                cur = conn.execute(
+                    "DELETE FROM kline_daily WHERE symbol = %s AND trade_date = ANY(%s)",
+                    (clean_symbol, date_list),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM kline_daily WHERE symbol = %s",
+                    (clean_symbol,),
+                )
+            deleted = max(0, int(cur.rowcount or 0))
+            if deleted > 0:
+                self._clear_db_stats_cache_conn(conn)
+        if deleted > 0:
+            self._invalidate_kline_cache_mem([clean_symbol])
+        return deleted
 
     def get_kline(self, symbol: str, days: int = 30) -> list[dict[str, Any]]:
         query_days = max(1, min(days, 365))
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT trade_date, open, high, low, close, volume, amount, source, fallback_reason
-                FROM kline_daily
-                WHERE symbol = %s
-                ORDER BY trade_date DESC
-                LIMIT %s
-                """,
-                (symbol, query_days),
-            ).fetchall()
+        cache_key = (*self._cache_prefix(), "kline", symbol, query_days)
 
-        items = []
-        for row in reversed(rows):
-            items.append(
+        def _fetch() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        SELECT trade_date, open, high, low, close, volume, amount, source, fallback_reason
+                        FROM kline_daily
+                        WHERE symbol = %s
+                        ORDER BY trade_date DESC
+                        LIMIT %s
+                        """,
+                        (symbol, query_days),
+                    ).fetchall()
+
+            return [
                 {
-                    "date": row["trade_date"],
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                    "volume": float(row["volume"]),
-                    "amount": float(row["amount"]),
-                    "source": str(row["source"] or "unknown"),
-                    "fallback_reason": str(row["fallback_reason"] or ""),
+                    "date": str(trade_date),
+                    "open": float(open_val),
+                    "high": float(high_val),
+                    "low": float(low_val),
+                    "close": float(close_val),
+                    "volume": float(volume_val),
+                    "amount": float(amount_val),
+                    "source": str(source or "unknown"),
+                    "fallback_reason": str(fallback_reason or ""),
                 }
+                for (
+                    trade_date,
+                    open_val,
+                    high_val,
+                    low_val,
+                    close_val,
+                    volume_val,
+                    amount_val,
+                    source,
+                    fallback_reason,
+                ) in reversed(rows)
+            ]
+
+        cached = PERF_CACHE.get_or_compute(
+            cache_key,
+            _fetch,
+            ttl=self._KLINE_SINGLE_TTL_SECONDS,
+        )
+        return [dict(item) for item in cached]
+
+    def _get_batch_date_window(self, query_days: int) -> tuple[str, str]:
+        """利用 ``idx_kline_daily_trade_date`` 递归松散索引扫描取近 N 日起止日期。"""
+        window_key = (*self._cache_prefix(), "batch_window", query_days)
+
+        def _fetch_window() -> tuple[str, str]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        WITH RECURSIVE td(trade_date) AS (
+                            SELECT MAX(trade_date) FROM kline_daily
+                            UNION ALL
+                            SELECT (
+                                SELECT MAX(trade_date)
+                                FROM kline_daily
+                                WHERE trade_date < td.trade_date
+                            )
+                            FROM td
+                            WHERE td.trade_date IS NOT NULL
+                        )
+                        SELECT trade_date
+                        FROM td
+                        WHERE trade_date IS NOT NULL
+                        LIMIT %s
+                        """,
+                        (query_days,),
+                    ).fetchall()
+            if not rows:
+                return ("", "")
+            return (str(rows[0][0]), str(rows[-1][0]))
+
+        return PERF_CACHE.get_or_compute(
+            window_key,
+            _fetch_window,
+            ttl=self._STATS_TTL_SECONDS,
+        )
+
+    @staticmethod
+    def _group_kline_rows(
+        rows: list[tuple[Any, ...]],
+        query_days: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for (
+            sym,
+            trade_date,
+            open_val,
+            high_val,
+            low_val,
+            close_val,
+            volume_val,
+            amount_val,
+            source,
+            fallback_reason,
+        ) in rows:
+            item = {
+                "date": str(trade_date),
+                "open": float(open_val),
+                "high": float(high_val),
+                "low": float(low_val),
+                "close": float(close_val),
+                "volume": float(volume_val),
+                "amount": float(amount_val),
+                "source": str(source or "unknown"),
+                "fallback_reason": str(fallback_reason or ""),
+            }
+            bucket = grouped.get(sym)
+            if bucket is None:
+                grouped[sym] = [item]
+            else:
+                bucket.append(item)
+
+        for sym, bucket in grouped.items():
+            if len(bucket) > 1:
+                bucket.sort(key=lambda r: r["date"])
+            if len(bucket) > query_days:
+                grouped[sym] = bucket[-query_days:]
+        return grouped
+
+    def get_kline_batch(
+        self,
+        days: int = 35,
+        symbols: Sequence[str] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """单条 SQL 批量拉取近 N 个交易日全市场（或指定标的）日线并按 symbol 分组。
+
+        先经 ``idx_kline_daily_trade_date`` 松散索引扫描取近 N 日最小起算日（<1ms），
+        再用单条范围查询拉取并在进程内 ``PERF_CACHE`` 按 ``(dsn, search_path, max_date, days)``
+        缓存只读映射；写操作后自动失效。
+        """
+        query_days = max(1, min(int(days), 365))
+        sym_list: list[str] | None = None
+        if symbols is not None:
+            sym_list = list(dict.fromkeys(str(s) for s in symbols if s))
+            if not sym_list:
+                return {}
+
+        max_date, cutoff_date = self._get_batch_date_window(query_days)
+        if not max_date or not cutoff_date:
+            return {}
+
+        batch_key = (*self._cache_prefix(), "kline_batch", max_date, query_days)
+
+        if sym_list is not None:
+            full_cached = PERF_CACHE.get(batch_key)
+            if isinstance(full_cached, dict):
+                return {s: list(full_cached[s]) for s in sym_list if s in full_cached}
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        SELECT symbol, trade_date, open, high, low, close, volume, amount, source, fallback_reason
+                        FROM kline_daily
+                        WHERE trade_date >= %s AND symbol = ANY(%s)
+                        """,
+                        (cutoff_date, sym_list),
+                    ).fetchall()
+            return self._group_kline_rows(rows, query_days)
+
+        cached = PERF_CACHE.get(batch_key)
+        if isinstance(cached, dict):
+            return dict(cached)
+
+        def _fetch_full() -> tuple[dict[str, list[dict[str, Any]]], int]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        SELECT symbol, trade_date, open, high, low, close, volume, amount, source, fallback_reason
+                        FROM kline_daily
+                        WHERE trade_date >= %s
+                        """,
+                        (cutoff_date,),
+                    ).fetchall()
+            return self._group_kline_rows(rows, query_days), len(rows)
+
+        if query_days <= 90:
+            result = PERF_CACHE.get_or_compute(
+                batch_key,
+                lambda: _fetch_full()[0],
+                ttl=self._KLINE_BATCH_TTL_SECONDS,
             )
-        return items
+            return dict(result)
+
+        grouped, total_rows = _fetch_full()
+        if total_rows <= self._MAX_BATCH_CACHE_ROWS:
+            PERF_CACHE.set(batch_key, grouped, ttl=self._KLINE_BATCH_TTL_SECONDS)
+        return dict(grouped)
 
     def get_kline_range(
         self, symbol: str, start_date: str, end_date: str
@@ -513,6 +770,7 @@ class KlineSQLiteStore:
                         """,
                         kline_payload,
                     )
+                self._clear_db_stats_cache_conn(conn)
             if detail_payload:
                 with conn.cursor() as cur:
                     cur.executemany(
@@ -568,6 +826,8 @@ class KlineSQLiteStore:
                     message,
                 ),
             )
+        if kline_payload:
+            self._invalidate_kline_cache_mem([p[0] for p in kline_payload])
         return len(kline_payload)
 
     def fail_running_sync_tasks(
@@ -1855,47 +2115,182 @@ class KlineSQLiteStore:
 
     # ── 数据统计 ─────────────────────────────────────────────
 
-    def get_stats(self) -> dict[str, Any]:
-        with self._ro_connect() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COUNT(DISTINCT symbol) AS symbol_count,
-                    COUNT(*) AS row_count,
-                    MIN(trade_date) AS min_date,
-                    MAX(trade_date) AS max_date
-                FROM kline_daily
-                """
-            ).fetchone()
-            size_row = conn.execute(
-                "SELECT COALESCE(pg_total_relation_size(to_regclass('kline_daily')), 0) AS size_bytes"
-            ).fetchone()
-        db_size_bytes = int(size_row["size_bytes"] or 0) if size_row is not None else 0
+    def _recompute_and_store_stats(
+        self, conn: psycopg.Connection[Any]
+    ) -> dict[str, Any]:
+        sym_row = conn.execute(
+            """
+            WITH RECURSIVE t(symbol) AS (
+                SELECT MIN(symbol) FROM kline_daily
+                UNION ALL
+                SELECT (
+                    SELECT MIN(symbol)
+                    FROM kline_daily
+                    WHERE symbol > t.symbol
+                )
+                FROM t
+                WHERE t.symbol IS NOT NULL
+            )
+            SELECT COUNT(*) AS symbol_count
+            FROM t
+            WHERE symbol IS NOT NULL
+            """
+        ).fetchone()
+        agg_row = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM kline_daily) AS row_count,
+                (SELECT MIN(trade_date) FROM kline_daily) AS min_date,
+                (SELECT MAX(trade_date) FROM kline_daily) AS max_date,
+                COALESCE(pg_total_relation_size(to_regclass('kline_daily')), 0) AS size_bytes
+            """
+        ).fetchone()
+        symbol_count = int(sym_row["symbol_count"] or 0) if sym_row is not None else 0
+        row_count = int(agg_row["row_count"] or 0) if agg_row is not None else 0
+        min_date = str(agg_row["min_date"] or "") if agg_row is not None else ""
+        max_date = str(agg_row["max_date"] or "") if agg_row is not None else ""
+        db_size_bytes = int(agg_row["size_bytes"] or 0) if agg_row is not None else 0
+        updated_at = now_cn().isoformat(timespec="seconds")
+        conn.execute(
+            """
+            INSERT INTO kline_stats_cache (
+                id, symbol_count, row_count, min_date, max_date, db_size_bytes, updated_at
+            ) VALUES (1, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO UPDATE SET
+                symbol_count = excluded.symbol_count,
+                row_count = excluded.row_count,
+                min_date = excluded.min_date,
+                max_date = excluded.max_date,
+                db_size_bytes = excluded.db_size_bytes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                symbol_count,
+                row_count,
+                min_date,
+                max_date,
+                db_size_bytes,
+                updated_at,
+            ),
+        )
         return {
-            "symbol_count": int(row["symbol_count"] or 0) if row is not None else 0,
-            "row_count": int(row["row_count"] or 0) if row is not None else 0,
-            "min_date": (row["min_date"] or "") if row is not None else "",
-            "max_date": (row["max_date"] or "") if row is not None else "",
+            "symbol_count": symbol_count,
+            "row_count": row_count,
+            "min_date": min_date,
+            "max_date": max_date,
             "db_size_bytes": db_size_bytes,
             "db_size_mb": round(db_size_bytes / (1024 * 1024), 2),
         }
 
-    def get_trade_dates_from_db(self, limit: int = 3000) -> list[str]:
-        """从 kline_daily 提取所有不重复的交易日（升序）。"""
+    def _load_or_compute_stats(self) -> dict[str, Any]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT trade_date FROM kline_daily ORDER BY trade_date ASC LIMIT %s",
-                (limit,),
-            ).fetchall()
-        return [r["trade_date"] for r in rows]
+            row = conn.execute(
+                """
+                SELECT symbol_count, row_count, min_date, max_date, db_size_bytes, updated_at
+                FROM kline_stats_cache
+                WHERE id = 1
+                """
+            ).fetchone()
+            if row is not None and str(row["updated_at"] or ""):
+                db_size_bytes = int(row["db_size_bytes"] or 0)
+                return {
+                    "symbol_count": int(row["symbol_count"] or 0),
+                    "row_count": int(row["row_count"] or 0),
+                    "min_date": str(row["min_date"] or ""),
+                    "max_date": str(row["max_date"] or ""),
+                    "db_size_bytes": db_size_bytes,
+                    "db_size_mb": round(db_size_bytes / (1024 * 1024), 2),
+                }
+            return self._recompute_and_store_stats(conn)
+
+    def get_stats(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        cache_key = (*self._cache_prefix(), "stats")
+        if force_refresh:
+            PERF_CACHE.invalidate(cache_key)
+            with self._connect() as conn:
+                fresh = self._recompute_and_store_stats(conn)
+            PERF_CACHE.set(cache_key, fresh, ttl=self._STATS_TTL_SECONDS)
+            return dict(fresh)
+
+        cached = PERF_CACHE.get_or_compute(
+            cache_key,
+            self._load_or_compute_stats,
+            ttl=self._STATS_TTL_SECONDS,
+        )
+        return dict(cached)
+
+    def get_trade_dates_from_db(self, limit: int = 3000) -> list[str]:
+        """从 kline_daily 提取所有不重复的交易日（升序，经松散索引扫描）。"""
+        safe_limit = max(1, int(limit))
+        cache_key = (*self._cache_prefix(), "trade_dates", safe_limit)
+
+        def _fetch() -> list[str]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        WITH RECURSIVE td(trade_date) AS (
+                            SELECT MIN(trade_date) FROM kline_daily
+                            UNION ALL
+                            SELECT (
+                                SELECT MIN(trade_date)
+                                FROM kline_daily
+                                WHERE trade_date > td.trade_date
+                            )
+                            FROM td
+                            WHERE td.trade_date IS NOT NULL
+                        )
+                        SELECT trade_date
+                        FROM td
+                        WHERE trade_date IS NOT NULL
+                        ORDER BY trade_date ASC
+                        LIMIT %s
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+            return [str(r[0]) for r in rows]
+
+        cached = PERF_CACHE.get_or_compute(
+            cache_key,
+            _fetch,
+            ttl=self._SYMBOLS_TTL_SECONDS,
+        )
+        return list(cached)
 
     def get_all_symbols(self) -> list[str]:
-        """从 kline_daily 提取所有不重复的 symbol。"""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT symbol FROM kline_daily ORDER BY symbol ASC"
-            ).fetchall()
-        return [r["symbol"] for r in rows]
+        """从 kline_daily 提取所有不重复的 symbol（主键松散索引扫描 + 内存缓存）。"""
+        cache_key = (*self._cache_prefix(), "all_symbols")
+
+        def _fetch() -> list[str]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        """
+                        WITH RECURSIVE t(symbol) AS (
+                            SELECT MIN(symbol) FROM kline_daily
+                            UNION ALL
+                            SELECT (
+                                SELECT MIN(symbol)
+                                FROM kline_daily
+                                WHERE symbol > t.symbol
+                            )
+                            FROM t
+                            WHERE t.symbol IS NOT NULL
+                        )
+                        SELECT symbol
+                        FROM t
+                        WHERE symbol IS NOT NULL
+                        ORDER BY symbol ASC
+                        """
+                    ).fetchall()
+            return [str(r[0]) for r in rows]
+
+        cached = PERF_CACHE.get_or_compute(
+            cache_key,
+            _fetch,
+            ttl=self._SYMBOLS_TTL_SECONDS,
+        )
+        return list(cached)
 
     def get_latest_snapshot(
         self, trade_date: str | None = None
@@ -1971,13 +2366,27 @@ class KlineSQLiteStore:
                     """,
                     payload,
                 )
+        PERF_CACHE.invalidate((*self._cache_prefix(), "symbol_names"))
         return len(payload)
 
     def load_symbol_names(self) -> dict[str, str]:
-        """读取全部 symbol->name 映射。"""
-        with self._connect() as conn:
-            rows = conn.execute("SELECT symbol, name FROM symbol_names").fetchall()
-        return {r["symbol"]: r["name"] for r in rows}
+        """读取全部 symbol->name 映射（带进程内 TTL 缓存）。"""
+        cache_key = (*self._cache_prefix(), "symbol_names")
+
+        def _fetch() -> dict[str, str]:
+            with self._connect() as conn:
+                with conn.cursor(row_factory=tuple_row) as cur:
+                    rows = cur.execute(
+                        "SELECT symbol, name FROM symbol_names"
+                    ).fetchall()
+            return {str(sym): str(name) for sym, name in rows}
+
+        cached = PERF_CACHE.get_or_compute(
+            cache_key,
+            _fetch,
+            ttl=self._NAMES_TTL_SECONDS,
+        )
+        return dict(cached)
 
     def get_existing_pairs(self, trade_dates: list[str]) -> set[tuple[str, str]]:
         """Return set of (symbol, trade_date) that already exist in kline_daily."""

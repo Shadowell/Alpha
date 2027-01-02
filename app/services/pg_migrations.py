@@ -1,9 +1,9 @@
-"""PostgreSQL 版本化 Schema 迁移引擎（覆盖全部 4 个业务命名空间、32 张表）。
+"""PostgreSQL 版本化 Schema 迁移引擎（覆盖全部 4 个业务命名空间、34 张表）。
 
 设计要点：
 * 统一托管原 SQLite 4 个库的全部表结构与索引：
-  - ``funnel``（10 表，v3）：状态、自定义策略、模拟盘、Hermes 记忆与监控；
-  - ``market``（19 表，v4）：日线/分钟线、同步任务、Tushare 增强、打板底座、市场情绪；
+  - ``funnel``（11 表，v4）：状态与历史归档、自定义策略、模拟盘、Hermes 记忆与监控；
+  - ``market``（20 表，v5）：日线/分钟线、统计缓存、同步任务、Tushare 增强、打板底座、市场情绪；
   - ``jobs``（1 表，v1）：后台异步任务（新增 ``seq`` 自增列替代 SQLite ``rowid``）；
   - ``alt``（2 表，v1）：另类情绪原始条目与日频因子。
 * 浮点列全部使用 64 位 ``DOUBLE PRECISION``（严禁使用 PG 32 位 ``REAL``）。
@@ -34,7 +34,7 @@ class PgMigration:
     up: Callable[[psycopg.Connection[Any]], None]
 
 
-# ─── funnel namespace (10 tables, 3 indexes) ───
+# ─── funnel namespace (11 tables, 4 indexes) ───
 
 
 def _migrate_funnel_v1(conn: psycopg.Connection[Any]) -> None:
@@ -203,6 +203,26 @@ def _migrate_funnel_v3(conn: psycopg.Connection[Any]) -> None:
     )
 
 
+def _migrate_funnel_v4(conn: psycopg.Connection[Any]) -> None:
+    """三池每日历史快照归档表，避免跨日清零丢失历史选股记录。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS funnel_state_history (
+            trade_date TEXT PRIMARY KEY,
+            entries_json TEXT NOT NULL,
+            hot_concepts_json TEXT NOT NULL,
+            hot_stocks_json TEXT NOT NULL,
+            stats_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_funnel_history_date "
+        "ON funnel_state_history(trade_date DESC)"
+    )
+
+
 FUNNEL_PG_MIGRATIONS: tuple[PgMigration, ...] = (
     PgMigration(
         1,
@@ -219,11 +239,16 @@ FUNNEL_PG_MIGRATIONS: tuple[PgMigration, ...] = (
         "hermes agent tasks and monitor tables",
         _migrate_funnel_v3,
     ),
+    PgMigration(
+        4,
+        "funnel state daily history archive table",
+        _migrate_funnel_v4,
+    ),
 )
 FUNNEL_PG_SCHEMA_VERSION = max(m.version for m in FUNNEL_PG_MIGRATIONS)
 
 
-# ─── market namespace (19 tables, 10 indexes) ───
+# ─── market namespace (20 tables, 11 indexes) ───
 
 
 def _migrate_market_v1(conn: psycopg.Connection[Any]) -> None:
@@ -620,6 +645,31 @@ def _migrate_market_v4(conn: psycopg.Connection[Any]) -> None:
     )
 
 
+def _migrate_market_v5(conn: psycopg.Connection[Any]) -> None:
+    """性能优化：删除与主键重叠的冗余索引、补齐日期索引并建元统计缓存表。"""
+    conn.execute("DROP INDEX IF EXISTS idx_kline_symbol_date")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_daily_extras_date "
+        "ON kline_daily_extras(trade_date)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_moneyflow_date ON moneyflow_daily(trade_date)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kline_stats_cache (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            symbol_count BIGINT NOT NULL DEFAULT 0,
+            row_count BIGINT NOT NULL DEFAULT 0,
+            min_date TEXT NOT NULL DEFAULT '',
+            max_date TEXT NOT NULL DEFAULT '',
+            db_size_bytes BIGINT NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+
+
 MARKET_PG_MIGRATIONS: tuple[PgMigration, ...] = (
     PgMigration(
         1,
@@ -640,6 +690,11 @@ MARKET_PG_MIGRATIONS: tuple[PgMigration, ...] = (
         4,
         "market sentiment daily (#25)",
         _migrate_market_v4,
+    ),
+    PgMigration(
+        5,
+        "drop redundant kline index, add date indexes and kline_stats_cache",
+        _migrate_market_v5,
     ),
 )
 MARKET_PG_SCHEMA_VERSION = max(m.version for m in MARKET_PG_MIGRATIONS)

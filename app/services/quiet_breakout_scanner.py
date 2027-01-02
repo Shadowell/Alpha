@@ -101,6 +101,19 @@ def _evaluate(kline: list[dict], symbol: str, name: str, cfg: QuietBreakoutConfi
     base = kline[-(n + 1):-1]  # 前 N 日横盘窗口
     today = kline[-1]
 
+    # O(1) 当日涨停短路剪枝：98%+ 非涨停标的直接返回，免除横盘窗口与 pstdev 开销。
+    prev_close = float(base[-1].get("close") or 0)
+    today_close = float(today.get("close") or 0)
+    today_vol = float(today.get("volume") or 0)
+    if prev_close <= 0 or today_close <= 0 or today_vol <= 0:
+        return None
+
+    change_pct = (today_close / prev_close - 1.0) * 100.0
+    lim = _limit_pct(symbol, name)
+    is_limit_up = change_pct >= (lim * 100.0 - cfg.limit_tolerance * 100.0)
+    if cfg.require_limit_up and not is_limit_up:
+        return None
+
     closes = [float(r["close"]) for r in base if r.get("close") is not None]
     highs = [float(r["high"]) for r in base if r.get("high") is not None]
     lows = [float(r["low"]) for r in base if r.get("low") is not None]
@@ -112,31 +125,19 @@ def _evaluate(kline: list[dict], symbol: str, name: str, cfg: QuietBreakoutConfi
     base_high = max(highs)
     base_low = min(lows)
     amp_pct = (base_high - base_low) / mean_close * 100.0
+    if amp_pct > cfg.amp_threshold * 100.0:
+        return None
 
     mean_vol = sum(vols) / len(vols)
     if mean_vol <= 0:
         return None
-    std_vol = statistics.pstdev(vols)
-    vol_cv = std_vol / mean_vol
-
-    prev_close = float(base[-1]["close"])
-    today_close = float(today.get("close") or 0)
-    today_vol = float(today.get("volume") or 0)
-    if prev_close <= 0 or today_close <= 0 or today_vol <= 0:
-        return None
-
-    change_pct = (today_close / prev_close - 1.0) * 100.0
     vol_spike = today_vol / mean_vol
-    lim = _limit_pct(symbol, name)
-    is_limit_up = change_pct >= (lim * 100.0 - cfg.limit_tolerance * 100.0)
-
-    if amp_pct > cfg.amp_threshold * 100.0:
-        return None
-    if vol_cv > cfg.vol_cv_threshold:
-        return None
     if vol_spike < cfg.vol_spike_ratio:
         return None
-    if cfg.require_limit_up and not is_limit_up:
+
+    std_vol = statistics.pstdev(vols)
+    vol_cv = std_vol / mean_vol
+    if vol_cv > cfg.vol_cv_threshold:
         return None
 
     signals: list[str] = []
@@ -194,45 +195,64 @@ class QuietBreakoutScanner:
 
     async def _scan_impl(self, cfg: QuietBreakoutConfig, limit: int | None) -> dict[str, Any]:
         t0 = now_cn()
-        symbols = await asyncio.to_thread(self.store.get_all_symbols)
-        symbols = [s for s in symbols if _is_a_main(s)]
-        if cfg.exclude_st:
-            pass  # ST 靠 _limit_pct + name 处理；一般 exchange code 无法直接过滤
-        if limit and limit > 0:
-            symbols = symbols[:limit]
-
-        hits: list[QuietBreakoutHit] = []
         need_days = cfg.lookback_days + 3
 
-        def _work(sym: str) -> QuietBreakoutHit | None:
-            try:
-                rows = self.store.get_kline(sym, days=need_days)
-                if len(rows) < cfg.lookback_days + 1:
-                    return None
-                name = ""
-                if self._name_lookup is not None:
-                    try:
-                        name = self._name_lookup(sym) or ""
-                    except Exception:
-                        name = ""
-                if cfg.exclude_st and "ST" in name.upper():
-                    return None
-                return _evaluate(rows, sym, name, cfg)
-            except Exception as exc:
-                log.debug("scan %s failed: %s", sym, exc)
-                return None
+        def _run_scan_sync() -> tuple[list[QuietBreakoutHit], int]:
+            all_symbols = [s for s in self.store.get_all_symbols() if _is_a_main(s)]
+            use_filter = bool(limit and limit > 0)
+            symbols = all_symbols[:limit] if use_filter and limit else all_symbols
+            if not symbols:
+                return [], 0
 
-        sem = asyncio.Semaphore(16)
+            name_map: dict[str, str] = {}
+            name_loader = getattr(self.store, "load_symbol_names", None)
+            if callable(name_loader):
+                try:
+                    loaded = name_loader()
+                    if isinstance(loaded, dict):
+                        name_map = dict(loaded)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("quiet_breakout bulk load_symbol_names failed: %s", exc)
 
-        async def _bounded(sym: str):
-            async with sem:
-                return await asyncio.to_thread(_work, sym)
+            batch_loader = getattr(self.store, "get_kline_batch", None)
+            if callable(batch_loader):
+                kline_map = batch_loader(
+                    days=need_days,
+                    symbols=symbols if use_filter else None,
+                )
+            else:
+                kline_map = {
+                    sym: self.store.get_kline(sym, days=need_days) for sym in symbols
+                }
 
-        tasks = [asyncio.create_task(_bounded(s)) for s in symbols]
-        for fut in asyncio.as_completed(tasks):
-            result = await fut
-            if result is not None:
-                hits.append(result)
+            matched: list[QuietBreakoutHit] = []
+            name_lookup = self._name_lookup
+            min_len = cfg.lookback_days + 1
+            for sym in symbols:
+                try:
+                    rows = kline_map.get(sym)
+                    if not rows or len(rows) < min_len:
+                        continue
+                    name = name_map.get(sym)
+                    if name is None:
+                        if name_lookup is not None:
+                            try:
+                                name = name_lookup(sym) or ""
+                            except Exception:
+                                name = ""
+                        else:
+                            name = ""
+                    if cfg.exclude_st and "ST" in name.upper():
+                        continue
+                    hit = _evaluate(rows, sym, name, cfg)
+                    if hit is not None:
+                        matched.append(hit)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("scan %s failed: %s", sym, exc)
+                    continue
+            return matched, len(symbols)
+
+        hits, total_scanned = await asyncio.to_thread(_run_scan_sync)
 
         hits.sort(key=lambda h: (-h.score, -h.vol_spike))
         payload = {
@@ -244,16 +264,16 @@ class QuietBreakoutScanner:
                 "vol_spike_ratio": cfg.vol_spike_ratio,
                 "require_limit_up": cfg.require_limit_up,
             },
-            "total_scanned": len(symbols),
+            "total_scanned": total_scanned,
             "total_hits": len(hits),
-            "elapsed_seconds": round((now_cn() - t0).total_seconds(), 2),
+            "elapsed_seconds": round((now_cn() - t0).total_seconds(), 4),
             "hits": [h.to_dict() for h in hits],
             "running": False,
         }
         self.last_snapshot = payload
         log.info(
-            "quiet_breakout: scanned=%d hits=%d elapsed=%.2fs",
-            len(symbols), len(hits), payload["elapsed_seconds"],
+            "quiet_breakout: scanned=%d hits=%d elapsed=%.3fs",
+            total_scanned, len(hits), payload["elapsed_seconds"],
         )
         return payload
 

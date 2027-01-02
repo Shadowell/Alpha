@@ -196,6 +196,10 @@ def test_kline_store_pg_queries_stats_ilike_and_snapshot(pg_dsn: str):
     }
     assert store.get_trade_dates_from_db() == ["2026-04-07", "2026-04-08"]
     assert store.get_all_symbols() == ["000001", "600519"]
+    batch = store.get_kline_batch(days=5)
+    assert set(batch.keys()) == {"000001", "600519"}
+    assert batch["000001"] == store.get_kline("000001", days=5)
+    assert batch["600519"] == store.get_kline("600519", days=5)
 
     snap = {item["symbol"]: item for item in store.get_latest_snapshot()}
     assert snap["000001"]["prev_close"] == 10.2

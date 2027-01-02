@@ -14,19 +14,33 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from app.services.strategy_rules import (
     RULE_REGISTRY,
     RuleContext,
-    RuleResult,
     RuleSpec,
-    get_rule,
 )
 from app.services.time_utils import now_cn
 
 log = logging.getLogger("custom_strategy")
+
+# AND 模式短路评估开销分层：优先跑 O(1) 过滤规则快速剪枝，最后跑含 pstdev 的重规则；
+# 输出 rule_hits 仍严格保持原策略定义顺序，保证结果与分数 100% 等价。
+_RULE_COST_TIER: dict[str, int] = {
+    "exclude_boards": 0,
+    "price_range": 0,
+    "limit_up_today": 0,
+    "change_pct_today_range": 0,
+    "ma_above": 1,
+    "ma_bull_stack": 1,
+    "break_prior_high": 1,
+    "below_prior_high": 1,
+    "drawdown_from_high": 1,
+    "volume_spike_today": 1,
+    "box_consolidation": 1,
+    "volume_shrink": 2,
+}
 
 # #53：概念标签提供器 — 输入命中 symbol 集合，返回 {symbol: [tag dict]}；
 # tag dict 结构与系统候选 concept_tags 同源（concept_engine.build_top_tags）。
@@ -255,12 +269,47 @@ class CustomStrategyScanner:
             log.debug("latest scan data date unavailable: %s", exc)
             return ""
 
-    def _decorate_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _load_symbol_name_map(self) -> dict[str, str]:
+        loader = getattr(self.store, "load_symbol_names", None)
+        if not callable(loader):
+            return {}
+        try:
+            loaded = loader()
+            return dict(loaded) if isinstance(loaded, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("bulk load_symbol_names failed: %s", exc)
+            return {}
+
+    def _fetch_kline_map(
+        self,
+        symbols: list[str],
+        need_days: int,
+        *,
+        use_symbol_filter: bool,
+    ) -> dict[str, list[dict[str, Any]]]:
+        batch_loader = getattr(self.store, "get_kline_batch", None)
+        if callable(batch_loader):
+            return batch_loader(
+                days=need_days,
+                symbols=symbols if use_symbol_filter else None,
+            )
+        return {sym: self.store.get_kline(sym, days=need_days) for sym in symbols}
+
+    def _decorate_snapshot(
+        self,
+        payload: dict[str, Any],
+        *,
+        latest_date: str | None = None,
+    ) -> dict[str, Any]:
         decorated = dict(payload)
-        latest_date = self._latest_data_date()
+        resolved_latest = (
+            self._latest_data_date() if latest_date is None else latest_date
+        )
         snapshot_date = str(decorated.get("data_date") or "")
-        decorated["latest_data_date"] = latest_date
-        decorated["stale"] = bool(latest_date and snapshot_date and latest_date != snapshot_date)
+        decorated["latest_data_date"] = resolved_latest
+        decorated["stale"] = bool(
+            resolved_latest and snapshot_date and resolved_latest != snapshot_date
+        )
         return decorated
 
     def get_last_snapshot(self, strategy_id: str) -> dict[str, Any] | None:
@@ -334,14 +383,15 @@ class CustomStrategyScanner:
         limit: int | None,
         job_id: str | None = None,
     ) -> dict[str, Any]:
-        t0 = time.time()
+        t0 = time.perf_counter()
         enabled_refs = strategy.enabled_rules()
         if not enabled_refs:
+            latest_date = await asyncio.to_thread(self._latest_data_date)
             payload = {
                 "strategy_id": strategy.id,
                 "strategy_name": strategy.name,
                 "generated_at": now_cn().isoformat(timespec="seconds"),
-                "data_date": self._latest_data_date(),
+                "data_date": latest_date,
                 "job_id": job_id,
                 "rules": [ref.to_dict() for ref in strategy.rules],
                 "total_scanned": 0,
@@ -353,83 +403,110 @@ class CustomStrategyScanner:
                 "message": "未勾选任何规则",
             }
             self._persist_snapshot(strategy.id, payload)
-            return self._decorate_snapshot(payload)
+            return self._decorate_snapshot(payload, latest_date=latest_date)
 
         # 计算需要的 K 线天数
-        need_days = max((RULE_REGISTRY[r.rule_code].min_kline_days for r in enabled_refs), default=30) + 5
+        need_days = (
+            max((RULE_REGISTRY[r.rule_code].min_kline_days for r in enabled_refs), default=30)
+            + 5
+        )
         need_days = max(need_days, 30)
 
-        symbols = await asyncio.to_thread(self.store.get_all_symbols)
-        symbols = [s for s in symbols if _is_a_main(s)]
-        if limit and limit > 0:
-            symbols = symbols[:limit]
+        plan: list[tuple[int, StrategyRuleRef, RuleSpec]] = []
+        for idx, ref in enumerate(enabled_refs):
+            spec = RULE_REGISTRY.get(ref.rule_code)
+            if spec is not None:
+                plan.append((idx, ref, spec))
+        eval_order = sorted(
+            plan,
+            key=lambda item: (_RULE_COST_TIER.get(item[1].rule_code, 3), item[0]),
+        )
+        min_required_bars = max((spec.min_kline_days for _, _, spec in plan), default=1)
+        rules_count = len(plan)
 
-        sem = asyncio.Semaphore(16)
-        hits: list[StrategyHit] = []
+        def _run_scan_sync() -> tuple[list[StrategyHit], int, str]:
+            latest_date = self._latest_data_date()
+            all_symbols = [s for s in self.store.get_all_symbols() if _is_a_main(s)]
+            use_filter = bool(limit and limit > 0)
+            symbols = all_symbols[:limit] if use_filter and limit else all_symbols
+            if not symbols or rules_count == 0:
+                return [], len(symbols), latest_date
 
-        def _eval_symbol(sym: str) -> StrategyHit | None:
-            try:
-                rows = self.store.get_kline(sym, days=need_days)
-                if not rows:
-                    return None
-                name = ""
-                if self._name_lookup is not None:
-                    try:
-                        name = self._name_lookup(sym) or ""
-                    except Exception:
-                        name = ""
-                ctx = RuleContext(
-                    symbol=sym,
-                    name=name,
-                    kline=rows,
-                    trade_date=str(rows[-1].get("date") or ""),
-                )
-                rule_hits: list[dict[str, Any]] = []
-                for ref in enabled_refs:
-                    spec: RuleSpec | None = RULE_REGISTRY.get(ref.rule_code)
-                    if spec is None:
-                        return None
-                    res = spec.evaluate(ctx, ref.params)
-                    if not res.passed:
-                        return None  # AND 模式：任何不过则丢弃
-                    rule_hits.append({
-                        "code": spec.code,
-                        "title": spec.title,
-                        "passed": True,
-                        "label": res.label,
-                        "metric": res.metric,
-                        "detail": res.detail,
-                    })
-                if not rule_hits:
-                    return None
-                today = rows[-1]
-                prev = rows[-2] if len(rows) >= 2 else rows[-1]
-                prev_close = float(prev.get("close") or 0)
-                close = float(today.get("close") or 0)
-                chg = ((close / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
-                return StrategyHit(
-                    symbol=sym,
-                    name=name,
-                    trade_date=str(today.get("date") or ""),
-                    close=close,
-                    prev_close=prev_close,
-                    change_pct=chg,
-                    composite_score=_compute_score(rule_hits),
-                    rule_hits=rule_hits,
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.debug("scan %s failed: %s", sym, exc)
-                return None
+            # 一次性批量加载名称映射与近 N 日 K 线，彻底消除 5,045 次逐股回退查库。
+            name_map = self._load_symbol_name_map()
+            kline_map = self._fetch_kline_map(
+                symbols,
+                need_days,
+                use_symbol_filter=use_filter,
+            )
 
-        async def _bounded(sym: str) -> StrategyHit | None:
-            async with sem:
-                return await asyncio.to_thread(_eval_symbol, sym)
+            name_lookup = self._name_lookup
+            matched: list[StrategyHit] = []
+            for sym in symbols:
+                try:
+                    rows = kline_map.get(sym)
+                    if not rows or len(rows) < min_required_bars:
+                        continue
+                    name = name_map.get(sym)
+                    if name is None:
+                        if name_lookup is not None:
+                            try:
+                                name = name_lookup(sym) or ""
+                            except Exception:
+                                name = ""
+                        else:
+                            name = ""
+                    today = rows[-1]
+                    trade_date = str(today.get("date") or "")
+                    ctx = RuleContext(
+                        symbol=sym,
+                        name=name,
+                        kline=rows,
+                        trade_date=trade_date,
+                    )
+                    ordered_hits: list[dict[str, Any] | None] = [None] * rules_count
+                    passed_all = True
+                    for orig_idx, ref, spec in eval_order:
+                        res = spec.evaluate(ctx, ref.params)
+                        if not res.passed:
+                            passed_all = False
+                            break
+                        ordered_hits[orig_idx] = {
+                            "code": spec.code,
+                            "title": spec.title,
+                            "passed": True,
+                            "label": res.label,
+                            "metric": res.metric,
+                            "detail": res.detail,
+                        }
+                    if not passed_all:
+                        continue
+                    rule_hits = [h for h in ordered_hits if h is not None]
+                    if not rule_hits:
+                        continue
+                    prev = rows[-2] if len(rows) >= 2 else today
+                    prev_close = float(prev.get("close") or 0)
+                    close = float(today.get("close") or 0)
+                    chg = ((close / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
+                    matched.append(
+                        StrategyHit(
+                            symbol=sym,
+                            name=name,
+                            trade_date=trade_date,
+                            close=close,
+                            prev_close=prev_close,
+                            change_pct=chg,
+                            composite_score=_compute_score(rule_hits),
+                            rule_hits=rule_hits,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("scan %s failed: %s", sym, exc)
+                    continue
 
-        tasks = [asyncio.create_task(_bounded(s)) for s in symbols]
-        for fut in asyncio.as_completed(tasks):
-            result = await fut
-            if result is not None:
-                hits.append(result)
+            return matched, len(symbols), latest_date
+
+        hits, total_scanned, latest_date = await asyncio.to_thread(_run_scan_sync)
 
         hits.sort(key=lambda h: (-h.composite_score, -abs(h.change_pct)))
         await self._attach_concept_tags(hits)
@@ -438,20 +515,24 @@ class CustomStrategyScanner:
             "strategy_id": strategy.id,
             "strategy_name": strategy.name,
             "generated_at": now_cn().isoformat(timespec="seconds"),
-            "data_date": self._latest_data_date(),
+            "data_date": latest_date,
             "latest_hit_date": max(data_dates) if data_dates else "",
             "job_id": job_id,
             "rules": [ref.to_dict() for ref in strategy.rules],
-            "total_scanned": len(symbols),
+            "total_scanned": total_scanned,
             "total_hits": len(hits),
-            "elapsed_seconds": round(time.time() - t0, 2),
+            "elapsed_seconds": round(time.perf_counter() - t0, 4),
             "rules_count": len(enabled_refs),
             "hits": [h.to_dict() for h in hits],
             "running": False,
         }
         self._persist_snapshot(strategy.id, payload)
         log.info(
-            "custom_strategy scan id=%s name=%s scanned=%d hits=%d elapsed=%.2fs",
-            strategy.id, strategy.name, len(symbols), len(hits), payload["elapsed_seconds"],
+            "custom_strategy scan id=%s name=%s scanned=%d hits=%d elapsed=%.3fs",
+            strategy.id,
+            strategy.name,
+            total_scanned,
+            len(hits),
+            payload["elapsed_seconds"],
         )
-        return self._decorate_snapshot(payload)
+        return self._decorate_snapshot(payload, latest_date=latest_date)

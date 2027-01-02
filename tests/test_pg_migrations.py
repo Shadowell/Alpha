@@ -47,8 +47,9 @@ from app.services.pg_reader import (
 )
 
 EXPECTED_TABLES: set[str] = {
-    # funnel (10)
+    # funnel (11)
     "funnel_state",
+    "funnel_state_history",
     "strategy_profiles",
     "notice_state",
     "kv_store",
@@ -58,8 +59,9 @@ EXPECTED_TABLES: set[str] = {
     "agent_tasks",
     "agent_monitor_config",
     "agent_monitor_messages",
-    # market (19)
+    # market (20)
     "kline_daily",
+    "kline_stats_cache",
     "kline_sync_state",
     "kline_sync_tasks",
     "kline_sync_task_details",
@@ -86,15 +88,17 @@ EXPECTED_TABLES: set[str] = {
 }
 
 EXPECTED_INDEXES: set[str] = {
-    # funnel (3)
+    # funnel (4)
     "idx_agent_tasks_type",
     "idx_agent_tasks_created",
     "idx_monitor_messages_created",
-    # market (10, including new idx_kline_daily_trade_date)
+    "idx_funnel_history_date",
+    # market (11: dropped redundant idx_kline_symbol_date, added extras/moneyflow date)
     "idx_kline_sync_tasks_started_at",
     "idx_kline_sync_task_details_task_id",
-    "idx_kline_symbol_date",
     "idx_kline_daily_trade_date",
+    "idx_daily_extras_date",
+    "idx_moneyflow_date",
     "idx_check_reports_time",
     "idx_kline_minute_symbol_date",
     "idx_limit_board_date_limit",
@@ -223,7 +227,7 @@ IDENTITY_COLUMNS: set[tuple[str, str]] = {
 # ─── Migrations ───
 
 
-def test_migrate_all_creates_all_32_tables_indexes_and_double_precision(
+def test_migrate_all_creates_all_34_tables_indexes_and_double_precision(
     pg_dsn: str,
     pg_schema: str,
 ) -> None:
@@ -234,7 +238,7 @@ def test_migrate_all_creates_all_32_tables_indexes_and_double_precision(
         "jobs": JOBS_PG_SCHEMA_VERSION,
         "alt": ALT_PG_SCHEMA_VERSION,
     }
-    assert versions == {"funnel": 3, "market": 4, "jobs": 1, "alt": 1}
+    assert versions == {"funnel": 4, "market": 5, "jobs": 1, "alt": 1}
 
     with ro_connection(pg_dsn) as conn:
         table_rows = conn.execute(
@@ -242,7 +246,7 @@ def test_migrate_all_creates_all_32_tables_indexes_and_double_precision(
             (pg_schema,),
         ).fetchall()
         actual_tables = {row["tablename"] for row in table_rows}
-        assert len(EXPECTED_TABLES) == 32
+        assert len(EXPECTED_TABLES) == 34
         assert EXPECTED_TABLES <= actual_tables
         assert "schema_migrations" in actual_tables
 
@@ -252,6 +256,7 @@ def test_migrate_all_creates_all_32_tables_indexes_and_double_precision(
         ).fetchall()
         actual_indexes = {row["indexname"] for row in index_rows}
         assert EXPECTED_INDEXES <= actual_indexes
+        assert "idx_kline_symbol_date" not in actual_indexes
 
         # Zero 32-bit REAL columns anywhere in the schema.
         real_cols = conn.execute(
@@ -391,7 +396,7 @@ def test_migrate_all_is_idempotent(pg_dsn: str) -> None:
     )
 
 
-def test_incremental_funnel_v1_to_v3_backfills_hot_stocks_updated_at(
+def test_incremental_funnel_v1_to_v4_backfills_hot_stocks_updated_at(
     pg_dsn: str,
 ) -> None:
     assert migrate_namespace(pg_dsn, "funnel", FUNNEL_PG_MIGRATIONS[:1]) == 1
@@ -404,7 +409,7 @@ def test_incremental_funnel_v1_to_v3_backfills_hot_stocks_updated_at(
             """
         )
 
-    assert migrate_namespace(pg_dsn, "funnel", FUNNEL_PG_MIGRATIONS) == 3
+    assert migrate_namespace(pg_dsn, "funnel", FUNNEL_PG_MIGRATIONS) == 4
     with ro_connection(pg_dsn) as conn:
         row = conn.execute(
             "SELECT hot_stocks_updated_at FROM funnel_state WHERE id = 1"
@@ -412,6 +417,38 @@ def test_incremental_funnel_v1_to_v3_backfills_hot_stocks_updated_at(
         assert row is not None
         assert row["hot_stocks_updated_at"] == "2026-01-05T16:00:00+08:00"
         assert table_exists(conn, "agent_tasks")
+        assert table_exists(conn, "funnel_state_history")
+
+
+def test_incremental_market_v4_to_v5_drops_redundant_index_and_adds_cache(
+    pg_dsn: str,
+    pg_schema: str,
+) -> None:
+    assert migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS[:4]) == 4
+    with ro_connection(pg_dsn) as conn:
+        before_indexes = {
+            row["indexname"]
+            for row in conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                (pg_schema,),
+            ).fetchall()
+        }
+        assert "idx_kline_symbol_date" in before_indexes
+        assert table_exists(conn, "kline_stats_cache") is False
+
+    assert migrate_namespace(pg_dsn, "market", MARKET_PG_MIGRATIONS) == 5
+    with ro_connection(pg_dsn) as conn:
+        after_indexes = {
+            row["indexname"]
+            for row in conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = %s",
+                (pg_schema,),
+            ).fetchall()
+        }
+        assert "idx_kline_symbol_date" not in after_indexes
+        assert "idx_daily_extras_date" in after_indexes
+        assert "idx_moneyflow_date" in after_indexes
+        assert table_exists(conn, "kline_stats_cache") is True
 
 
 def test_concurrent_migrate_all_with_8_threads_has_zero_errors(
@@ -423,7 +460,7 @@ def test_concurrent_migrate_all_with_8_threads_has_zero_errors(
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(_run, range(8)))
 
-    expected = {"funnel": 3, "market": 4, "jobs": 1, "alt": 1}
+    expected = {"funnel": 4, "market": 5, "jobs": 1, "alt": 1}
     assert results == [expected] * 8
 
 
