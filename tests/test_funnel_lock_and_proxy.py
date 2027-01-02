@@ -514,3 +514,198 @@ def test_start_sh_syntax_and_no_proxy_merge_block():
     assert "ALPHA_MARKET_NO_PROXY" in content
     for domain in ("eastmoney.com", "10jqka.com.cn", "sina.com.cn", "sinajs.cn", "tushare.pro"):
         assert domain in content
+
+
+def test_snapshot_and_hot_stocks_resolve_multi_month_gap_without_false_surge(pg_dsn, monkeypatch):
+    """跨月断档（如 2026-10-23 -> 2026-12-31）必须按 A/B/C/D 优先级还原真实单日涨跌幅，绝不误报跨月暴涨。"""
+    store = KlineSQLiteStore(dsn=pg_dsn)
+    now_iso = now_cn().isoformat()
+
+    # 优先 C：002268 存在 69 天断档（2026-10-23 close=15.19 -> 2026-12-31 close=33.04），
+    # 伴随 kline_daily_extras up_limit=34.32, down_limit=28.08 -> 真实昨收 31.20，单日涨幅 +5.90%（而非 +117.51%）
+    store.upsert_symbol_klines(
+        "002268",
+        [
+            {
+                "trade_date": "2026-10-23",
+                "open": 15.00,
+                "high": 15.40,
+                "low": 14.90,
+                "close": 15.19,
+                "volume": 100_000.0,
+                "amount": 1.5e8,
+                "source": "pg_seed",
+            },
+            {
+                "trade_date": "2026-12-31",
+                "open": 31.50,
+                "high": 33.60,
+                "low": 31.20,
+                "close": 33.04,
+                "volume": 200_000.0,
+                "amount": 6.6e8,
+                "source": "pg_seed",
+            },
+        ],
+        now_iso,
+    )
+    store.upsert_daily_extras(
+        [
+            {
+                "symbol": "002268",
+                "trade_date": "2026-12-31",
+                "up_limit": 34.32,
+                "down_limit": 28.08,
+            }
+        ],
+        now_iso,
+    )
+
+    # 优先 B：600111 存在 69 天断档，同时 limit_board_daily 有真实单日 pct_chg=10.0
+    store.upsert_symbol_klines(
+        "600111",
+        [
+            {
+                "trade_date": "2026-10-23",
+                "open": 9.80,
+                "high": 10.20,
+                "low": 9.70,
+                "close": 10.00,
+                "volume": 80_000.0,
+                "amount": 8.0e7,
+                "source": "pg_seed",
+            },
+            {
+                "trade_date": "2026-12-31",
+                "open": 25.00,
+                "high": 26.40,
+                "low": 24.80,
+                "close": 26.40,
+                "volume": 180_000.0,
+                "amount": 4.7e8,
+                "source": "pg_seed",
+            },
+        ],
+        now_iso,
+    )
+    store.upsert_limit_board_daily(
+        [
+            {
+                "symbol": "600111",
+                "trade_date": "2026-12-31",
+                "ts_code": "600111.SH",
+                "name": "北方稀土",
+                "limit": "U",
+                "close": 26.40,
+                "pct_chg": 10.0,
+                "source": "tushare.limit_list_d",
+            }
+        ],
+        now_iso,
+    )
+
+    # 优先 D：000001 存在 69 天断档，既无 limit_board_daily 也无 kline_daily_extras -> 退化为日内开收涨幅
+    store.upsert_symbol_klines(
+        "000001",
+        [
+            {
+                "trade_date": "2026-10-23",
+                "open": 7.90,
+                "high": 8.10,
+                "low": 7.85,
+                "close": 8.00,
+                "volume": 50_000.0,
+                "amount": 4.0e7,
+                "source": "pg_seed",
+            },
+            {
+                "trade_date": "2026-12-31",
+                "open": 20.00,
+                "high": 20.80,
+                "low": 19.90,
+                "close": 20.60,
+                "volume": 120_000.0,
+                "amount": 2.4e8,
+                "source": "pg_seed",
+            },
+        ],
+        now_iso,
+    )
+
+    # 优先 A：300001 正常相邻交易日（间隔 1 天 <= 15 天）-> 直接按前一日收盘价算
+    store.upsert_symbol_klines(
+        "300001",
+        [
+            {
+                "trade_date": "2026-12-30",
+                "open": 9.90,
+                "high": 10.10,
+                "low": 9.85,
+                "close": 10.00,
+                "volume": 60_000.0,
+                "amount": 6.0e7,
+                "source": "pg_seed",
+            },
+            {
+                "trade_date": "2026-12-31",
+                "open": 10.20,
+                "high": 10.60,
+                "low": 10.10,
+                "close": 10.50,
+                "volume": 90_000.0,
+                "amount": 9.4e7,
+                "source": "pg_seed",
+            },
+        ],
+        now_iso,
+    )
+
+    store.upsert_symbol_names(
+        {
+            "002268": "电科网安",
+            "600111": "北方稀土",
+            "000001": "平安银行",
+            "300001": "特锐德",
+        },
+        now_iso,
+    )
+
+    provider = AkshareDataProvider(kline_store=store)
+
+    # 1) 验证 _snapshot_from_db()
+    snap = provider._snapshot_from_db()
+    assert not snap.empty
+    by_code = {str(r["代码"]): r for _, r in snap.iterrows()}
+
+    # 002268（优先 C）
+    assert by_code["002268"]["昨收"] == pytest.approx(31.20)
+    assert by_code["002268"]["涨跌幅"] == pytest.approx(5.90)
+    assert by_code["002268"]["涨跌额"] == pytest.approx(1.84)
+
+    # 600111（优先 B）
+    assert by_code["600111"]["昨收"] == pytest.approx(24.00)
+    assert by_code["600111"]["涨跌幅"] == pytest.approx(10.00)
+    assert by_code["600111"]["涨跌额"] == pytest.approx(2.40)
+
+    # 000001（优先 D：退化为日内开收，而非跨月 +157.5%）
+    assert by_code["000001"]["昨收"] == pytest.approx(20.00)
+    assert by_code["000001"]["涨跌幅"] == pytest.approx(3.00)
+    assert by_code["000001"]["涨跌额"] == pytest.approx(0.60)
+
+    # 300001（优先 A：正常相邻交易日）
+    assert by_code["300001"]["昨收"] == pytest.approx(10.00)
+    assert by_code["300001"]["涨跌幅"] == pytest.approx(5.00)
+    assert by_code["300001"]["涨跌额"] == pytest.approx(0.50)
+
+    # 2) 验证 get_hot_stocks() 本地降级路径口径 100% 一致
+    monkeypatch.setenv("ENABLE_LIVE_MARKET_DATA", "false")
+    hot_df = asyncio.run(provider.get_hot_stocks(top_n=10))
+    assert provider.hot_stocks_source == "db_fallback"
+    assert len(hot_df) == 4
+    hot_by_sym = {str(r["symbol"]): r for _, r in hot_df.iterrows()}
+    assert hot_by_sym["002268"]["change_pct"] == pytest.approx(5.90)
+    assert hot_by_sym["002268"]["change_amount"] == pytest.approx(1.84)
+    assert hot_by_sym["600111"]["change_pct"] == pytest.approx(10.00)
+    assert hot_by_sym["000001"]["change_pct"] == pytest.approx(3.00)
+    assert hot_by_sym["300001"]["change_pct"] == pytest.approx(5.00)
+    assert (hot_df["change_pct"].abs() <= 30.5).all()

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, time as dtime
+from datetime import date, datetime, time as dtime
+import math
 import os
 import re
 import threading
@@ -116,6 +117,107 @@ def _is_trading_hours(dt: datetime | None = None) -> bool:
     return (dtime(9, 25) <= t <= dtime(11, 35)) or (dtime(12, 55) <= t <= dtime(15, 5))
 
 
+_MAX_ADJACENT_TRADE_GAP_DAYS = 15
+
+
+def _to_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _calendar_gap_days(earlier: Any, later: Any) -> int | None:
+    if not earlier or not later:
+        return None
+    try:
+        d1 = date.fromisoformat(str(earlier).strip()[:10])
+        d2 = date.fromisoformat(str(later).strip()[:10])
+        return (d2 - d1).days
+    except ValueError:
+        return None
+
+
+def _resolve_snapshot_daily_change(
+    *,
+    close: float,
+    open_price: float,
+    trade_date: Any = None,
+    prev_close: Any = None,
+    prev_trade_date: Any = None,
+    limit_pct_chg: Any = None,
+    up_limit: Any = None,
+    down_limit: Any = None,
+) -> tuple[float, float, float]:
+    """按严格优先级解析单日 (prev_close, change_amount, change_pct)，杜绝跨月断档失真。
+
+    优先级：
+    A) 存在相邻正常交易日（日期间隔 <= 15 自然日）→ 直接用 prev_close 算单日涨跌幅；
+    B) 存在 >15 天断档（或无前日 K 线）且 limit_board_daily.pct_chg 非空 →
+       直接用该单日涨跌幅并反推 prev_close = close / (1 + pct_chg / 100)；
+    C) 存在 >15 天断档且有 kline_daily_extras.up_limit / down_limit > 0 →
+       用 A 股对称涨跌停中点推导昨收 prev_close = round((up_limit + down_limit) / 2, 2)；
+    D) 均不可用 → 退化为日内开收涨幅（prev_close = open），绝不拿跨月断档收盘价当昨收。
+    """
+    prev_val = _to_finite_float(prev_close)
+    gap_days = _calendar_gap_days(prev_trade_date, trade_date)
+
+    # 优先 A：相邻正常交易日（或无日期元信息的单测 mock 行）
+    has_adjacent_prev = (
+        prev_val is not None
+        and prev_val > 0
+        and (
+            (gap_days is not None and 0 < gap_days <= _MAX_ADJACENT_TRADE_GAP_DAYS)
+            or (trade_date is None and prev_trade_date is None)
+        )
+    )
+    if has_adjacent_prev:
+        assert prev_val is not None
+        if close <= 0:
+            return prev_val, 0.0, 0.0
+        pct = ((close - prev_val) / prev_val) * 100.0
+        return prev_val, round(close - prev_val, 4), round(pct, 2)
+
+    # 优先 B：存在 >15 天断档或无前日 K 线时，优先使用 limit_board_daily.pct_chg
+    lb_pct = _to_finite_float(limit_pct_chg)
+    if lb_pct is not None and close > 0 and (1.0 + lb_pct / 100.0) > 0.01:
+        eff_prev = round(close / (1.0 + lb_pct / 100.0), 2)
+        if eff_prev > 0:
+            return eff_prev, round(close - eff_prev, 4), round(lb_pct, 2)
+
+    # 优先 C：利用 A 股对称涨跌停价中点推导真实昨收
+    up_val = _to_finite_float(up_limit)
+    down_val = _to_finite_float(down_limit)
+    if (
+        up_val is not None
+        and down_val is not None
+        and up_val > 0
+        and down_val > 0
+        and up_val > down_val
+    ):
+        eff_prev = round((up_val + down_val) / 2.0, 2)
+        if eff_prev > 0:
+            if close <= 0:
+                return eff_prev, 0.0, 0.0
+            pct = ((close - eff_prev) / eff_prev) * 100.0
+            return eff_prev, round(close - eff_prev, 4), round(pct, 2)
+
+    # 优先 D：退化为日内开收涨幅（prev_close = open）
+    open_val = _to_finite_float(open_price)
+    if open_val is not None and open_val > 0:
+        if close <= 0:
+            return open_val, 0.0, 0.0
+        pct = ((close - open_val) / open_val) * 100.0
+        return open_val, round(close - open_val, 4), round(pct, 2)
+
+    return close, 0.0, 0.0
+
+
 @dataclass
 class AkshareDataProvider:
     concept_constituents_cache: dict[str, pd.DataFrame] = field(default_factory=dict)
@@ -134,12 +236,95 @@ class AkshareDataProvider:
         # 启动时一次性线程安全合并国内行情域名到 NO_PROXY / no_proxy，避免国内行情误走本机外网代理
         ensure_domestic_market_no_proxy()
 
+    def _load_snapshot_rows_from_pg(self) -> list[dict[str, Any]] | None:
+        """从本地 PG 联查最新 K 线、前一日日期/收盘价、涨跌停表与日频增强表。"""
+        target = getattr(self.kline_store, "dsn", None) or getattr(
+            self.kline_store, "db_path", None
+        )
+        if not target:
+            return None
+        from app.services.pg_reader import open_readonly, table_exists
+
+        with open_readonly(target) as conn:
+            if not table_exists(conn, "kline_daily"):
+                return []
+            date_row = conn.execute(
+                "SELECT MAX(trade_date) AS d FROM kline_daily"
+            ).fetchone()
+            trade_date = (
+                str(date_row["d"]) if date_row and date_row.get("d") else ""
+            )
+            if not trade_date:
+                return []
+
+            has_limit_board = table_exists(conn, "limit_board_daily")
+            has_extras = table_exists(conn, "kline_daily_extras")
+
+            lb_select = (
+                "lb.pct_chg AS limit_pct_chg"
+                if has_limit_board
+                else "NULL::DOUBLE PRECISION AS limit_pct_chg"
+            )
+            lb_join = (
+                "LEFT JOIN limit_board_daily lb "
+                "ON lb.symbol = l.symbol AND lb.trade_date = l.trade_date"
+                if has_limit_board
+                else ""
+            )
+            ext_select = (
+                "e.up_limit AS up_limit, e.down_limit AS down_limit"
+                if has_extras
+                else "NULL::DOUBLE PRECISION AS up_limit, "
+                "NULL::DOUBLE PRECISION AS down_limit"
+            )
+            ext_join = (
+                "LEFT JOIN kline_daily_extras e "
+                "ON e.symbol = l.symbol AND e.trade_date = l.trade_date"
+                if has_extras
+                else ""
+            )
+
+            sql = f"""
+                WITH latest AS (
+                    SELECT symbol, trade_date, open, high, low, close, volume, amount
+                    FROM kline_daily
+                    WHERE trade_date = %s
+                )
+                SELECT
+                    l.symbol,
+                    l.trade_date,
+                    l.open,
+                    l.high,
+                    l.low,
+                    l.close,
+                    l.volume,
+                    l.amount,
+                    p.prev_close,
+                    p.prev_trade_date,
+                    {lb_select},
+                    {ext_select}
+                FROM latest l
+                LEFT JOIN LATERAL (
+                    SELECT k2.close AS prev_close, k2.trade_date AS prev_trade_date
+                    FROM kline_daily k2
+                    WHERE k2.symbol = l.symbol AND k2.trade_date < l.trade_date
+                    ORDER BY k2.trade_date DESC
+                    LIMIT 1
+                ) p ON TRUE
+                {lb_join}
+                {ext_join}
+            """
+            rows = conn.execute(sql, (trade_date,)).fetchall()
+            return [dict(r) for r in rows]
+
     def _snapshot_from_db(self) -> pd.DataFrame:
         """从本地 K 线数据库构建类行情快照（仅用于盘后或实时接口不可用时）。"""
         if self.kline_store is None:
             return pd.DataFrame()
         try:
-            rows = self.kline_store.get_latest_snapshot()
+            rows = self._load_snapshot_rows_from_pg()
+            if rows is None:
+                rows = self.kline_store.get_latest_snapshot()
             if not rows:
                 return pd.DataFrame()
             name_map: dict[str, str] = {}
@@ -155,22 +340,31 @@ class AkshareDataProvider:
                     name_map = {}
             items = []
             for r in rows:
-                s = r["symbol"]
-                close = r["close"]
-                prev = r["prev_close"]
-                pct = ((close / max(prev, 0.01)) - 1) * 100
+                s = str(r["symbol"])
+                close = float(r["close"])
+                open_px = float(r["open"])
+                prev, change_amt, pct = _resolve_snapshot_daily_change(
+                    close=close,
+                    open_price=open_px,
+                    trade_date=r.get("trade_date"),
+                    prev_close=r.get("prev_close"),
+                    prev_trade_date=r.get("prev_trade_date"),
+                    limit_pct_chg=r.get("limit_pct_chg"),
+                    up_limit=r.get("up_limit"),
+                    down_limit=r.get("down_limit"),
+                )
                 items.append({
                     "代码": s,
                     "名称": name_map.get(s, s),
                     "最新价": close,
-                    "涨跌额": round(close - prev, 4),
-                    "涨跌幅": round(pct, 4),
+                    "涨跌额": change_amt,
+                    "涨跌幅": pct,
                     "昨收": prev,
-                    "今开": r["open"],
-                    "最高": r["high"],
-                    "最低": r["low"],
-                    "成交量": r["volume"],
-                    "成交额": r["amount"],
+                    "今开": open_px,
+                    "最高": float(r["high"]),
+                    "最低": float(r["low"]),
+                    "成交量": float(r["volume"]),
+                    "成交额": float(r["amount"]),
                     "总市值": pd.NA,
                 })
             return pd.DataFrame(items)
@@ -640,6 +834,7 @@ class AkshareDataProvider:
         return pd.DataFrame()
 
     def _calc_change_10d_pct(self, symbol: str, latest_price: float) -> float:
+        """计算近 10 根 K 线区间涨幅（与单日涨跌幅严格区分）。"""
         store = self.kline_store
         if store is None or not hasattr(store, "get_kline"):
             return 0.0

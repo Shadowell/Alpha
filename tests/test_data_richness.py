@@ -34,6 +34,8 @@ from app.services.market_enrichment_service import (
     backfill_local_daban_and_sentiment,
     clear_enrichment_cache,
     compute_technical_indicators,
+    get_daban_hotmoney_summary,
+    get_daban_timing_plan,
 )
 from app.services.market_regime import ALL_REGIMES
 from app.services.paper_trading import PaperTradingService
@@ -864,6 +866,10 @@ def test_all_dashboard_and_daban_endpoints_with_seeded_data(pg_dsn: str) -> None
         assert 0.0 <= tp["max_total_position_pct"] <= 100.0
         assert 0.0 <= tp["max_single_position_pct"] <= 100.0
         assert tp["risk_level"] in ("normal", "caution", "high", "halt")
+        assert len(tp["forbidden"]) == len(set(tp["forbidden"]))
+        assert not (
+            "禁止 3 板以上" in tp["forbidden"] and "禁止买入 3 板及以上" in tp["forbidden"]
+        )
 
         # 8) GET /api/daban/hotmoney/summary
         r_hm = client.get("/api/daban/hotmoney/summary")
@@ -872,6 +878,8 @@ def test_all_dashboard_and_daban_endpoints_with_seeded_data(pg_dsn: str) -> None
         assert hm["seat_directory_count"] == 2
         assert len(hm["active_seats"]) == 2
         assert hm["active_seats"][0]["hot_money_label"] == "章盟主"
+        assert hm["active_seats"][0]["seat_category"] == "hotmoney"
+        assert hm["active_seats"][1]["seat_category"] == "broker"
         assert hm["coverage"]["status"] == "ready"
 
         # 9) GET /api/daban/factors/capability & GET /api/daban/factors/{symbol}
@@ -1066,3 +1074,227 @@ def test_mcp_server_new_read_only_tools(monkeypatch: pytest.MonkeyPatch) -> None
     # 非法股票代码必须被 _check_symbol 拦截
     with pytest.raises(ValueError):
         asyncio.run(mcp_server.get_stock_profile_360("../etc"))
+
+
+# ─── 7. 打板风控红线去重与龙虎榜席位角色分层回归测试 ─────────────
+
+
+def test_daban_timing_plan_forbidden_dedup_across_all_regimes(pg_dsn: str) -> None:
+    """全部六阶段情绪周期的 forbidden 均无重复或边界冲突，退潮期仅输出单条准确板数红线。"""
+    migrate_all(pg_dsn)
+    now_iso = now_cn().isoformat()
+
+    expected_board_clause = {
+        "冰点": "禁止买入 2 板及以上高位票",
+        "修复": "禁止买入 2 板及以上高位票",
+        "发酵": "禁止买入 4 板及以上高位票",
+        "高潮": "禁止买入 4 板及以上高位票",
+        "分歧": "禁止买入 3 板及以上高位票",
+        "退潮": "禁止买入 3 板及以上高位票",
+    }
+
+    with pg_connection(pg_dsn) as conn:
+        for idx, regime in enumerate(ALL_REGIMES):
+            td = f"2026-05-{idx + 1:02d}"
+            payload = {"trade_date": td, "regime": regime, "sentiment_score": 45.0}
+            conn.execute(
+                """
+                INSERT INTO market_sentiment_daily (
+                    trade_date, sentiment_score, regime, limit_up_count,
+                    limit_down_count, broken_board_rate, max_board_height,
+                    first_board_count, continuation_count, promotion_rate,
+                    payload_json, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    regime=excluded.regime,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    td,
+                    45.0,
+                    regime,
+                    30,
+                    5,
+                    0.2,
+                    3,
+                    20,
+                    10,
+                    0.25,
+                    json.dumps(payload, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+
+    clear_enrichment_cache()
+    for idx, regime in enumerate(ALL_REGIMES):
+        td = f"2026-05-{idx + 1:02d}"
+        plan = get_daban_timing_plan(pg_dsn, trade_date=td)
+        assert plan["available"] is True
+        assert plan["regime"] == regime
+        forbidden = plan["forbidden"]
+
+        # 严格无重复，绝不出现「禁止 3 板以上」与「禁止买入 3 板及以上」并存
+        assert len(forbidden) == len(set(forbidden))
+        assert "禁止 3 板以上" not in forbidden
+        assert "禁止买入 3 板及以上" not in forbidden
+        assert expected_board_clause[regime] in forbidden
+
+        # 板数/高位板约束条款严格收敛为 1 条
+        board_clauses = [
+            item
+            for item in forbidden
+            if ("板以上" in item or "板及以上" in item or "高位板" in item)
+        ]
+        assert board_clauses == [expected_board_clause[regime]], (
+            f"regime={regime} 存在重复/冲突板数红线: {forbidden}"
+        )
+
+    # 重点核对退潮期文案
+    ebb_plan = get_daban_timing_plan(
+        pg_dsn, trade_date=f"2026-05-{list(ALL_REGIMES).index('退潮') + 1:02d}"
+    )
+    assert ebb_plan["forbidden"] == ["禁止新开仓", "禁止买入 3 板及以上高位票"]
+
+
+def test_daban_hotmoney_active_seats_categories_and_sorting(pg_dsn: str) -> None:
+    """active_seats 正确标注 5 类 seat_category，规范机构标签，并将 retail 排在机构/游资/北向/券商之后。"""
+    migrate_all(pg_dsn)
+    store = KlineSQLiteStore(pg_dsn)
+    now_iso = now_cn().isoformat()
+    td = "2026-12-31"
+
+    store.upsert_hot_money_seats(
+        [
+            {
+                "seat_name": "章盟主",
+                "org_code": "HM001",
+                "category": "顶级游资",
+                "description": "主线龙头",
+                "orgs": ["国泰君安证券上海江苏路证券营业部"],
+                "appear_count": 40,
+                "last_trade_date": td,
+                "source": "tushare.hm_list",
+            },
+            {
+                "seat_name": "某特殊机构专用",
+                "org_code": "HM099",
+                "category": "机构",
+                "description": "用于验证 hot_money_label == seat_name 规范化",
+                "orgs": ["某特殊机构专用"],
+                "appear_count": 20,
+                "last_trade_date": td,
+                "source": "tushare.hm_list",
+            },
+        ],
+        now_iso,
+    )
+    store.upsert_dragon_tiger_seats(
+        [
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "中小投资者",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 300_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 300_000_000.0,
+                "source": "tushare.top_inst",
+            },
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "其他自然人",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 150_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 150_000_000.0,
+                "source": "tushare.top_inst",
+            },
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "某特殊机构专用",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 90_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 90_000_000.0,
+                "source": "tushare.top_inst",
+            },
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "沪股通专用",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 70_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 70_000_000.0,
+                "source": "tushare.top_inst",
+            },
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "国泰君安证券上海江苏路证券营业部",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 50_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 50_000_000.0,
+                "source": "tushare.top_inst",
+            },
+            {
+                "trade_date": td,
+                "symbol": "600001",
+                "seat_name": "中信证券北京总部证券营业部",
+                "side": "buy",
+                "reason": "日涨幅偏离值达7%",
+                "ts_code": "600001.SH",
+                "stock_name": "算力龙头",
+                "buy_amount": 20_000_000.0,
+                "sell_amount": 0.0,
+                "net_amount": 20_000_000.0,
+                "source": "tushare.top_inst",
+            },
+        ],
+        now_iso,
+    )
+
+    clear_enrichment_cache()
+    hm = get_daban_hotmoney_summary(pg_dsn, trade_date=td, limit=20)
+    seats = hm["active_seats"]
+    assert len(seats) == 6
+
+    by_name = {s["seat_name"]: s for s in seats}
+    assert by_name["某特殊机构专用"]["seat_category"] == "institution"
+    assert by_name["某特殊机构专用"]["hot_money_label"] == "机构专用"
+    assert by_name["沪股通专用"]["seat_category"] == "northbound"
+    assert by_name["国泰君安证券上海江苏路证券营业部"]["seat_category"] == "hotmoney"
+    assert by_name["国泰君安证券上海江苏路证券营业部"]["hot_money_label"] == "章盟主"
+    assert by_name["中信证券北京总部证券营业部"]["seat_category"] == "broker"
+    assert by_name["中小投资者"]["seat_category"] == "retail"
+    assert by_name["其他自然人"]["seat_category"] == "retail"
+
+    # 所有非 retail 席位必须排在 retail 之前（即便 retail 净买入额更大）
+    categories = [s["seat_category"] for s in seats]
+    assert categories == [
+        "institution",
+        "northbound",
+        "hotmoney",
+        "broker",
+        "retail",
+        "retail",
+    ]

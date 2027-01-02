@@ -29,6 +29,7 @@ import datetime as dt
 import json
 import logging
 import math
+import re
 import statistics
 import threading
 import time
@@ -2263,6 +2264,88 @@ def _risk_level_for(
     return "normal"
 
 
+_FORBIDDEN_BOARD_LIMIT_RE = re.compile(
+    r"^禁止\s*(?:买入|追)?\s*(\d+)\s*板(?:及以上|以上).*$"
+)
+_FORBIDDEN_HIGH_BOARD_RE = re.compile(
+    r"^禁止(?:追)?高位板(?:（>=?\s*(\d+)\s*板）)?$"
+)
+
+
+def _normalize_timing_forbidden(
+    raw_forbidden: Sequence[str],
+    *,
+    max_board_height: int | None = None,
+    ban_high_board: bool = False,
+    high_board_height: int | None = None,
+) -> list[str]:
+    """去重并规范化打板风控红线文案，消除同类板数上限/高位板重复矛盾条。"""
+    min_banned_board: int | None = None
+    if max_board_height is not None and max_board_height >= 1:
+        min_banned_board = max_board_height + 1
+    if ban_high_board and high_board_height is not None and high_board_height >= 2:
+        min_banned_board = (
+            high_board_height
+            if min_banned_board is None
+            else min(min_banned_board, high_board_height)
+        )
+
+    cleaned_items: list[str] = []
+    board_clause_index: int | None = None
+    for raw in raw_forbidden:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        m_num = _FORBIDDEN_BOARD_LIMIT_RE.match(text)
+        if m_num:
+            n_val = int(m_num.group(1))
+            if n_val >= 2:
+                min_banned_board = (
+                    n_val if min_banned_board is None else min(min_banned_board, n_val)
+                )
+            if board_clause_index is None:
+                board_clause_index = len(cleaned_items)
+            continue
+        m_high = _FORBIDDEN_HIGH_BOARD_RE.match(text)
+        if m_high:
+            if m_high.group(1):
+                n_val = int(m_high.group(1))
+                if n_val >= 2:
+                    min_banned_board = (
+                        n_val
+                        if min_banned_board is None
+                        else min(min_banned_board, n_val)
+                    )
+            if board_clause_index is None:
+                board_clause_index = len(cleaned_items)
+            continue
+        if text not in cleaned_items:
+            cleaned_items.append(text)
+
+    if min_banned_board is not None:
+        canonical = f"禁止买入 {min_banned_board} 板及以上高位票"
+        # 2 板及以上即全部连板，若同时存在泛指的「禁止追连板」也归并为单条精确红线
+        if min_banned_board <= 2 and "禁止追连板" in cleaned_items:
+            idx = cleaned_items.index("禁止追连板")
+            cleaned_items.pop(idx)
+            if board_clause_index is None or idx < board_clause_index:
+                board_clause_index = idx
+        if canonical not in cleaned_items:
+            insert_at = (
+                board_clause_index
+                if board_clause_index is not None
+                and 0 <= board_clause_index <= len(cleaned_items)
+                else len(cleaned_items)
+            )
+            cleaned_items.insert(insert_at, canonical)
+    elif board_clause_index is not None:
+        canonical = "禁止追高位板"
+        if canonical not in cleaned_items:
+            cleaned_items.insert(board_clause_index, canonical)
+
+    return cleaned_items
+
+
 def get_daban_timing_plan(
     dsn: str | Path | None,
     trade_date: str | None = None,
@@ -2386,6 +2469,12 @@ def get_daban_timing_plan(
         f"建议总仓位上限 {total_pct:.0f}%、单票上限 {single_pct:.0f}%、"
         f"单日最多新开 {plan.max_new_positions} 只，核心策略：{action_text}。"
     )
+    forbidden_items = _normalize_timing_forbidden(
+        plan.forbidden,
+        max_board_height=plan.max_board_height,
+        ban_high_board=plan.ban_high_board,
+        high_board_height=plan.high_board_height,
+    )
     result = _sanitize_json(
         {
             "trade_date": row_date,
@@ -2407,7 +2496,7 @@ def get_daban_timing_plan(
             "required_condition": plan.required_condition,
             "risk_level": risk_level,
             "actions": list(plan.actions),
-            "forbidden": list(plan.forbidden),
+            "forbidden": forbidden_items,
             "advice": advice,
             "rule_ids": list(plan.rule_ids),
             "trace": [h.to_dict() for h in plan.trace],
@@ -2419,6 +2508,21 @@ def get_daban_timing_plan(
 
 
 # ─── 8. 游资席位汇总与 T+1 跟随信号 ──────────────────────────────
+
+
+_NORTHBOUND_SEAT_KEYWORDS: tuple[str, ...] = (
+    "沪股通专用",
+    "深股通专用",
+    "沪股通",
+    "深股通",
+    "北向",
+    "陆股通",
+)
+_RETAIL_SEAT_KEYWORDS: tuple[str, ...] = (
+    "中小投资者",
+    "其他自然人",
+    "自然人",
+)
 
 
 def _match_hot_money_label(
@@ -2433,6 +2537,44 @@ def _match_hot_money_label(
         if org_key and (org_key in seat_name or seat_name in org_key):
             return label
     return None
+
+
+def _classify_seat_role(
+    seat_name: str,
+    hot_money_label: str | None,
+) -> tuple[str, str | None]:
+    """划分龙虎榜席位角色分类并规范化标签。
+
+    返回 ``(seat_category, normalized_hot_money_label)``：
+    - ``institution``：机构专用席位（若 ``hot_money_label == seat_name`` 统一规范为 ``机构专用``）
+    - ``northbound``：沪股通专用 / 深股通专用 / 北向席位
+    - ``retail``：中小投资者 / 自然人 / 其他自然人
+    - ``hotmoney``：匹配知名游资名录（非机构/陆股通/自然人）
+    - ``broker``：其余券商营业部
+    """
+    name = str(seat_name or "").strip()
+    label = str(hot_money_label).strip() if hot_money_label else None
+
+    if "机构专用" in name or name == "机构":
+        if label == name:
+            label = "机构专用"
+        return "institution", label
+
+    if any(kw in name for kw in _NORTHBOUND_SEAT_KEYWORDS):
+        return "northbound", label
+
+    if any(kw in name for kw in _RETAIL_SEAT_KEYWORDS):
+        return "retail", label
+
+    if (
+        label
+        and "机构专用" not in label
+        and not any(kw in label for kw in _NORTHBOUND_SEAT_KEYWORDS)
+        and not any(kw in label for kw in _RETAIL_SEAT_KEYWORDS)
+    ):
+        return "hotmoney", label
+
+    return "broker", label
 
 
 def get_daban_hotmoney_summary(
@@ -2574,17 +2716,19 @@ def get_daban_hotmoney_summary(
         if net_amt is None:
             net_amt = buy_amt - sell_amt
 
-        agg = by_seat.setdefault(
-            seat,
-            {
+        if seat not in by_seat:
+            matched_label = _match_hot_money_label(seat, org_to_label)
+            seat_category, norm_label = _classify_seat_role(seat, matched_label)
+            by_seat[seat] = {
                 "seat_name": seat,
-                "hot_money_label": _match_hot_money_label(seat, org_to_label),
+                "hot_money_label": norm_label,
+                "seat_category": seat_category,
                 "buy_amount": 0.0,
                 "sell_amount": 0.0,
                 "net_amount": 0.0,
                 "_stocks": {},
-            },
-        )
+            }
+        agg = by_seat[seat]
         agg["buy_amount"] += buy_amt
         agg["sell_amount"] += sell_amt
         agg["net_amount"] += net_amt
@@ -2601,7 +2745,12 @@ def get_daban_hotmoney_summary(
 
     active_seats: list[dict[str, Any]] = []
     for agg in sorted(
-        by_seat.values(), key=lambda x: (-x["net_amount"], x["seat_name"])
+        by_seat.values(),
+        key=lambda x: (
+            1 if x["seat_category"] == "retail" else 0,
+            -x["net_amount"],
+            x["seat_name"],
+        ),
     )[:top_n]:
         stocks_list = sorted(
             agg["_stocks"].values(),
@@ -2611,6 +2760,7 @@ def get_daban_hotmoney_summary(
             {
                 "seat_name": agg["seat_name"],
                 "hot_money_label": agg["hot_money_label"],
+                "seat_category": agg["seat_category"],
                 "buy_amount": round(agg["buy_amount"], 2),
                 "sell_amount": round(agg["sell_amount"], 2),
                 "net_amount": round(agg["net_amount"], 2),
