@@ -128,7 +128,10 @@ jobs:
           status = payload.get("status")
           if not status or status == "error":
               raise SystemExit(f"unhealthy /api/health status: {status!r}")
-          print(f"/api/health ok (status={status})")
+          db_status = (payload.get("checks") or {}).get("database", {}).get("status")
+          if db_status != "ok":
+              raise SystemExit(f"unhealthy database check: {db_status!r}")
+          print(f"/api/health ok (status={status}, database={db_status})")
           '
           curl -fsS --max-time 25 --retry 2 --retry-delay 2 http://127.0.0.1:18888/api/jobs/kline-cache/enrichment-status >/dev/null
           curl -fsS --max-time 25 --retry 2 --retry-delay 2 http://127.0.0.1:18888/api/strategy/rules >/dev/null

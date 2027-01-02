@@ -25,6 +25,8 @@ def test_project_root_is_absolute_repo_root(monkeypatch):
     assert paths.PROJECT_ROOT.is_absolute()
     assert paths.PROJECT_ROOT == ROOT
     assert paths.DATA_DIR == ROOT / "data"
+    assert paths.BACKUPS_DIR == ROOT / "data" / "backups"
+    assert not hasattr(paths, "checkpoint_paths")
     assert paths.data_path("funnel_state.db") == ROOT / "data" / "funnel_state.db"
     assert paths.FUNNEL_DB_PATH == ROOT / "data" / "funnel_state.db"
     assert paths.KLINE_DB_PATH == ROOT / "data" / "market_kline.db"

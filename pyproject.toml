@@ -1,7 +1,7 @@
 # Project tooling configuration (ruff / mypy / pytest / coverage).
 #
 # CI runs:
-#   ruff check app tests
+#   ruff check app strategy scripts tests
 #   ruff format --check <scoped files>
 #   python -m mypy
 #   python -m pytest -q --cov=app --cov-report=term-missing --cov-fail-under=<baseline>
@@ -31,7 +31,6 @@ python_version = "3.11"
 files = [
     "app/models.py",
     "app/config.py",
-    "app/services/sqlite_migrations.py",
     "app/services/pg_pool.py",
     "app/services/pg_migrations.py",
     "app/services/pg_reader.py",

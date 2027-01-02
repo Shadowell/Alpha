@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 import threading
-import time
 from collections import Counter
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Sequence
-from urllib.parse import quote
+from typing import Any
 
+from psycopg import sql
+
+from app.services.pg_pool import check_pg_readable, resolve_database_url
+from app.services.pg_reader import open_readonly
 from app.services.time_utils import now_cn
 
 log = logging.getLogger("observability")
@@ -123,49 +125,37 @@ _TASK_LABELS = {
 }
 
 
-def check_sqlite_readable(path: str | Path, timeout_seconds: float = 1.0) -> dict[str, Any]:
-    """以只读 URI + busy_timeout 执行 SELECT 1，防止健康检查阻塞写路径。"""
-    resolved = str(Path(path).resolve())
-    started = time.perf_counter()
-    error = ""
+def read_kline_latest_date(
+    dsn: str | Path | None, timeout_seconds: float = 1.0
+) -> tuple[str, str]:
+    """读取 K 线同步状态中的最近成功交易日（避免全表 MAX 扫描大表）。"""
+    statement_timeout_ms = max(100, int(timeout_seconds * 1000))
     try:
-        uri = f"file:{quote(resolved)}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=timeout_seconds)
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {int(timeout_seconds * 1000)}")
-            conn.execute("SELECT 1").fetchone()
-        finally:
-            conn.close()
-    except Exception as exc:  # sqlite3.OperationalError / file missing
-        error = f"{type(exc).__name__}: {exc}"
-    return {
-        "path": resolved,
-        "ok": not error,
-        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
-        "error": error,
-    }
-
-
-def read_kline_latest_date(path: str | Path, timeout_seconds: float = 1.0) -> tuple[str, str]:
-    """读取 K 线同步状态中的最近成功交易日（避免全表 MAX 扫描大库）。"""
-    resolved = str(Path(path).resolve())
-    try:
-        uri = f"file:{quote(resolved)}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=timeout_seconds)
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {int(timeout_seconds * 1000)}")
+        with open_readonly(dsn) as conn:
+            conn.execute(
+                sql.SQL("SET statement_timeout = {}").format(
+                    sql.Literal(statement_timeout_ms)
+                )
+            )
             row = conn.execute(
                 "SELECT last_success_trade_date FROM kline_sync_state WHERE id = 1"
             ).fetchone()
-        finally:
-            conn.close()
-        return (str(row[0]) if row and row[0] else ""), ""
+        if not row:
+            return "", ""
+        value = (
+            row["last_success_trade_date"]
+            if isinstance(row, Mapping)
+            else row[0]
+        )
+        return (str(value) if value else ""), ""
     except Exception as exc:
         return "", f"{type(exc).__name__}: {exc}"
 
 
-def _kline_check(path: str | Path, now: datetime, max_stale_days: int = 10) -> dict[str, Any]:
-    latest, error = read_kline_latest_date(path)
+def _kline_check(
+    dsn: str | Path | None, now: datetime, max_stale_days: int = 10
+) -> dict[str, Any]:
+    latest, error = read_kline_latest_date(dsn)
     if error:
         return {"status": "degraded", "latest_date": "", "stale_days": None, "error": error}
     if not latest:
@@ -185,8 +175,7 @@ def _kline_check(path: str | Path, now: datetime, max_stale_days: int = 10) -> d
 
 def collect_health(
     *,
-    db_paths: Sequence[str | Path],
-    kline_db_path: str | Path | None,
+    dsn: str | Path | None,
     kronos_status: dict[str, Any],
     job_stats: Callable[[], dict[str, int]],
     task_states: dict[str, bool | None],
@@ -194,17 +183,19 @@ def collect_health(
 ) -> tuple[dict[str, Any], int]:
     """聚合健康状态。返回 (payload, http_status)。
 
-    - 任一核心 SQLite 不可读 → status=error, HTTP 503
+    - PostgreSQL 不可连通 → status=error, HTTP 503
     - 后台任务退出 / K 线过旧 / 任务统计失败 → status=degraded, HTTP 200
     """
     current = now or now_cn()
     checks: dict[str, Any] = {}
 
-    db_items = [check_sqlite_readable(p) for p in db_paths]
-    db_ok = all(item["ok"] for item in db_items)
+    resolved_dsn = resolve_database_url(dsn)
+    db_probe = check_pg_readable(resolved_dsn)
     checks["database"] = {
-        "status": "ok" if db_ok else "error",
-        "items": db_items,
+        "status": "ok" if db_probe["ok"] else "error",
+        "dsn": db_probe["dsn"],
+        "latency_ms": db_probe["latency_ms"],
+        "error": db_probe["error"],
     }
 
     task_items: dict[str, str] = {}
@@ -233,10 +224,15 @@ def collect_health(
         "loading": loading,
     }
 
-    if kline_db_path is None:
-        checks["kline_data"] = {"status": "degraded", "latest_date": "", "error": "未配置"}
+    if not db_probe["ok"]:
+        checks["kline_data"] = {
+            "status": "degraded",
+            "latest_date": "",
+            "stale_days": None,
+            "error": db_probe["error"],
+        }
     else:
-        checks["kline_data"] = _kline_check(kline_db_path, current)
+        checks["kline_data"] = _kline_check(resolved_dsn, current)
 
     try:
         stats = job_stats()

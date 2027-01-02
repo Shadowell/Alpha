@@ -24,4 +24,3 @@ docs/
 # Local config / tooling
 .env
 *.md
-scripts/

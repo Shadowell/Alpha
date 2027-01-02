@@ -24,6 +24,25 @@ jobs:
   import-model-runtime:
     runs-on: ubuntu-24.04
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: alpha_test
+          POSTGRES_USER: alpha
+          POSTGRES_PASSWORD: alpha
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U alpha -d alpha_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://alpha:alpha@127.0.0.1:5432/alpha_test
+      TEST_DATABASE_URL: postgresql://alpha:alpha@127.0.0.1:5432/alpha_test
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7

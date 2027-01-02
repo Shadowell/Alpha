@@ -15,8 +15,8 @@ import torch
 
 sys.path.insert(0, ".")
 
-from app.services.kronos_model import Kronos, KronosTokenizer, KronosPredictor
-from app.services.kline_store import KlineSQLiteStore
+from app.services.kronos_model import Kronos, KronosPredictor, KronosTokenizer
+from app.services.kline_store import KlineStore
 
 MODELS = [
     {
@@ -49,7 +49,7 @@ SAMPLE_COUNTS = [1, 10, 20, 50, 100]
 
 
 def get_history(lookback: int) -> list[dict]:
-    store = KlineSQLiteStore()
+    store = KlineStore()
     items = store.get_kline(SYMBOL, days=lookback + 10)
     if len(items) < lookback + HORIZON:
         print(f"[WARN] K线数据不足: 需要 {lookback + HORIZON} 根，实际 {len(items)} 根")

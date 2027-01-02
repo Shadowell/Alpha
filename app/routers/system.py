@@ -34,8 +34,7 @@ def _task_states(app_state) -> dict[str, bool | None]:
 @router.get("/health")
 async def health(request: Request, container: ServiceContainer = Depends(get_container)):
     payload, http_status = collect_health(
-        db_paths=container.db_paths,
-        kline_db_path=container.kline_db_path,
+        dsn=container.database_url,
         kronos_status=container.kronos_service.status(),
         job_stats=container.job_manager.stats,
         task_states=_task_states(request.app.state),

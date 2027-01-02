@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sqlite3
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +38,8 @@ from app.services.market_session import resolve_market_session
 from app.services.notice_service import NoticeService
 from app.services.observability import BackgroundTaskRegistry
 from app.services.paper_trading import PaperTradingService
+from app.services.pg_migrations import migrate_all
+from app.services.pg_pool import close_all_pools, resolve_database_url
 from app.services.predict_funnel_service import PredictFunnelService
 from app.services.quiet_breakout_scanner import QuietBreakoutScanner
 from app.services.realtime import RealtimeHub
@@ -118,6 +119,7 @@ def _env_flag(name: str, default: bool) -> bool:
 @dataclass
 class ServiceContainer:
     data_dir: Path
+    database_url: str
     provider: AkshareDataProvider
     eastmoney_market_data_client: EastmoneyMarketDataClient
     market_data_client: TushareFirstMarketDataClient
@@ -145,33 +147,6 @@ class ServiceContainer:
     # 另类情绪因子底座（issue #33）；受 ALPHA_ALT_SENTIMENT_ENABLED 门控。
     alt_sentiment_store: AltSentimentStore | None = None
     alt_sentiment_service: AltSentimentService | None = None
-
-    # ── 路径/健康辅助 ──
-
-    @property
-    def funnel_db_path(self) -> Path:
-        return self.data_dir / "funnel_state.db"
-
-    @property
-    def kline_db_path(self) -> Path:
-        return self.data_dir / "market_kline.db"
-
-    @property
-    def jobs_db_path(self) -> Path:
-        return self.data_dir / "jobs.db"
-
-    @property
-    def alt_sentiment_db_path(self) -> Path:
-        return self.data_dir / "alt_sentiment.db"
-
-    @property
-    def db_paths(self) -> list[Path]:
-        return [
-            self.funnel_db_path,
-            self.kline_db_path,
-            self.jobs_db_path,
-            self.alt_sentiment_db_path,
-        ]
 
     # ── 数据广播 ──
 
@@ -233,8 +208,8 @@ class ServiceContainer:
         self.background_tasks.spawn(_probe(), name="limit-board-capability-probe")
 
     async def shutdown(self, app_state: Any) -> None:
-        # 顺序：先取消并等待循环/散任务 → 停 JobManager → WAL checkpoint，
-        # 防止 checkpoint 与活跃写入竞态导致 macOS UEs。
+        # 顺序：先取消并等待循环/散任务 → 停 JobManager → 关闭 PostgreSQL 连接池，
+        # 确保停服前所有后台写入有序归还并释放连接。
         for key in LOOP_TASK_KEYS:
             task = getattr(app_state, key, None)
             if task is None:
@@ -244,7 +219,7 @@ class ServiceContainer:
                 await task
         await self.background_tasks.shutdown()
         await self.job_manager.shutdown()
-        await asyncio.to_thread(checkpoint_all_sqlite, [str(p) for p in self.db_paths])
+        await asyncio.to_thread(close_all_pools)
 
     # ── 后台循环 ──
 
@@ -371,19 +346,6 @@ def _build_name_lookup(provider: AkshareDataProvider, kline_store: KlineSQLiteSt
     return _lookup
 
 
-def checkpoint_all_sqlite(paths: list[str]) -> None:
-    """对所有 SQLite 库执行 WAL checkpoint（shutdown 时在后台线程调用）。"""
-    for path in paths:
-        if not Path(path).exists():
-            continue
-        try:
-            conn = sqlite3.connect(path, timeout=5)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.close()
-        except Exception as exc:  # noqa: BLE001 — 单个库 checkpoint 失败不阻断关闭
-            log.warning("checkpoint %s failed (non-fatal): %s", path, exc)
-
-
 def _build_concept_tagger(provider: AkshareDataProvider):
     """#53：策略扫描快照的概念标签提供器 — 复用系统候选同一来源（concept_engine + provider 缓存），
     不新造第三套概念口径。"""
@@ -409,10 +371,15 @@ def _build_concept_tagger(provider: AkshareDataProvider):
     return _tag
 
 
-def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
+def build_container(
+    data_dir: str | Path | None = None,
+    database_url: str | None = None,
+) -> ServiceContainer:
     directory = resolve_data_dir(data_dir)
+    dsn = resolve_database_url(database_url)
+    migrate_all(dsn)
 
-    kline_store = KlineSQLiteStore(str(directory / "market_kline.db"))
+    kline_store = KlineSQLiteStore(dsn=dsn)
     provider = AkshareDataProvider(kline_store=kline_store)
     eastmoney = EastmoneyMarketDataClient(store=kline_store)
     market_data_client = TushareFirstMarketDataClient(fallback=eastmoney)
@@ -428,8 +395,9 @@ def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
     funnel_service = FunnelService(
         provider=provider,
         kline_cache_service=kline_cache_service,
-        persist_db_path=str(directory / "funnel_state.db"),
+        persist_db_path=None,
         legacy_json_path=str(directory / "funnel_state.json"),
+        dsn=dsn,
     )
     notice_service = NoticeService(
         state_store=funnel_service.state_store,
@@ -438,7 +406,7 @@ def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
     )
     hub = RealtimeHub()
     kronos_service = KronosPredictService(kline_store=kline_store, provider=provider)
-    paper_trading = PaperTradingService(directory / "funnel_state.db")
+    paper_trading = PaperTradingService(dsn=dsn)
     predict_funnel_service = PredictFunnelService(
         provider=provider,
         kronos_service=kronos_service,
@@ -473,7 +441,7 @@ def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
     )
     backtest_lab = BacktestLab(kline_store=kline_store, name_lookup=name_lookup)
 
-    hermes_memory = HermesMemory(str(directory / "funnel_state.db"))
+    hermes_memory = HermesMemory(dsn=dsn)
     hermes_runtime = HermesRuntime(
         memory=hermes_memory,
         funnel_service=funnel_service,
@@ -482,20 +450,21 @@ def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
         kronos_service=kronos_service,
     )
 
-    job_store = JobStore(directory / "jobs.db")
+    job_store = JobStore(dsn=dsn)
     job_manager = JobManager(job_store)
 
-    # 显式初始化行情库 schema，保证空库场景下 health 可读。
+    # 确认行情同步状态表可读，保证空库场景下 health 可读。
     try:
         kline_store.get_sync_state()
     except Exception as exc:  # noqa: BLE001 — 空库初始化失败留给具体请求报错
         log.warning("kline schema init failed: %s", exc)
 
-    alt_sentiment_store = AltSentimentStore(db_path=str(directory / "alt_sentiment.db"))
+    alt_sentiment_store = AltSentimentStore(dsn=dsn)
     alt_sentiment_service = AltSentimentService(store=alt_sentiment_store)
 
     return ServiceContainer(
         data_dir=directory,
+        database_url=dsn,
         provider=provider,
         eastmoney_market_data_client=eastmoney,
         market_data_client=market_data_client,

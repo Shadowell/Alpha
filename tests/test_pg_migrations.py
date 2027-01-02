@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -678,3 +679,35 @@ def test_pg_reader_query_frame_table_exists_and_available_columns(
     assert df_empty.empty
     assert len(df_dsn) == 1
     assert float(df_dsn.iloc[0]["close"]) == pytest.approx(1518.75)
+
+
+# ─── Architecture Guard ───
+
+
+def test_app_and_strategy_have_zero_sqlite3_imports() -> None:
+    """架构守卫：扫描 app/ 与 strategy/ 全部源码，严禁回退引入 sqlite3。"""
+    repo_root = Path(__file__).resolve().parents[1]
+    assert not (repo_root / "app" / "services" / "sqlite_migrations.py").exists()
+
+    offenders: list[str] = []
+    for base in (repo_root / "app", repo_root / "strategy"):
+        for py_file in sorted(base.rglob("*.py")):
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    if any(
+                        alias.name == "sqlite3" or alias.name.startswith("sqlite3.")
+                        for alias in node.names
+                    ):
+                        offenders.append(
+                            f"{py_file.relative_to(repo_root)}:{node.lineno}"
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "sqlite3" or mod.startswith("sqlite3."):
+                        offenders.append(
+                            f"{py_file.relative_to(repo_root)}:{node.lineno}"
+                        )
+
+    assert offenders == [], f"Unexpected sqlite3 imports found: {offenders}"

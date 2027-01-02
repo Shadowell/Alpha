@@ -14,8 +14,9 @@ WORKDIR /app
 
 # gosu lets the root entrypoint repair volume ownership and then drop
 # privileges to the non-root runtime user (uid/gid 10001).
+# postgresql-client provides pg_dump/pg_restore/psql for daily backups and ops.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gosu \
+    && apt-get install -y --no-install-recommends gosu postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root runtime user. The application process is always launched as this
@@ -36,6 +37,7 @@ RUN pip install -r requirements-base.txt -r requirements-kronos.txt -r requireme
 
 COPY app/ ./app/
 COPY strategy/ ./strategy/
+COPY scripts/ ./scripts/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Writable directories for the non-root user. /app/data and /app/logs are

@@ -47,6 +47,7 @@ from app.services.access_guard import write_access_decision
 from app.services.hermes_runtime import hermes_scheduler_loop, monitor_loop
 from app.services.deployment_guard import enforce_deployment_security
 from app.services.observability import METRICS
+from app.services.pg_pool import redact_dsn
 
 log = logging.getLogger("api")
 
@@ -58,6 +59,7 @@ STATIC_DIR = BASE_DIR / "static"
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     configure_logging()
     enforce_deployment_security()
+    created_container = getattr(app.state, "container", None) is None
     container = getattr(app.state, "container", None) or build_container()
     app.state.container = container
     await container.startup()
@@ -66,7 +68,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     app.state.ticker_task = asyncio.create_task(container.ticker_loop(), name="ticker")
     app.state.kline_cache_task = asyncio.create_task(
-        kline.kline_cache_loop(container.kline_cache_service), name="kline-cache"
+        kline.kline_cache_loop(
+            container.kline_cache_service,
+            dsn=container.database_url,
+            backup_dir=container.data_dir / "backups",
+        ),
+        name="kline-cache",
     )
     app.state.minute_sync_task = asyncio.create_task(
         kline.minute_sync_loop(container.kline_cache_service, container.funnel_service),
@@ -84,11 +91,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.hot_stock_ai_task = asyncio.create_task(
         container.hot_stock_ai_scheduler_loop(), name="hot-stock-ai-scheduler"
     )
-    log.info("Alpha started (data_dir=%s)", container.data_dir)
+    log.info(
+        "Alpha started (data_dir=%s, database=%s)",
+        container.data_dir,
+        redact_dsn(container.database_url),
+    )
     try:
         yield
     finally:
         await container.shutdown(app.state)
+        if created_container:
+            app.state.container = None
         log.info("Alpha stopped")
 
 

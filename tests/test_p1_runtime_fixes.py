@@ -1,9 +1,8 @@
-"""P1 运行时、调度、SQLite 备份、request_id 透传与时区口径回归测试。"""
+"""P1 运行时、调度、PostgreSQL 热备、request_id 透传与时区口径回归测试。"""
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +28,8 @@ from app.services.job_store import JobStore
 from app.services.jobs import JobManager
 from app.services.kline_cache_service import KlineCacheService
 from app.services.kline_store import KlineSQLiteStore
+from app.services.pg_migrations import migrate_all
+from app.services.pg_pool import get_pool, pg_connection
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -64,21 +65,20 @@ class _FakeProvider:
 
 
 def test_monitor_loop_handles_naive_created_at_without_retriggering(
-    monkeypatch, tmp_path
+    monkeypatch, pg_dsn: str
 ):
     """历史 naive created_at 距今未满 interval 时，不应因 TypeError 被吞而狂刷 LLM。"""
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+    memory = HermesMemory(dsn=pg_dsn)
     memory.save_monitor_config(interval_minutes=10, enabled=True)
-    # 写入历史 naive 时间戳（空格分隔，模拟 SQLite datetime('now','localtime') 格式，距当前 10:05 仅 3 分钟）
-    conn = sqlite3.connect(str(tmp_path / "funnel_state.db"))
-    try:
+    # 写入历史 naive 时间戳（空格分隔，模拟早期迁移入库的历史格式，距当前 10:05 仅 3 分钟）
+    with pg_connection(pg_dsn) as conn:
         conn.execute(
-            "INSERT INTO agent_monitor_messages (content, trigger, created_at) VALUES (?, ?, ?)",
+            """
+            INSERT INTO agent_monitor_messages (content, trigger, created_at)
+            VALUES (%s, %s, %s)
+            """,
             ("legacy msg", "scheduled", "2026-10-22 10:02:00"),
         )
-        conn.commit()
-    finally:
-        conn.close()
 
     tick_calls: list[str] = []
 
@@ -101,9 +101,9 @@ def test_monitor_loop_handles_naive_created_at_without_retriggering(
     assert tick_calls == []
 
 
-def test_monitor_loop_skips_weekend_and_holiday(monkeypatch, tmp_path):
+def test_monitor_loop_skips_weekend_and_holiday(monkeypatch, pg_dsn: str):
     """周末与法定节假日盘中时间均不得触发 monitor_loop。"""
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+    memory = HermesMemory(dsn=pg_dsn)
     memory.save_monitor_config(interval_minutes=10, enabled=True)
     tick_calls: list[str] = []
 
@@ -135,9 +135,9 @@ def test_monitor_loop_skips_weekend_and_holiday(monkeypatch, tmp_path):
     assert tick_calls == []
 
 
-def test_hermes_scheduler_loop_skips_non_trading_day(monkeypatch, tmp_path):
+def test_hermes_scheduler_loop_skips_non_trading_day(monkeypatch, pg_dsn: str):
     """非交易日 15:35 与 21:05 均应跳过 daily_review 与 notice_review。"""
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+    memory = HermesMemory(dsn=pg_dsn)
     dispatched: list[str] = []
 
     class _DummyRuntime:
@@ -174,9 +174,9 @@ def test_is_trading_day_cn_fallback_on_provider_error():
 # ── 2. HermesRuntime 并发 _running 计数、动态 URL 与 CLI 超时回收 ──
 
 
-def test_hermes_runtime_concurrent_running_counter(tmp_path):
+def test_hermes_runtime_concurrent_running_counter(pg_dsn: str):
     """两个并发任务中先结束一个时，_running 必须保持 True 直到全部完成。"""
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+    memory = HermesMemory(dsn=pg_dsn)
     runtime = HermesRuntime(
         memory=memory,
         funnel_service=SimpleNamespace(),
@@ -228,8 +228,8 @@ def test_hermes_runtime_concurrent_running_counter(tmp_path):
     asyncio.run(_scenario())
 
 
-def test_hermes_agent_base_reads_env_dynamically(monkeypatch, tmp_path):
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+def test_hermes_agent_base_reads_env_dynamically(monkeypatch, pg_dsn: str):
+    memory = HermesMemory(dsn=pg_dsn)
     runtime = HermesRuntime(memory, None, None, None)
 
     monkeypatch.delenv("HERMES_AGENT_URL", raising=False)
@@ -239,8 +239,8 @@ def test_hermes_agent_base_reads_env_dynamically(monkeypatch, tmp_path):
     assert runtime._HERMES_AGENT_BASE == "http://10.0.0.9:9999/v1"
 
 
-def test_call_hermes_cli_waits_after_kill_on_timeout(monkeypatch, tmp_path):
-    memory = HermesMemory(tmp_path / "funnel_state.db")
+def test_call_hermes_cli_waits_after_kill_on_timeout(monkeypatch, pg_dsn: str):
+    memory = HermesMemory(dsn=pg_dsn)
     runtime = HermesRuntime(memory, None, None, None)
 
     events: list[str] = []
@@ -271,8 +271,8 @@ def test_call_hermes_cli_waits_after_kill_on_timeout(monkeypatch, tmp_path):
 # ── 3. kline_cache_service.is_trading_session_now ──
 
 
-def test_kline_is_trading_session_now_respects_holiday_and_fallback(tmp_path):
-    store = KlineSQLiteStore(str(tmp_path / "market_kline.db"))
+def test_kline_is_trading_session_now_respects_holiday_and_fallback(pg_dsn: str):
+    store = KlineSQLiteStore(dsn=pg_dsn)
     holiday_provider = _FakeProvider(["2026-09-30", "2026-10-08"])
     svc = KlineCacheService(provider=holiday_provider, store=store)  # type: ignore[arg-type]
 
@@ -319,7 +319,9 @@ def test_minute_sync_loop_uses_async_trading_session_and_no_print(monkeypatch):
     assert "print(" not in src
 
 
-def test_predict_funnel_scheduler_loop_skips_non_trading_day(monkeypatch, tmp_path):
+def test_predict_funnel_scheduler_loop_skips_non_trading_day(
+    monkeypatch, tmp_path: Path, pg_dsn: str
+):
     """predict_funnel_scheduler_loop 在法定节假日与周末 16:20 不应触发预测扫描。"""
     import app.container as container_mod
 
@@ -336,7 +338,7 @@ def test_predict_funnel_scheduler_loop_skips_non_trading_day(monkeypatch, tmp_pa
             run_calls.append(trigger)
             return {"ok": True}
 
-    container = build_container(tmp_path)
+    container = build_container(tmp_path, database_url=pg_dsn)
     container.provider = _FakeProvider(["2026-09-30", "2026-10-08"])  # type: ignore[assignment]
     container.predict_funnel_service = _FakePredictService()  # type: ignore[assignment]
 
@@ -350,54 +352,67 @@ def test_predict_funnel_scheduler_loop_skips_non_trading_day(monkeypatch, tmp_pa
     assert run_calls == []
 
 
-# ── 4. SQLite 4 库热备与容器路径全覆盖 ──
+# ── 4. PostgreSQL pg_dump 热备与容器全栈 PG 注入 ──
 
 
-def test_backup_all_sqlite_covers_four_databases(tmp_path):
-    db_names = ("funnel_state.db", "market_kline.db", "jobs.db", "alt_sentiment.db")
-    db_paths: list[Path] = []
-    for name in db_names:
-        p = tmp_path / name
-        conn = sqlite3.connect(str(p))
-        try:
-            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
-            conn.execute("INSERT INTO t VALUES (1, ?)", (name,))
-            conn.commit()
-        finally:
-            conn.close()
-        db_paths.append(p)
+def test_backup_postgres_creates_dump_and_compat_wrapper(
+    tmp_path: Path, pg_dsn: str
+):
+    migrate_all(pg_dsn)
+    with pg_connection(pg_dsn) as conn:
+        conn.execute(
+            """
+            INSERT INTO kv_store (key, value_json, updated_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            ("backup_probe", '{"ok": true}', "2026-10-22T20:00:00+08:00"),
+        )
 
-    backed_up = kline._backup_all_sqlite(db_paths)
-
-    assert len(backed_up) == 4
     backup_dir = tmp_path / "backups"
-    assert backup_dir.is_dir()
-    stems = {Path(item).name.split("-")[0] for item in backed_up}
-    assert stems == {"funnel_state", "market_kline", "jobs", "alt_sentiment"}
-    for dst in backed_up:
-        assert Path(dst).parent == backup_dir
-        assert Path(dst).stat().st_size > 0
+    backed_up = kline._backup_postgres(dsn=pg_dsn, backup_dir=backup_dir, keep=3)
+    assert len(backed_up) == 1
+    dump_file = Path(backed_up[0])
+    assert dump_file.parent == backup_dir.resolve()
+    assert dump_file.suffix == ".dump"
+    assert dump_file.stat().st_size > 0
+
+    compat_backed_up = kline._backup_all_sqlite(
+        [tmp_path / "market_kline.db"], dsn=pg_dsn
+    )
+    assert len(compat_backed_up) == 1
+    assert Path(compat_backed_up[0]).stat().st_size > 0
 
 
-def test_container_db_paths_include_alt_sentiment(tmp_path):
-    container = build_container(tmp_path)
-    assert container.alt_sentiment_db_path == tmp_path.resolve() / "alt_sentiment.db"
-    assert [p.name for p in container.db_paths] == [
-        "funnel_state.db",
-        "market_kline.db",
-        "jobs.db",
-        "alt_sentiment.db",
-    ]
+def test_container_wires_postgresql_dsn_and_closes_pools_on_shutdown(
+    tmp_path: Path, pg_dsn: str
+):
+    container = build_container(tmp_path, database_url=pg_dsn)
+    assert container.database_url == pg_dsn
+    assert container.kline_store.dsn == pg_dsn
+    assert container.funnel_service.state_store.dsn == pg_dsn
+    assert container.paper_trading.dsn == pg_dsn
+    assert container.hermes_memory.dsn == pg_dsn
+    assert container.job_store.dsn == pg_dsn
+    assert container.alt_sentiment_store is not None
+    assert container.alt_sentiment_store.dsn == pg_dsn
     assert container.tradingagents_adapter.runtime_root == (
         tmp_path.resolve() / "tradingagents_runtime"
     )
+
+    pool = get_pool(pg_dsn)
+    assert not pool.closed
+    asyncio.run(container.shutdown(SimpleNamespace()))
+    assert pool.closed
 
 
 # ── 5. agent 路由透传 request_id ──
 
 
-def test_agent_run_propagates_request_id(tmp_path):
-    store = JobStore(tmp_path / "jobs.db")
+def test_agent_run_propagates_request_id(pg_dsn: str):
+    store = JobStore(dsn=pg_dsn)
     manager = JobManager(store)
 
     class _OkRuntime:

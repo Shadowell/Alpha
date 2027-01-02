@@ -75,14 +75,14 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 │  │             │    │  NoticeService        公告抓取+双引擎打分     │  │
 │  └─────────────┘    │  FunnelService        三池漏斗状态管理       │  │
 │                     │  PaperTradingService   模拟交易引擎           │  │
-│  ┌─────────────┐    │                                             │  │
-│  │  存储层      │    │  KronosPredictService  K线预测推理           │  │
-│  │             │    │  HotStockAIService     热门股智能分析        │  │
+│  ┌─────────────┐    │  KronosPredictService  K线预测推理           │  │
+│  │  存储层      │    │  HotStockAIService     热门股智能分析        │  │
 │  │             │    │  HermesRuntime         Agent调度+LLM推理     │  │
-│  │  SQLite ×4  │◀──▶│  HermesMemory          任务/监控记忆持久化  │  │
-│  │  市场K线    │    │  JobStore/Manager      长任务队列与进度       │  │
-│  │  漏斗状态   │    │  LimitBoard/AltSent    打板数据与另类情绪     │  │
-│  │  任务/另类  │    │                                             │  │
+│  │  PostgreSQL │◀──▶│  HermesMemory          任务/监控记忆持久化  │  │
+│  │  16 (4Schema│    │  JobStore/Manager      长任务队列与进度       │  │
+│  │  market /   │    │  LimitBoard/AltSent    打板数据与另类情绪     │  │
+│  │  funnel /   │    │                                             │  │
+│  │  jobs / alt)│    │                                             │  │
 │  └─────────────┘    └───────────────┬─────────────────────────────┘  │
 │                                     │                                │
 │  ┌─────────────┐    ┌───────────────▼─────────────────────────────┐  │
@@ -114,7 +114,7 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 |------|------|------|
 | **启动回填** | 一次性 | 补齐缺失的股票名称并刷新本地 symbol name cache |
 | **Ticker Loop** | 60s | 调用 `FunnelService.tick()` 刷新漏斗评分，变更时 WebSocket 广播快照 |
-| **K线同步 Loop** | 每日 15:20 / 20:00 | 自动检测是否需要同步，仅补最新交易日缺口；每日 20 点后对 4 个核心 SQLite 库执行热备 |
+| **K线同步 Loop** | 每日 15:20 / 20:00 | 自动检测是否需要同步，仅补最新交易日缺口；每日 20 点后执行 `pg_dump -Fc` 热备（保留最近 7 份） |
 | **分钟线 Loop** | 60s | 基于交易日历（识别法定节假日）仅在开盘时段为买入池标的同步 1 分钟 K 线，非交易时段空转 |
 | **Hermes 调度 Loop** | 300s | 仅交易日执行：15:30 盘后复盘 · 21:00 公告复盘 |
 | **智能监控 Loop** | 30s | 仅交易日盘中按配置间隔（5~30min）执行 LLM 监控 tick，结果 WebSocket 推送 |
@@ -150,20 +150,20 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 - **自动同步**：每日 15:20 自动补最新交易日缺口；配置 Token 时以 Tushare 提供股票主数据、交易日历和日线，未配置或调用失败时显式降级东财 / 新浪；实时行情固定走东财，历史全量补缺仅由手动按钮触发
 - **数据增强**：日线封账后按交易日增量同步估值/换手/量比/市值、涨跌停价、复权因子、个股资金流、北向资金和 4 个基准指数；盘中每分钟同步买入池分钟线（仅买入池，不做全市场实时）
 - **增强覆盖面板**：数据中心展示每类增强数据的最新日期、行数与同步状态，失败数据集独立标记，不影响主 K 线封账
-- **来源可追溯**：K 线与同步明细持久化 `source` / `fallback_reason`，可区分 `tushare`、`eastmoney`、`sina`、`sqlite` 与具体降级原因
+- **来源可追溯**：K 线与同步明细持久化 `source` / `fallback_reason`，可区分 `tushare`、`eastmoney`、`sina`、`postgres` 与具体降级原因
 
 ### 数据源与格式
 
 | 场景 | 主源 | 降级源 | Alpha 内部格式 |
 |------|------|--------|----------------|
 | 股票主数据 | Tushare `stock_basic` | 东方财富全市场 spot | `symbol -> name`，股票代码统一为 6 位字符串 |
-| 交易日历 | Tushare `trade_cal` | Sina，最后使用新鲜 SQLite 日期 | `YYYY-MM-DD` |
-| 历史/日线 | Tushare `daily` / `pro_bar` | 东方财富 K 线 | SQLite：`symbol, trade_date, open, high, low, close, volume, amount, source, fallback_reason` |
-| 日频增强 | Tushare `daily_basic` / `stk_limit` / `adj_factor` | — | SQLite `kline_daily_extras`：估值、换手、量比、市值、涨跌停价、复权因子 |
-| 个股资金流 | Tushare `moneyflow` | — | SQLite `moneyflow_daily`：小/中/大/超大单买卖额与净流入 |
-| 北向资金 | Tushare `moneyflow_hsgt` | — | SQLite `market_capital_flow`：沪股通、深股通、北向/南向合计 |
-| 基准指数 | Tushare `index_daily` | — | SQLite `index_daily`：上证/深证/创业板/沪深300 |
-| 分钟线 | Tushare `rt_min` | Tushare `realtime_quote` 单点兜底 | SQLite `kline_minute`：仅买入池，1 分钟 bar |
+| 交易日历 | Tushare `trade_cal` | Sina，最后使用 PostgreSQL 本地新鲜日期 | `YYYY-MM-DD` |
+| 历史/日线 | Tushare `daily` / `pro_bar` | 东方财富 K 线 | PostgreSQL `market.kline_daily`：`symbol, trade_date, open, high, low, close, volume, amount, source, fallback_reason` |
+| 日频增强 | Tushare `daily_basic` / `stk_limit` / `adj_factor` | — | PostgreSQL `market.kline_daily_extras`：估值、换手、量比、市值、涨跌停价、复权因子 |
+| 个股资金流 | Tushare `moneyflow` | — | PostgreSQL `market.moneyflow_daily`：小/中/大/超大单买卖额与净流入 |
+| 北向资金 | Tushare `moneyflow_hsgt` | — | PostgreSQL `market.market_capital_flow`：沪股通、深股通、北向/南向合计 |
+| 基准指数 | Tushare `index_daily` | — | PostgreSQL `market.index_daily`：上证/深证/创业板/沪深300 |
+| 分钟线 | Tushare `rt_min` | Tushare `realtime_quote` 单点兜底 | PostgreSQL `market.kline_minute`：仅买入池，1 分钟 bar |
 | 实时行情 | 东方财富 spot | 业务层既有降级路径 | Pandas DataFrame 中文列名；FastAPI 对外返回 JSON |
 
 Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.amount` 以“千元”为单位，写入 Alpha 前乘以 1000，统一为人民币“元”。`daily_basic.total_mv/circ_mv` 与资金流字段以“万元”为单位，写入前乘以 10000。`rt_min` 直接返回股数与人民币。策略产物仍按各模块使用 CSV / JSON，Kronos 输入使用英文 OHLCVA DataFrame。
@@ -184,7 +184,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
     - `builtin_adjustment_box` 调整期横盘：价格区间 + 主板 + 箱体（更宽松）+ 回撤 ≥ 15% + MA60 上方
     - `builtin_breakout_volume` 放量突破新高：价格区间 + 主板 + 均线多头 + 放量 + 突破 60 日新高
   - **规则采用 AND 组合**：所有启用规则全部命中才入选；合成分数 = 匹配率 + 量能/振幅等连续指标加权
-  - **一键扫描全 A 股**：约 30 秒扫完 5000 只，结果快照按策略持久化到 `funnel_state.db`；重启后仍可读取，并返回 `stale` / `latest_data_date` 以标识数据已落后最新 K 线日期
+  - **一键扫描全 A 股**：约 30 秒扫完 5000 只，结果快照按策略持久化到 PostgreSQL `funnel.kv_store`；重启后仍可读取，并返回 `stale` / `latest_data_date` 以标识数据已落后最新 K 线日期
   - **一键 180 天回测**：复用 `BacktestLab.run_custom_strategy`，返回信号数 / 胜率 / 累计收益 / 最大回撤
   - **点击命中卡片**：直接弹出 Kronos 预测 modal（无跳转 / 无刷新 / 无 `window.open`）
   - **布局重排**：策略中心放在策略页上半区；扫描命中结果并入第一个“复合候选池”，下半区继续展示三池
@@ -246,7 +246,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 - **账户总览**：总资产（初始 100 万）、持仓市值、浮动盈亏、已实现盈亏、总费用、最大回撤
 - **统计指标**：持仓数、交易数、胜率、胜/负比
 - **持仓卡片**：成本/现价/数量/市值/盈亏，一键模拟卖出
-- **费用模型**：佣金（默认万 2.5，最低 5 元）+ 印花税 + 滑点，均可自定义并持久化到 `funnel_state.db` 的 `kv_store`（重启不丢失）
+- **费用模型**：佣金（默认万 2.5，最低 5 元）+ 印花税 + 滑点，均可自定义并持久化到 PostgreSQL `funnel.kv_store`（重启不丢失）
 - **交易时段校验**：下单与盘中刷新联动交易日历（`resolve_market_session`），准确识别周末与法定节假日
 - **实时价格**：下单 / 持仓刷新均走东财 spot（失败自动降级新浪 spot），响应字段附带 `price_source`（`em_live` / `db_fallback` / `stale_cache`）
 - **读取降级**：持仓 / 汇总接口优先返回本地模拟盘记录，实时行情超时只影响价格刷新，不阻塞历史持仓和成交记录展示
@@ -318,9 +318,9 @@ Alpha MCP Server（`mcp_server.py`）通过 stdio 协议暴露 16 个工具，�
 
 | 层级 | 存储 | 内容 |
 |------|------|------|
-| **任务记忆** | SQLite `agent_tasks` | 任务生命周期：输入、输出、观测数据、工具调用记录 |
-| **监控配置** | SQLite `agent_monitor_config` | 监控提示词、间隔、启停状态 |
-| **监控消息** | SQLite `agent_monitor_messages` | 盘中主线消息流与推送记录 |
+| **任务记忆** | PostgreSQL `funnel.agent_tasks` | 任务生命周期：输入、输出、观测数据、工具调用记录 |
+| **监控配置** | PostgreSQL `funnel.agent_monitor_config` | 监控提示词、间隔、启停状态 |
+| **监控消息** | PostgreSQL `funnel.agent_monitor_messages` | 盘中主线消息流与推送记录 |
 
 ### 自进化闭环
 
@@ -457,7 +457,7 @@ python -m tests.benchmark_kronos  # 复现测试
 
 当前版本已在仓库内落地完整研发链路：
 
-- **数据与标签工程**：基于本地 `market_kline.db` 扫描首板样本，产出 `连板延续`、`3 日强势`、`断板风险` 三类标签
+- **数据与标签工程**：基于 PostgreSQL `market` Schema（`kline_daily` / 打板表）扫描首板样本，产出 `连板延续`、`3 日强势`、`断板风险` 三类标签
 - **特征工程**：生成 70+ 个结构化特征，覆盖价格行为、量能、K 线质量、市场情绪和交互项
 - **baseline 训练**：默认优先使用 `LightGBM`，自动回退到 `RandomForest`，输出统一 `first_limit_score`
 - **时序模型升级**：提供 `GRU` 序列训练入口，用于验证多日序列是否带来增量
@@ -496,7 +496,7 @@ K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在�
 | **策略建模** | FirstLimit Alpha · LightGBM · scikit-learn · GRU |
 | **智能体** | Hermes Agent（CLI `hermes chat -q` / HTTP API）· MCP 协议 · OpenAI 兼容 LLM |
 | **数据源** | Tushare Pro（股票主数据 / 交易日历 / 日线 / 估值 / 涨跌停 / 复权 / 资金流 / 北向 / 指数 / 分钟线）· 东财 async HTTP（实时行情与降级 K 线）· 新浪（交易日历降级）· AkShare / 同花顺（公告、概念等业务路径） |
-| **存储** | SQLite × 4：`market_kline.db`（K 线、增强数据与打板/情绪表）+ `funnel_state.db`（漏斗/公告/持仓/费用配置/Agent 记忆，v3 迁移）+ `jobs.db`（长任务状态）+ `alt_sentiment.db`（另类情绪因子），均纳入启动迁移、停服 WAL checkpoint 与每日 20 点热备 |
+| **存储** | PostgreSQL 16（`psycopg3` + `psycopg-pool`），4 个业务 Schema 共 32 张表：`market`（19 表：K 线、增强数据与打板/情绪表）+ `funnel`（10 表：漏斗/公告/持仓/费用配置/Agent 记忆）+ `jobs`（1 表：长任务状态）+ `alt`（2 表：另类情绪因子）；支持启动版本化迁移（`schema_migrations`）、连接池平滑关闭与每日 20 点 `pg_dump -Fc` 热备 |
 | **前端** | 原生 HTML/CSS/JS（无构建 classic modules）· ECharts 5 · CSP · Glassmorphism 暗色主题 · WebSocket 实时推送 |
 | **通知** | 飞书 Webhook **交互式卡片**（K 线同步 / 预测选股 / 周报） |
 
@@ -506,7 +506,7 @@ K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在�
 Alpha/
 ├── app/
 │   ├── main.py                        # FastAPI 装配、中间件与 lifespan（领域路由已拆分）
-│   ├── container.py                   # 服务容器、后台循环、健康数据与 WAL checkpoint
+│   ├── container.py                   # 服务容器、PostgreSQL 迁移装配、后台循环与连接池回收
 │   ├── dependencies.py                # FastAPI 依赖注入入口
 │   ├── logging_config.py              # 结构化文本/JSON 日志与 request ID
 │   ├── config.py                      # StrategyConfig 盘中评分/迁池参数（19 项）
@@ -522,7 +522,7 @@ Alpha/
 │   │   ├── system.py                  # /api/health、/api/metrics（含 external_io）
 │   │   ├── jobs.py                    # 通用任务提交/列表/状态查询
 │   │   ├── realtime_ws.py             # /ws/realtime WebSocket
-│   │   ├── kline.py                   # K 线缓存、增强数据、同步、分钟线循环与 4 库热备
+│   │   ├── kline.py                   # K 线缓存、增强数据、同步、分钟线循环与每日 pg_dump 热备
 │   │   ├── limit_board.py             # 涨跌停/连板天梯/龙虎榜/游资席位与 Tushare 能力探测
 │   │   ├── daban.py                   # 市场情绪周期、打板可成交性回测、微观结构质量、标签与模型验证
 │   │   ├── alt_sentiment.py           # 互动易/全市场关注度另类情绪因子 API
@@ -533,12 +533,12 @@ Alpha/
 │       ├── sentiment_factors.py       # 市场情绪周期与连板梯队因子计算
 │       ├── market_regime.py           # 六阶段市场情绪 Regime 划分
 │       ├── limit_up_backtest.py       # 打板可成交性与容量约束回测引擎
-│       ├── alt_sentiment/             # 另类情绪因子采集、归一化、存储（alt_sentiment.db）与报告
+│       ├── alt_sentiment/             # 另类情绪因子采集、归一化、存储（PG alt Schema）与报告
 │       ├── market_session.py          # 交易日历与 A 股盘中/休市/节假日会话解析
 │       ├── kronos_predict_service.py  # Kronos 预测（惰性加载·TTL/LRU 缓存·可配置采样·专用推理池）
 │       ├── kronos_model/              # Kronos 模型实现（Tokenizer + Transformer）
 │       ├── hermes_runtime.py          # Agent 调度（双模式·熔断·定时任务·监控tick）
-│       ├── hermes_memory.py           # Agent SQLite 持久化（任务/监控）
+│       ├── hermes_memory.py           # Agent PostgreSQL 持久化（funnel Schema）
 │       ├── funnel_service.py          # 三池漏斗核心（状态管理·tick·迁池）
 │       ├── predict_funnel_service.py  # 预测选股（概念板块×Kronos；东财重试+同花顺降级）
 │       ├── hot_stock_ai_service.py    # 热门股智能分析（Top20·基础评分·TradingAgents讨论·三池拆分·K线新鲜度校验/降级分层）
@@ -554,18 +554,20 @@ Alpha/
 │       ├── notice_service.py          # 公告抓取 + 规则/LLM 双引擎打分
 │       ├── paper_trading.py           # 模拟盘（买入/卖出/持仓/费用计算）
 │       ├── kline_cache_service.py     # K 线并发同步调度 + 日频增强/买入池分钟线
-│       ├── kline_store.py             # K 线 + 增强数据 SQLite 存储
+│       ├── kline_store.py             # K 线 + 增强数据 PostgreSQL 存储（market Schema）
 │       ├── market_data_client.py      # 东财/新浪 async HTTP 客户端（硬超时·有限重试）
 │       ├── tushare_market_data_client.py # Tushare 主源 + 显式东财/新浪降级与格式规范化
 │       ├── data_provider.py           # 多数据源适配（同花顺/新浪/AkShare）
 │       ├── blocking_io.py             # 外部阻塞调用统一超时、熔断、独立线程池与降级计数
-│       ├── job_store.py               # 通用任务 SQLite 持久化（data/jobs.db）
+│       ├── job_store.py               # 通用任务 PostgreSQL 持久化（jobs Schema）
 │       ├── jobs.py                    # 任务提交、去重、进度、超时与重启恢复
-│       ├── observability.py           # 请求/任务/外部降级内存指标
+│       ├── observability.py           # 请求/任务/外部降级内存指标与 PostgreSQL 健康探活
 │       ├── error_response.py          # 5xx 通用消息 + error_id，异常细节仅写日志
 │       ├── deployment_guard.py        # TRUST_EDGE / 端口暴露面 / 写令牌启动校验
-│       ├── sqlite_migrations.py       # SQLite user_version 启动迁移
-│       ├── paths.py                   # 项目绝对数据/日志路径（ALPHA_DATA_DIR 可覆盖）
+│       ├── pg_pool.py                 # PostgreSQL 连接池、4 Schema 路由与探活脱敏底座
+│       ├── pg_migrations.py           # PostgreSQL 4 Schema 32 表版本化迁移引擎
+│       ├── pg_reader.py               # PostgreSQL 只读查询与 DataFrame/元数据封装
+│       ├── paths.py                   # 项目绝对数据/日志/备份路径（ALPHA_DATA_DIR 可覆盖）
 │       ├── realtime.py                # WebSocket 广播（snapshot + monitor_update）
 │       ├── time_utils.py              # 交易日/时段/CST aware 时间工具
 │       └── feishu_notify.py           # 飞书 Webhook（交互式卡片 + CardBuilder 构建器）
@@ -578,7 +580,10 @@ Alpha/
 ├── tests/
 │   ├── e2e/                           # Playwright：UI、前端模块与安全回归
 │   └── benchmark_kronos.py            # Kronos 性能 benchmark
-├── data/                              # SQLite 数据库（运行时生成，Git 忽略）
+├── data/                              # pg_dump 热备与策略产物目录（运行时生成，Git 忽略）
+├── scripts/
+│   ├── migrate_sqlite_to_pg.py        # 历史 SQLite 4 库 → PostgreSQL 16 高速 COPY 迁移与三层校验工具
+│   └── repair_market_cache.py         # PostgreSQL market 行情缓存异常日期巡检与安全修复脚本
 ├── legacy/daban/                      # 旧版打板脚本归档（不参与运行）
 ├── strategy/
 │   ├── first_limit_alpha/
@@ -605,8 +610,8 @@ Alpha/
 ├── pyproject.toml                     # ruff / mypy / pytest / coverage 配置
 ├── logs/                              # 日志文件
 ├── start.sh / stop.sh / restart.sh    # 本地开发服务管理（线上以 CI 部署为准）
-├── Dockerfile                         # 非 root 容器镜像（entrypoint + gosu）
-├── docker-compose.yml                 # 一键部署（env_file + data/logs volume + healthcheck）
+├── Dockerfile                         # 非 root 容器镜像（entrypoint + gosu + postgresql-client）
+├── docker-compose.yml                 # 一键部署（alpha + postgres:16-alpine 内网通信 + healthcheck）
 ├── .dockerignore                      # 镜像构建排除（.git/data/logs/tests 等）
 └── requirements.txt                   # 分档依赖（基础/Kronos/MCP/训练）
 ```
@@ -643,16 +648,30 @@ CI 使用 `requirements-ci.txt` 执行基础单元/API 回归；只有模型代�
 ### Docker 部署（推荐新手）
 
 ```bash
-cp .env.example .env    # 按需填入 Token / LLM 配置（可全部留空先跑起来）
-docker compose up -d    # 构建并后台启动（CPU 版 Torch，无需 GPU）
+cp .env.example .env    # 按需填入 POSTGRES_PASSWORD / Token / LLM 配置（其余可留空）
+docker compose up -d    # 启动 postgres:16-alpine + 构建并启动 alpha（CPU 版 Torch）
 docker compose logs -f  # 查看启动日志
 ```
 
-访问 http://127.0.0.1:18888。默认端口映射仅绑定本机回环地址；Kronos 权重首次预测时自动下载到 `alpha_hf_cache` 卷。
+访问 http://127.0.0.1:18888。默认仅映射 `alpha` 的本机回环端口 `127.0.0.1:18888`；`alpha-postgres` 容器**不映射宿主机 5432 端口**（避免与本机或服务器原生 PostgreSQL 冲突），应用与数据库仅通过 Docker Compose 内网 `postgres:5432` 通信（亦可在 `.env` 中配置 `DATABASE_URL` 指向外部 PostgreSQL 实例）。Kronos 权重首次预测时自动下载到 `alpha_hf_cache` 卷。
 
-**数据卷说明**：数据库存放在 `alpha_data` 命名卷（VM 内 ext4）——macOS 上 SQLite 放 VirtioFS bind mount 会在容器异常退出或宿主机并发访问时页级损坏（实测两次）。宿主机取数据用 `docker compose cp alpha:/app/data/xxx.db .`；**禁止**在容器运行时从宿主机直接读写卷内 DB 文件。从裸金属迁移时用 SQLite backup API 复制（`sqlite3.connect(src).backup(dst)`），不要用 `cp` 直接拷贝挂载中的文件。
+**数据卷与 PostgreSQL 4 Schema 说明**：
+- `alpha_pg_data`：持久化 PostgreSQL 16 主数据，应用启动时由 `app/services/pg_migrations.py` 自动完成 4 个业务 Schema 共 32 张表的版本化迁移（`market` 19 表、`funnel` 10 表、`jobs` 1 表、`alt` 2 表）；
+- `alpha_data`：挂载至 `/app/data`，存放模型产物、每日 `pg_dump -Fc` 热备（`/app/data/backups/alpha-*.dump`）以及历史 SQLite 只读迁移源；
+- `alpha_hf_cache`：持久化 HuggingFace / Kronos 模型权重缓存。
 
-**自动备份**：每天 20 点后自动对 `funnel_state.db`、`market_kline.db`、`jobs.db`、`alt_sentiment.db` 全部 4 个核心数据库做 SQLite backup API 热备到 `<ALPHA_DATA_DIR>/backups/`（默认项目 `data/backups/`），每库保留最近 7 份；路径基于项目根目录与 `ALPHA_DATA_DIR` 解析，不依赖启动 cwd。容器健康检查与部署探针均使用 `/api/health`，同时检查全部 4 个 SQLite 库、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度与任务队列状态。
+**自动热备与健康检查**：每天 20 点后自动通过 `pg_dump -Fc --no-owner --no-acl` 执行 PostgreSQL 热备到 `<ALPHA_DATA_DIR>/backups/`（默认 `data/backups/alpha-YYYYMMDD-HHMMSS.dump`），保留最近 7 份，DSN 密码通过 `PGPASSWORD` 传递避免暴露在进程命令行中。容器健康检查与部署探针均使用 `/api/health`，同时检查 PostgreSQL 连通性（返回脱敏 DSN 与延迟）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度与任务队列状态。
+
+**历史 SQLite 数据迁移（从旧版本升级）**：仓库提供一次性高速迁移工具 `scripts/migrate_sqlite_to_pg.py`（只读打开历史 4 个 `.db` 文件，不改动原件，经 `COPY ... FROM STDIN` 批量导入并重置自增序列，内置 32 表行数、`kline_daily` 按年聚合与核心状态小表逐行三层强校验）：
+
+```bash
+# 容器内从历史 alpha_data 卷迁入 PostgreSQL 并执行三层校验
+docker compose up -d postgres
+docker compose run --rm alpha \
+  python3 scripts/migrate_sqlite_to_pg.py --source-dir /app/data --verify
+```
+
+完整停写窗口迁移与 30 秒零丢失回滚流程见 [deploy/README.md](deploy/README.md)。
 
 ### 零配置体验矩阵
 
@@ -673,6 +692,12 @@ docker compose logs -f  # 查看启动日志
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
+| `POSTGRES_DB` | `alpha` | Docker Compose PostgreSQL 数据库名 |
+| `POSTGRES_USER` | `alpha` | Docker Compose PostgreSQL 用户名 |
+| `POSTGRES_PASSWORD` | `alpha` | Docker Compose PostgreSQL 密码（生产部署请替换为强密码） |
+| `DATABASE_URL` | 裸机 `postgresql://alpha:alpha@127.0.0.1:5432/alpha`；Compose 内网 `postgres:5432` | PostgreSQL 连接串；Docker Compose 留空时自动连接内网 `postgres:5432`，显式配置则覆盖指向外部 PG |
+| `ALPHA_PG_MIN_SIZE` | `1` | 进程内 `psycopg_pool` 连接池最小连接数 |
+| `ALPHA_PG_MAX_SIZE` | `20` | 进程内 `psycopg_pool` 连接池最大连接数 |
 | `PORT` | `18890` | 服务端口，可通过环境变量覆盖 |
 | `HOST` | `127.0.0.1` | 监听地址；如需局域网访问改为 `0.0.0.0` 并阅读下方「安全提示」。Docker 内固定 `0.0.0.0`，暴露面由 compose 端口映射控制 |
 | `RELOAD` | `0` | 热重载（开发模式设为 `1`） |
@@ -682,7 +707,7 @@ docker compose logs -f  # 查看启动日志
 | `ENABLE_TUSHARE` | `false`（示例文件默认） | 是否启用 Tushare（日线主源与增强数据）；不配置时系统通过东财 / 新浪完整运行 |
 | `TUSHARE_TOKEN` | — | Tushare Pro Token；留空时日线走东财，增强数据同步自动跳过 |
 | `ENABLE_LIVE_MARKET_DATA` | `true` | 是否允许实时外部行情请求；CI / 离线环境设为 `false` 时快速使用本地缓存 |
-| `PYTHON_BIN` | 自动探测 arm64 Python | 启动服务使用的 Python 可执行文件，必须是 arm64 Python 3.11+；默认优先 `$HOME/arm-python/python/bin/python3.11`、`/opt/homebrew/bin/python3.11` |
+| `PYTHON_BIN` | 自动探测 Python 3.11+ | 启动服务使用的 Python 可执行文件；默认优先 `$HOME/arm-python/python/bin/python3.11`、`/opt/homebrew/bin/python3.11` |
 | `OPENAI_API_KEY` | — | 启用 LLM 打分 + 智能监控 + Agent 降级模式 |
 | `OPENAI_BASE_URL` | — | 自定义 LLM API 端点 |
 | `HERMES_MODEL` | — | LLM 模型名称 |
@@ -692,7 +717,7 @@ docker compose logs -f  # 查看启动日志
 | `FEISHU_APP_SECRET` | — | 飞书图片上传应用密钥，仅通过环境变量配置，禁止提交到 Git |
 | `ALPHA_CORS_ORIGINS` | 本机 18888/18890 | CORS 允许来源白名单（逗号分隔） |
 | `ALPHA_EDGE_EXPOSURE` | `loopback` | 部署暴露面：`loopback` 仅宿主机回环发布；`public` 表示局域网/公网可达，必须同时配置 `ALPHA_WRITE_TOKEN`，未知值按 public fail-closed |
-| `ALPHA_DATA_DIR` | `<项目根>/data` | SQLite 与备份数据目录；服务器/Docker 可显式绝对化，避免 cwd 漂移 |
+| `ALPHA_DATA_DIR` | `<项目根>/data` | `pg_dump` 热备、模型产物与离线迁移数据目录；服务器/Docker 可显式绝对化，避免 cwd 漂移 |
 | `ALPHA_LOG_DIR` | `<项目根>/logs` | 日志目录 |
 | `ALPHA_LOG_LEVEL` | `INFO` | 结构化日志级别 |
 | `ALPHA_LOG_FORMAT` | `text` | `text` 或 `json`；JSON 包含 request_id、task、symbol、duration_ms |
@@ -712,7 +737,7 @@ docker compose logs -f  # 查看启动日志
 - **容器非 root**：Dockerfile 创建 uid/gid `10001` 的 `alpha` 用户；root entrypoint 仅修复命名卷/日志目录权限，随后通过 gosu 降权运行 uvicorn。默认部署不要添加 compose `user:`，否则会绕过权限修复。
 - **外部输入与 CSP**：公告标题/类型/理由/风险、板块名、个股名及 LLM 输出均按不可信输入转义，外链只允许 http(s)；`javascript:` 等伪协议降级为文本。两个页面均声明 CSP，内联脚本被阻断；MCP 工具对股票代码强制 6 位数字校验。
 - **错误信息脱敏**：5xx 返回通用 `detail` 与可检索 `error_id`，原始异常和堆栈只进入服务端日志，避免内部路径/依赖细节泄露。
-- **超时与降级**：AkShare/Tushare 等外部阻塞调用统一走有界线程池和超时/熔断；上游卡死时 API 会降级本地 SQLite 或返回可识别的 degraded 结果，不再占满默认执行器。
+- **超时与降级**：AkShare/Tushare 等外部阻塞调用统一走有界线程池和超时/熔断；上游卡死时 API 会降级读取本地 PostgreSQL 缓存或返回可识别的 degraded 结果，不再占满默认执行器。
 - 如需将服务暴露到局域网或公网，请务必配置 `ALPHA_WRITE_TOKEN`，并建议前置反向代理加 TLS、访问控制与速率限制。
 
 ### 服务管理
@@ -720,7 +745,7 @@ docker compose logs -f  # 查看启动日志
 ```bash
 ./start.sh      # 启动（后台运行）
 ./stop.sh       # 停止
-./restart.sh    # 重启：先请求应用释放数据库资源并执行 SQLite checkpoint，再停止并启动默认 18890
+./restart.sh    # 重启：先调用 /api/admin/shutdown-prepare 检查状态，再优雅停止并启动默认 18890
 ```
 
 日志文件：默认 `logs/server-18890.log`，随 `PORT` 变化。
@@ -733,20 +758,20 @@ docker compose logs -f  # 查看启动日志
 - **比例封账**：补缺完成度 ≥ 90% 才写入 `last_success_trade_date`（封账）；未达标记为 `partial` 状态且不封账，次日自动补缺可自愈。同日重试有 30 分钟冷却节流。
 - **报告自动重检**：任何封账成功的同步完成后，服务自动重跑 30 天完整性检查；数据中心对"早于最近同步"的过期报告只显示琥珀色提示，不会拿旧数字误报"严重缺失"。
 - **历史深度**：全量同步 `window_days` 上限 1095 自然日（约 3 年）；一键初始化默认 120 天保证快速冷启动，需要更深历史时手动传大窗口即可。
-- 历史解析缺陷或错误补数可能污染 `data/market_kline.db`。维护命令默认只做只读预检；只有显式传入 `--apply` 才会先通过 SQLite backup API 创建并验证完整备份，再用单一事务清理早于 2000 年或无法解析的交易日期及其关联同步状态。
+- 历史解析缺陷或错误补数可能污染 PostgreSQL `market` Schema 中的行情表。维护命令默认只做只读预检；只有显式传入 `--apply` 才会先通过 `pg_dump -Fc` 创建并校验完整备份，再用单一事务清理早于 2000 年或无法解析的交易日期及其关联同步状态。
 
 ```bash
 # 1. 只读预检，不改数据库
 python3 scripts/repair_market_cache.py
 
-# 2. 停服并完成 WAL checkpoint 后执行；备份默认写入 data/backups/
+# 2. 执行修复（自动在 data/backups/ 下生成 pg_dump 备份并在事务内清理）
 python3 scripts/repair_market_cache.py --apply
 
-# 3. 重复 dry-run，确认 total_affected_rows 为 0 且 integrity_check 为 ok
+# 3. 重复 dry-run，确认 total_affected_rows 为 0
 python3 scripts/repair_market_cache.py
 ```
 
-恢复时先停服并保留当前损坏文件，再将输出中的 `backup_path` 复制回 `data/market_kline.db`，执行 `sqlite3 data/market_kline.db 'PRAGMA integrity_check;'`，确认输出 `ok` 后再启动服务。`data/` 已被 Git 忽略，数据库、备份和 Token 均不得提交。
+如需回滚，先停服再使用 `pg_restore --clean --if-exists --no-owner --no-acl -d "$DATABASE_URL" <backup_path>` 恢复热备文件并重启服务。`data/` 已被 Git 忽略，备份和 Token 均不得提交。
 
 ---
 
@@ -778,7 +803,7 @@ python3 scripts/repair_market_cache.py
 | POST | `/api/strategy/custom` | 新建 / 更新自定义策略（body 带 `id`/`name`/`description`/`rules`） |
 | DELETE | `/api/strategy/custom/{id}` | 删除策略（内置策略返回 403） |
 | POST | `/api/strategy/custom/{id}/default` | 将策略设为默认 |
-| GET | `/api/strategy/custom/{id}/scan` | 读取最近一次扫描快照（重启后从 SQLite 恢复，含 `stale` / `latest_data_date`） |
+| GET | `/api/strategy/custom/{id}/scan` | 读取最近一次扫描快照（重启后从 PostgreSQL 恢复，含 `stale` / `latest_data_date`） |
 | POST | `/api/strategy/custom/{id}/scan` | 提交全 A 股扫描任务（默认 202 + `job_id`；`?sync=true` 保留旧同步响应） |
 | POST | `/api/strategy/custom/{id}/backtest` | 提交自定义策略回测任务（默认 202 + `job_id`；`?sync=true` 保留旧同步响应） |
 | GET | `/api/strategy/hot-stock-ai` | 热门股票智能分析快照（Top20 基础评分 + TradingAgents 讨论增强 + 三池结果） |
@@ -897,9 +922,9 @@ python3 scripts/repair_market_cache.py
 |------|------|------|
 | GET | `/api/jobs` | 最近任务列表（`kind`、`limit`） |
 | GET | `/api/jobs/{job_id}` | 任务状态/进度/结果；重启后运行中任务标记 interrupted |
-| GET | `/api/health` | 4 个 SQLite 库（含 `alt_sentiment.db`）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
+| GET | `/api/health` | PostgreSQL 16 连通性与延迟（脱敏 DSN）、7 个后台循环（含 `minute_sync_task` 分钟线同步）、Kronos、K 线新鲜度、任务队列；ok/degraded 返回 200，核心依赖故障返回 503 |
 | GET | `/api/metrics` | 请求、外部超时/降级、任务失败、Kronos 缓存命中计数与 `external_io` 外部调用熔断/线程池统计 |
-| POST | `/api/admin/shutdown-prepare` | 停服前请求应用释放数据库资源并执行 SQLite WAL checkpoint |
+| POST | `/api/admin/shutdown-prepare` | 停服前检查 PostgreSQL 连通性并准备优雅停服 |
 
 ### 实时推送
 
@@ -915,15 +940,18 @@ python3 scripts/repair_market_cache.py
 ### 1. 后端回归（pytest + httpx）
 
 - `tests/test_api_regression.py`：84 个端点/契约用例，覆盖静态页面、行情、策略、Kronos、K 线增强、公告、Agent、模拟盘、任务 API、已移除接口和性能巡检。
-- 其余单元测试：覆盖 SQLite 迁移、部署安全、外部调用超时/熔断、任务生命周期、参数校验、健康检查、前端模块结构、Kronos 缓存与策略规则。
-- 当前集成验证：`1090` 个非 API 单元测试通过，API 回归 `84/84` 通过（合计 `1174` passed）。
+- 其余单元测试：覆盖 PostgreSQL 4 Schema 32 表迁移与「零 SQLite」架构守卫、部署安全、外部调用超时/熔断、任务生命周期、参数校验、健康检查、前端模块结构、Kronos 缓存、策略规则与 SQLite→PG 迁移校验。
+- 当前集成验证：`1106` 个非 API 单元测试通过，API 回归 `84/84` 通过（合计 `1190` passed）。
 
-启动本地 API 后运行：
+启动本地 API（连接 PostgreSQL）后运行：
 
 ```bash
-ENABLE_TUSHARE=false ENABLE_LIVE_MARKET_DATA=false \
+DATABASE_URL=postgresql://alpha:alpha@127.0.0.1:5432/alpha_test \
+  ENABLE_TUSHARE=false ENABLE_LIVE_MARKET_DATA=false \
   python3 -m uvicorn app.main:app --host 127.0.0.1 --port 18890 &
-ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 python3 -m pytest -q
+DATABASE_URL=postgresql://alpha:alpha@127.0.0.1:5432/alpha_test \
+  TEST_DATABASE_URL=postgresql://alpha:alpha@127.0.0.1:5432/alpha_test \
+  ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 python3 -m pytest -q
 ```
 
 ### 2. 前端 E2E（Playwright）
@@ -946,10 +974,10 @@ ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 npx playwright test
 
 ### 3. CI 质量门禁
 
-- `ruff check app strategy tests`：覆盖 `app/`、`strategy/`、`tests/` 全库 lint，并在 `push` / `pull_request`（main）自动触发。
-- `ruff format --check`：迁移、部署、Kronos、SQLite、模拟盘等已规范化模块。
-- `mypy`：models/config 与新增迁移/部署/存储/预测模块的 scoped 类型门禁。
-- `pytest --cov=app --cov-fail-under=45`：覆盖率 XML 作为 artifact 上传。
+- `ruff check app strategy scripts tests`：覆盖 `app/`、`strategy/`、`scripts/`、`tests/` 全库 lint，并在 `push` / `pull_request`（main）自动触发。
+- `ruff format --check`：PostgreSQL 底座、迁移、部署、Kronos、模拟盘等已规范化模块。
+- `mypy`：models/config 与 PostgreSQL 底座、部署、存储、预测模块的 scoped 类型门禁。
+- `pytest --cov=app --cov-fail-under=45`：连接 CI `postgres:16-alpine` 服务容器并按单测独立 Schema 隔离执行，覆盖率 XML 作为 artifact 上传。
 - 自动部署门禁（`Deploy Alpha`）：仅在 `main` 分支的 `Python Tests` 通过后经 `workflow_run` 自动触发（校验 `head_branch == main`、同仓库且拒绝 `pull_request` 事件，保留 `workflow_dispatch` 手动入口）；服务器脚本与部署冒烟均校验 `/api/health` HTTP 200 且状态非 `error`。
 - E2E workflow：每日定时 + `workflow_dispatch`，带 `run-e2e` label 的 PR 可手动触发。
 - 依赖：`requirements*.txt` 直接依赖精确 pin，CI 执行 `pip check`，Dependabot 覆盖 pip/npm/Actions。
@@ -992,7 +1020,7 @@ ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 npx playwright test
 - `strategy/first_limit_alpha/microstructure_features.py`：封板强度、板型、股性共 46 个因子（108 列），代理口径带 `*_is_proxy`。
 - `app/services/sentiment_factors.py` + `app/services/market_regime.py`：市场情绪分与六阶段 regime（冰点/修复/发酵/高潮/分歧/退潮），盘中估算以 `intraday_` 前缀结构性隔离。
 - `app/services/limit_up_backtest.py`：可成交性回测（一字买不到、涨停排队、跌停顺延、动态滑点、5% 参与率容量上限），strict / loose 双口径。
-- `app/services/alt_sentiment/`：互动易与全市场关注度另类情绪因子，已装配至容器并挂载 `/api/alt-sentiment/{sources,sync,factors/{symbol},coverage,offline-report}`，总开关 `ALPHA_ALT_SENTIMENT_ENABLED` 默认关闭，`data/alt_sentiment.db` 已纳入 lifespan checkpoint 清单。
+- `app/services/alt_sentiment/`：互动易与全市场关注度另类情绪因子，已装配至容器并挂载 `/api/alt-sentiment/{sources,sync,factors/{symbol},coverage,offline-report}`，总开关 `ALPHA_ALT_SENTIMENT_ENABLED` 默认关闭，数据统一存储于 PostgreSQL `alt` Schema。
 - `strategy/model_validation/`：基线 vs 候选模型的 walk-forward + embargo 增量验证脚手架，样本外无增量自动判「不保留」。
 - `strategy/daban_factors/`：资金流向（#28）、题材生命周期（#29）、竞价分时（#30）、筹码解禁与事件风险（#31）四套 PIT 因子族。
 - `strategy/first_limit_alpha/tiered_model/`：五档（首板/1进2/2进3/高位/反包）分层晋级概率模型、校准、因子评估与模型卡（#27）。
