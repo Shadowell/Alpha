@@ -1,52 +1,60 @@
-# Alpha — Self-Evolving Quantitative Stock Screening
+# Alpha — A-Share Quantitative Screening & Limit-Board Terminal
 
 <p align="center">
-  <strong>A-share quant screening · Three-pool funnel &amp; strategy center · Hermes Agent self-evolution loop</strong><br>
-  <em>A 股量化选股 · 三池漏斗与自适应策略中心 · Hermes Agent 自进化闭环</em>
+  <strong>A-share quant screening &amp; limit-board research terminal · PostgreSQL 16 · React 19 + TradingView · Hermes Agent (MCP)</strong><br>
+  <em>A 股自进化量化选股与打板复盘金融终端 · PostgreSQL 16 百倍提速 · React 19 + TradingView 暗色终端 · Hermes Agent (MCP)</em>
 </p>
 
 <p align="center">
   <a href="https://github.com/Shadowell/Alpha/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/Shadowell/Alpha?style=social"></a>
   <a href="https://github.com/Shadowell/Alpha/network/members"><img alt="GitHub Forks" src="https://img.shields.io/github/forks/Shadowell/Alpha?style=social"></a>
-  <a href="https://github.com/Shadowell/Alpha/actions/workflows/tests.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Shadowell/Alpha/tests.yml?branch=main&label=CI"></a>
   <a href="https://github.com/Shadowell/Alpha/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Shadowell/Alpha"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-blue">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-blue">
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-111_Routes-009688?logo=fastapi&logoColor=white">
+  <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black">
+  <img alt="TradingView" src="https://img.shields.io/badge/TradingView-Lightweight_Charts-131722">
 </p>
 
 <p align="center">
   <a href="#english-overview">English</a> ·
   <a href="#中文简介">中文</a> ·
+  <a href="#性能基准performance-benchmarks">Benchmarks</a> ·
   <a href="#快速开始">Quick Start</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="https://github.com/Shadowell/Alpha/issues/new/choose">Report Issue</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/01-market.png" alt="Alpha 暗色金融终端 — 市场总览与情绪雷达" width="100%">
+</p>
+
 ## English Overview
 
-**Alpha** is an open-source, self-evolving quantitative stock screening system for the Chinese A-share market. It combines a **PostgreSQL-backed local market data pipeline**, an **adaptive strategy center & three-pool funnel**, and a **Hermes Agent** loop so the system can observe the market, reason about themes, validate signals, and improve over time.
+**Alpha** is an open-source, self-evolving quantitative stock screening and limit-board research terminal for the Chinese A-share market. Built on **PostgreSQL 16** (4 schemas, 34 tables, 5.2M+ local daily bars), **FastAPI**, **React 19 + TradingView Lightweight Charts**, and **Hermes Agent (MCP)**, it closes the loop from market ingestion and intraday screening to sentiment timing, hot-money tracking, and paper validation.
 
-| Capability | What you get |
+| Pillar | What you get |
 |---|---|
-| Three-pool funnel screening | Intraday scoring + promotion / demotion rules + daily history archive |
-| Hot Stock AI + TradingAgents | Top-20 hot stock scoring, freshness guard, and multi-agent discussion |
-| Limit-board & sentiment analytics | 180-day limit board, ladder, 6-stage sentiment cycle, hot-money profiles, and 360° stock drawer |
-| Hermes Agent + MCP | Scheduled post-market review, announcement review, live monitoring, and 20 MCP tools |
-| Paper trading | A-share rules (100-share lot, cash check, T+1 enforcement) for risk-free validation |
-| FastAPI + Institutional Terminal | 111 REST endpoints, GZip + WebSocket, and a 6-workspace React 19 dark financial terminal |
+| **PostgreSQL 16 & 100× Speed** | 4 schemas / 34 tables, `kline_stats_cache` (`<1 ms` cold / `0.0016 ms` hot), vectorized 5,045-stock scan (~225 ms cold / ~20 ms hot), and `GZip` single-request BFF overview |
+| **10× Data Richness** | 180-day limit board & ladder history, 6-stage sentiment cycle, hot-money seat tiers (institution / northbound / famous hot money / broker), PIT factor matrix, and 360° stock profile drawer |
+| **Three-Pool Funnel & Strategies** | 12 composable atomic rules, 3 built-in strategies, intraday scoring with promotion/demotion rules, Hot Stock AI + TradingAgents multi-agent debate, announcement screening, and daily history archive |
+| **10× Operational Resilience** | `LoopSupervisor` exponential-backoff self-healing for 6 background loops, PG `check_connection` + `statement_timeout` + slow-tx observability, external I/O circuit breakers, and `NO_PROXY` domestic direct routing |
+| **Hermes Agent + MCP** | Scheduled post-market review, announcement review, intraday theme radar, and **20 MCP tools** grounded strictly in real database queries |
+| **Paper Trading & Dark Terminal** | A-share rules (100-share lot, advisory-locked cash check, `FOR UPDATE` sell lock, T+1 enforcement) inside a 6-workspace React 19 + TradingView Lightweight Charts + ECharts 5 terminal with `Cmd+K` search |
 
-**Why it matters for the OSS ecosystem:** most open quant stacks are US/crypto-centric. Alpha fills a practical gap for A-share research—local data pipelines, LLM-agent workflows, and reproducible screening loops that researchers and builders can fork, audit, and extend under MIT.
+**Why it matters for the OSS ecosystem:** most open quant stacks are US/crypto-centric. Alpha fills a practical gap for A-share research—reproducible local PostgreSQL pipelines, limit-board & sentiment analytics, LLM-agent workflows, and a fast institutional-style web terminal under MIT.
 
 ```bash
-# Quick start (Docker, recommended)
+# Quick start (Docker Compose, recommended — includes internal postgres:16-alpine)
 cp .env.example .env   # optional: add Tushare / LLM keys (all can stay empty)
 docker compose up -d   # http://127.0.0.1:18888
 
-# Or run from source (API / data runtime)
+# Or run from source (requires Python 3.11+ and a reachable PostgreSQL via DATABASE_URL in .env)
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-base.txt
-cp .env.example .env   # add Tushare / LLM keys as needed
+cp .env.example .env   # configure DATABASE_URL (+ optional Tushare / LLM keys)
 ./start.sh             # http://127.0.0.1:18890
 ```
 
@@ -54,7 +62,7 @@ Full install options, API map, and architecture details are below. Contributions
 
 ## 中文简介
 
-Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只是一个筛选工具——通过集成**全市场本地 K 线缓存与自适应策略中心**、**TradingAgents 多代理热门股分析**和 **Hermes Agent 自进化智能体**，Alpha 能够自主观察市场、分析主线、输出结构化诊断与交易建议，形成**观察 → 思考 → 校验 → 进化**的持续优化闭环。
+Alpha 是一个面向 A 股市场的**自进化量化选股与打板复盘金融终端**。它基于 **PostgreSQL 16 全市场数据底座**（4 个 Schema / 34 张表 / 520 万+ 日 K 线，毫秒级统计缓存与全市场扫描）、**打板与六阶段情绪周期/游资复盘体系**、**三池漏斗自适应策略中心 + TradingAgents 多代理热门股分析** 以及 **Hermes Agent (MCP) 自进化智能体**，并配套全新重构的 **React 19 + TradingView Lightweight Charts 暗色专业终端**，形成 **观察 → 思考 → 校验 → 进化** 的完整量化研究闭环。
 
 欢迎通过 [Issue](https://github.com/Shadowell/Alpha/issues/new/choose) / [PR](https://github.com/Shadowell/Alpha/pulls) 参与贡献，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -89,7 +97,7 @@ Alpha 是一个面向 A 股市场的**自进化量化选股系统**。它不只�
 │                                     │                                │
 │  ┌─────────────┐    ┌───────────────▼─────────────────────────────┐  │
 │  │  Hermes     │    │               接口层                         │  │
-│  │  Agent      │◀──▶│  FastAPI REST API（111 条路由，14 领域 Router）│  │
+│  │  Agent      │◀──▶│  FastAPI REST API（111 条路由，15 领域 Router）│  │
 │  │  (LLM / MCP)│    │  GZip + /api/health + /api/metrics + 请求 ID │  │
 │  └─────────────┘    │  WS /ws/realtime · MCP Server (20 tools)     │  │
 │                     └───────────────┬─────────────────────────────┘  │
@@ -145,11 +153,14 @@ Alpha 前端已全面重构为 **React 19 + TypeScript + Vite 6 + Tailwind CSS v
 
 - **全局终端外壳**：44px 实时行情顶栏（大盘指数、交易时段、WS 连通状态、写口令解锁按钮）+ 左侧 6 大工作区导航 + **`Cmd+K` 全局搜股/概念** + **780px 个股 360° 抽屉**（TradingView Lightweight Charts 专业日 K + MA5/10/20/60 + 成交量 + MACD/RSI/BOLL + 估值市值 + 主力资金流 + 所属概念 + 龙虎榜 + 公告）。
 
+<p align="center">
+  <img src="docs/screenshots/03-stock-drawer.png" alt="个股 360° 全景抽屉 — TradingView 日 K 与 MACD/估值盘口" width="49%">
+  <img src="docs/screenshots/09-cmdk-search.png" alt="全局 Cmd+K 极速搜股弹窗" width="49%">
+</p>
+
 ### 1. 市场总览与情绪雷达
 
-> 单请求 BFF `/api/dashboard/overview` 驱动，一眼掌握指数走势、市场宽度、情绪周期与热点方向。
-
-![大盘总览](docs/screenshots/01-market.png)
+> 单请求 BFF `/api/dashboard/overview` 驱动（预览图见顶部 Hero），一眼掌握指数走势、市场宽度、情绪周期与热点方向。
 
 - **4 大指数走势与市场宽度**：上证/深证/创业板/沪深 300 迷你走势、全市场涨跌家数与涨跌幅分布直方图、北向资金流向
 - **六阶段情绪周期雷达**：冰点/修复/发酵/高潮/分歧/退潮状态与近 180 日情绪周期曲线、最高连板高度与晋级率
@@ -160,6 +171,8 @@ Alpha 前端已全面重构为 **React 19 + TypeScript + Vite 6 + Tailwind CSS v
 
 > 激活本地 520 万行 PG 日线与打板研究资产，一站式完成连板梯队、游资席位与情绪择时复盘。
 
+![打板与游资复盘台](docs/screenshots/02-daban.png)
+
 - **涨停 / 跌停 / 炸板与连板天梯**：展示封板质量、首末封板时间、连板晋级阶梯，支持通过 `scripts/backfill_local_enrichment.py --days 180` 或 `POST /api/jobs/daban-backfill` 基于本地 PG 日线回填近 180 个交易日历史（约 12.7s 生成近 2 万条打板记录、720 条连板梯队与 180 日情绪序列，且自动保留既有 Tushare 精细字段）
 - **情绪择时仓位风控计划**：`/api/daban/timing/plan` 输出当前情绪阶段的建议仓位上限、主线进攻/防守方向与去重后的风控红线
 - **龙虎榜与游资席位画像**：`/api/daban/hotmoney/summary` 区分「知名游资 / 机构席位 / 沪深股通 / 普通营业部」分层角色与净买入排行
@@ -169,7 +182,7 @@ Alpha 前端已全面重构为 **React 19 + TypeScript + Vite 6 + Tailwind CSS v
 
 > K 线健康度、增强数据覆盖、后台循环自愈与 PG 连接池可观测中枢。
 
-![数据中心](docs/screenshots/02-data.png)
+![数据与系统运维中心](docs/screenshots/08-data.png)
 
 - **健康仪表盘与 KPI 指标卡**：覆盖率环形图、股票数、K 线总条数、最早/最新日期、数据库大小（毫秒级读取 `kline_stats_cache`）
 - **同步与回填操作**：全量补缺 · 增量同步 · 完整性检查 · 180 日打板与情绪历史回填（`POST /api/jobs/daban-backfill`）
@@ -199,7 +212,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 
 > 将「自适应策略三池漏斗」「热门股票智能分析」「公告事件选股」统一整合至单一选股工作区，自由切换通道并共享个股 360° 抽屉与三池历史归档。
 
-![策略选股](docs/screenshots/03-funnel.png)
+![自适应策略中心与三池协同](docs/screenshots/04-screening-strategy.png)
 
 - **复合候选池** → **重点关注池** → **买入池**（上限 5 只），支持跨日自动归档历史快照并通过 `GET /api/funnel/history/dates` 与 `GET /api/funnel?trade_date=...` 回溯历史三池
 - **盘中评分**：突破强度（35%）+ 量能（25%）+ VWAP/开盘/回撤结构分 — 减分项（高开/冲高回落/近涨停）
@@ -219,9 +232,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 
 #### 通道二：公告选股
 
-> 利好公告驱动的事件型选股，规则 + AI 双引擎打分。
-
-![公告选股](docs/screenshots/04-notice.png)
+> 利好公告驱动的事件型选股，规则 + AI 双引擎打分（位于选股工作台第三个通道 Tab，支持关键词过滤与一键运行筛选）。
 
 - **公告抓取**：自动拉取当日 A 股主板公告（排除 ST / 创业板 / 科创板）
 - **规则打分**：7 类利好关键词加权匹配 + 利空关键词压分
@@ -232,6 +243,8 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 #### 通道三：热门股票智能分析
 
 > 以实时热门股 Top20 为输入，逐股打分并拆成三池，专门服务情绪龙头和高热度主线。
+
+![热门股票智能分析与三池](docs/screenshots/05-screening-hotai.png)
 
 - **实时输入**：直接复用 `/api/market/hot-stocks` 的实时热门股接口，默认取前 20
 - **逐股分析**：结合热度排名、当日涨幅、趋势位置与 20 日量额比进行四维基础打分
@@ -248,7 +261,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 
 > Hermes Agent 驱动的自进化智能体，系统的"大脑"。
 
-![智能监控](docs/screenshots/05-agent.png)
+![Hermes AI 监控](docs/screenshots/07-agent.png)
 
 - **智能监控工作区**：
   - 可配置间隔（5/10/15/30 分钟），盘中定时 LLM 分析市场主线
@@ -263,7 +276,7 @@ Tushare `daily.vol` 以“手”为单位，直接映射为 `volume`；`daily.am
 
 > 遵循 A 股真实规则，零风险验证选股策略效果。
 
-![模拟盘](docs/screenshots/06-paper.png)
+![模拟交易终端](docs/screenshots/06-paper.png)
 
 - **账户总览与资金利用率**：总资产（初始 100 万）、`available_cash` 可用现金、`cash_utilization_pct` 仓位利用率、持仓市值、浮动盈亏、已实现盈亏、总费用、最大回撤
 - **A 股风控约束**：强制 100 股整数倍买入、PostgreSQL Advisory Lock 原子可用现金校验（防止并发超买）、`FOR UPDATE` 行锁保护并发平仓、默认启用 T+1 卖出校验（可通过 `ALPHA_PAPER_ENFORCE_T1=0` 关闭）
@@ -398,6 +411,31 @@ Alpha MCP Server（`app/mcp_server.py`）通过 stdio 协议暴露 **20 个工�
 `首板收盘后决策，次日开盘价作为回测介入价`
 
 这样可以在第一版中严格避免未来函数，并且和现有日线数据能力保持一致。
+
+---
+
+## 打板 / 短线 Alpha 研究层
+
+数据底座（Tushare Pro，权限启动探测 + 无权限自动降级，失败隔离不影响主 K 线同步；支持通过 `scripts/backfill_local_enrichment.py --days 180` 基于本地 PG 日线回填）：
+
+| 数据集 | 表 | 只读 API |
+| --- | --- | --- |
+| 涨停 / 跌停 / 炸板（封单额、首末封板时间、开板次数、连板数） | `limit_board_daily` | `GET /api/data/limit-board/{trade_date}` |
+| 连板天梯与晋级 | `limit_ladder_daily` | `GET /api/data/limit-board/status` |
+| 龙虎榜与营业部席位 | `dragon_tiger_daily`、`dragon_tiger_seat_daily` | `GET /api/data/dragon-tiger/{trade_date}` |
+| 游资席位名录 | `hot_money_seat` | `GET /api/data/tushare-capabilities`（能力矩阵，含未探测说明） |
+
+计算层（离线研究，全部 Point-in-Time、缺数显式 `None` + `missing_flags`，禁止填 0 当信号）：
+
+- `strategy/first_limit_alpha/label_engine.py`：T 日涨停排队 / T+1 竞价两种入场场景的多 horizon 标签，含晋级、炸板、断板、大面与可成交性。
+- `strategy/first_limit_alpha/microstructure_features.py`：封板强度、板型、股性共 46 个因子（108 列），代理口径带 `*_is_proxy`。
+- `app/services/sentiment_factors.py` + `app/services/market_regime.py`：市场情绪分与六阶段 regime（冰点/修复/发酵/高潮/分歧/退潮），盘中估算以 `intraday_` 前缀结构性隔离。
+- `app/services/limit_up_backtest.py`：可成交性回测（一字买不到、涨停排队、跌停顺延、动态滑点、5% 参与率容量上限），strict / loose 双口径。
+- `app/services/alt_sentiment/`：互动易与全市场关注度另类情绪因子，已装配至容器并挂载 `/api/alt-sentiment/{sources,sync,factors/{symbol},coverage,offline-report}`，总开关 `ALPHA_ALT_SENTIMENT_ENABLED` 默认关闭，数据统一存储于 PostgreSQL `alt` Schema。
+- `strategy/model_validation/`：基线 vs 候选模型的 walk-forward + embargo 增量验证脚手架，样本外无增量自动判「不保留」。
+- `strategy/daban_factors/`：资金流向、题材生命周期、竞价分时、筹码解禁与事件风险四套 PIT 因子族。
+- `strategy/first_limit_alpha/tiered_model/`：五档（首板/1进2/2进3/高位/反包）分层晋级概率模型、校准、因子评估与模型卡。
+- 打板与情绪研究路由：`POST /api/data/limit-board/sync`、`GET/POST /api/market/sentiment/{latest,history,compute}`（`market_sentiment_daily` 表）、`POST /api/daban/backtest`、`GET /api/daban/microstructure/quality`、`POST /api/daban/labels/build`、`POST /api/daban/validation/run`。
 
 ---
 
@@ -900,7 +938,7 @@ python3 scripts/repair_market_cache.py
 ### 1. 后端回归（pytest + httpx）
 
 - `tests/test_api_regression.py`：**95 个**端点/契约用例，覆盖新旧静态页面、首屏 BFF 与数据全景、行情、策略、热门智能、K 线增强、公告、Agent、模拟盘风控、三池历史归档、任务 API、已移除接口和性能巡检。
-- 其余单元测试：**1,129 个**用例，覆盖 PostgreSQL 4 Schema 34 表迁移（v4/v5）与「零 SQLite」架构守卫、百倍性能缓存与批量扫描（`test_perf_engine.py`）、180 日数据回填与 360° 档案/游资画像（`test_data_richness.py`）、`LoopSupervisor`/PG 超时与高并发混沌稳定性（`test_stability_resilience.py`）、部署安全、无锁漏斗并发与国内行情 `NO_PROXY`、外部调用熔断、任务生命周期、前端模块结构与零 Kronos 守卫等。
+- 其余单元测试：**1,129 个**用例，覆盖 PostgreSQL 4 Schema 34 表迁移（v4/v5）与「零 SQLite」架构守卫、百倍性能缓存与批量扫描（`test_perf_engine.py`）、180 日数据回填与 360° 档案/游资画像（`test_data_richness.py`）、`LoopSupervisor`/PG 超时与高并发混沌稳定性（`test_stability_resilience.py`）、部署安全、无锁漏斗并发与国内行情 `NO_PROXY`、外部调用熔断、任务生命周期、前端模块结构与精简架构约束守卫等。
 - 当前集成验证：**1,129** 个非 API 单元测试通过，API 回归 **95/95** 通过（合计 **1,224 passed, 0 failed**）。
 - 视觉与端到端真机验收：新版 React 19 金融终端已通过 Playwright 10 屏全链路视觉审计（6 大工作区 + 780px 个股 360° 抽屉 + `Cmd+K` 全局搜股 + 写口令弹窗），`pageerror=0`、`console.error=0`、`HTTP >= 400 = 0`。
 
@@ -917,9 +955,9 @@ DATABASE_URL=postgresql://alpha:alpha@127.0.0.1:5432/alpha_test \
 
 ### 2. 前端 E2E（Playwright）
 
-`tests/e2e` 共 26 个用例，覆盖：
+`tests/e2e` 覆盖 `/legacy` 静态兼容层与全站安全回归（共 26 个用例），而新版 React 19 6 大工作区由 `tsc --noEmit`、Vite 生产构建及 Playwright 10 屏真机视觉审计（含个股 360° 抽屉与 `Cmd+K` 全局搜股）回归覆盖：
 
-- 7 个 sidebar tab 切换、核心数据渲染和全站关键 JS 错误巡检
+- `/legacy` 侧边栏切换、核心数据渲染和全站关键 JS 错误巡检
 - 存储型 XSS 回归：恶意公告标题/板块名/个股名不创建可执行节点，`javascript:` 链接不生成可点击 href
 - CSP 实际阻断内联脚本
 - 前端模块完整性、统一轮询调度器、WebSocket 页面稳定性
@@ -962,27 +1000,3 @@ ALPHA_TEST_BASE_URL=http://127.0.0.1:18890 npx playwright test
 ## Maintainers
 
 - Primary maintainer: [@Shadowell](https://github.com/Shadowell) (Jie Feng)
-
-
-## 打板 / 短线 Alpha 研究层
-
-数据底座（Tushare Pro，权限启动探测 + 无权限自动降级，失败隔离不影响主 K 线同步）：
-
-| 数据集 | 表 | 只读 API |
-| --- | --- | --- |
-| 涨停 / 跌停 / 炸板（封单额、首末封板时间、开板次数、连板数） | `limit_board_daily` | `GET /api/data/limit-board/{trade_date}` |
-| 连板天梯与晋级 | `limit_ladder_daily` | `GET /api/data/limit-board/status` |
-| 龙虎榜与营业部席位 | `dragon_tiger_daily`、`dragon_tiger_seat_daily` | `GET /api/data/dragon-tiger/{trade_date}` |
-| 游资席位名录 | `hot_money_seat` | `GET /api/data/tushare-capabilities`（能力矩阵，含未探测说明） |
-
-计算层（离线研究，全部 Point-in-Time、缺数显式 None + `missing_flags`，禁止填 0 当信号）：
-
-- `strategy/first_limit_alpha/label_engine.py`：T 日涨停排队 / T+1 竞价两种入场场景的多 horizon 标签，含晋级、炸板、断板、大面与可成交性。
-- `strategy/first_limit_alpha/microstructure_features.py`：封板强度、板型、股性共 46 个因子（108 列），代理口径带 `*_is_proxy`。
-- `app/services/sentiment_factors.py` + `app/services/market_regime.py`：市场情绪分与六阶段 regime（冰点/修复/发酵/高潮/分歧/退潮），盘中估算以 `intraday_` 前缀结构性隔离。
-- `app/services/limit_up_backtest.py`：可成交性回测（一字买不到、涨停排队、跌停顺延、动态滑点、5% 参与率容量上限），strict / loose 双口径。
-- `app/services/alt_sentiment/`：互动易与全市场关注度另类情绪因子，已装配至容器并挂载 `/api/alt-sentiment/{sources,sync,factors/{symbol},coverage,offline-report}`，总开关 `ALPHA_ALT_SENTIMENT_ENABLED` 默认关闭，数据统一存储于 PostgreSQL `alt` Schema。
-- `strategy/model_validation/`：基线 vs 候选模型的 walk-forward + embargo 增量验证脚手架，样本外无增量自动判「不保留」。
-- `strategy/daban_factors/`：资金流向（#28）、题材生命周期（#29）、竞价分时（#30）、筹码解禁与事件风险（#31）四套 PIT 因子族。
-- `strategy/first_limit_alpha/tiered_model/`：五档（首板/1进2/2进3/高位/反包）分层晋级概率模型、校准、因子评估与模型卡（#27）。
-- 新增打板与情绪研究路由：`POST /api/data/limit-board/sync`（#22）、`GET/POST /api/market/sentiment/{latest,history,compute}`（#25，`market_sentiment_daily` 表）、`POST /api/daban/backtest`（#26）、`GET /api/daban/microstructure/quality`（#24）、`POST /api/daban/labels/build`（#23）、`POST /api/daban/validation/run`（#36）。
