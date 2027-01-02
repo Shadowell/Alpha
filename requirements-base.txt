@@ -12,3 +12,5 @@ tqdm==4.70.1
 numpy==2.4.6
 joblib==1.6.0
 scikit-learn==1.9.1
+psycopg[binary]==3.3.11
+psycopg-pool==3.3.4
