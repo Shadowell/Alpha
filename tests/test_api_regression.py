@@ -53,6 +53,11 @@ class TestStaticPages:
         r = client.get("/static/index.html")
         assert r.status_code == 200
 
+    def test_legacy_page(self, client):
+        r = client.get("/legacy")
+        assert r.status_code == 200
+        assert "html" in r.headers.get("content-type", "").lower()
+
 
 # ─────────────────────────────────────────────
 # 2. 大盘行情
@@ -368,6 +373,10 @@ class TestPerformance:
         "/api/agent/status",
         "/api/paper/summary",
         "/api/jobs/kline-cache/stats",
+        "/api/dashboard/overview",
+        "/api/market/indices",
+        "/api/market/breadth",
+        "/api/daban/overview",
     ])
     def test_fast_endpoints_under_3s(self, client, path):
         """关键只读端点应在 3 秒内返回。"""
@@ -377,6 +386,84 @@ class TestPerformance:
         elapsed = time.time() - t0
         assert r.status_code == 200, f"{path} 返回 {r.status_code}"
         assert elapsed < 3.0, f"{path} 耗时 {elapsed:.2f}s 超过 3s"
+
+
+# ─────────────────────────────────────────────
+# 12b. Phase 2B/2C 数据全景 BFF、打板研究与历史归档
+# ─────────────────────────────────────────────
+
+class TestDashboardAndDabanRichness:
+    def test_dashboard_overview(self, client):
+        r = client.get("/api/dashboard/overview")
+        assert r.status_code == 200
+        data = r.json()
+        for key in (
+            "server_time",
+            "market_session",
+            "indices",
+            "breadth",
+            "sentiment",
+            "capital_flow",
+            "hot_concepts",
+            "hot_stocks",
+            "funnel_stats",
+            "limit_board_summary",
+            "paper_summary",
+            "kline_stats",
+            "timing_plan",
+        ):
+            assert key in data, f"/api/dashboard/overview 缺少字段 {key}"
+
+    def test_market_indices(self, client):
+        r = client.get("/api/market/indices?days=30")
+        assert r.status_code == 200
+        assert isinstance(r.json().get("items"), list)
+
+    def test_market_breadth(self, client):
+        r = client.get("/api/market/breadth")
+        assert r.status_code == 200
+        data = r.json()
+        assert "total_stocks" in data and isinstance(data.get("distribution"), list)
+
+    def test_stock_profile_360(self, client):
+        r = client.get(f"/api/stock/{TEST_SYMBOL}/profile?days=60")
+        assert r.status_code == 200
+        data = r.json()
+        assert data.get("symbol") == TEST_SYMBOL
+        assert "kline" in data and "indicators" in data
+
+    def test_stocks_search(self, client):
+        r = client.get("/api/stocks/search?q=600519&limit=5")
+        assert r.status_code == 200
+        data = r.json()
+        assert isinstance(data.get("items"), list)
+
+    def test_daban_overview(self, client):
+        r = client.get("/api/daban/overview")
+        assert r.status_code == 200
+        data = r.json()
+        assert "limit_board" in data and "sentiment" in data and "timing_plan" in data
+
+    def test_daban_timing_plan(self, client):
+        r = client.get("/api/daban/timing/plan")
+        assert r.status_code == 200
+        assert "risk_level" in r.json()
+
+    def test_daban_hotmoney_summary(self, client):
+        r = client.get("/api/daban/hotmoney/summary")
+        assert r.status_code == 200
+        assert isinstance(r.json().get("active_seats"), list)
+
+    def test_daban_factors_capability(self, client):
+        r = client.get("/api/daban/factors/capability")
+        assert r.status_code == 200
+        assert isinstance(r.json(), dict)
+
+    def test_funnel_history_dates(self, client):
+        r = client.get("/api/funnel/history/dates?limit=30")
+        assert r.status_code == 200
+        data = r.json()
+        assert isinstance(data.get("dates"), list) and "count" in data
 
 
 # ─────────────────────────────────────────────
@@ -395,6 +482,7 @@ class TestSystemObservability:
         # 回归环境数据库必须可读；数据未同步允许 degraded
         assert data["checks"]["database"]["status"] == "ok"
         assert data["status"] in ("ok", "degraded")
+        assert "supervisor" in data and "loops" in data["supervisor"]
 
     def test_metrics(self, client):
         r = client.get("/api/metrics")
@@ -403,6 +491,7 @@ class TestSystemObservability:
         assert "counters" in data["metrics"]
         assert "requests_total" in data["metrics"]["counters"]
         assert "queued" in data["jobs"]
+        assert "pg_pools" in data and "loops" in data
 
     def test_jobs_list(self, client):
         r = client.get("/api/jobs?limit=5")

@@ -816,7 +816,7 @@ def test_full_migration_sanitization_verify_and_identity_sequences(
 
     assert report["ok"] is True
     assert report["mode"] == "migrate+verify"
-    assert report["migrations"] == {"funnel": 3, "market": 4, "jobs": 1, "alt": 1}
+    assert report["migrations"] == {"funnel": 4, "market": 5, "jobs": 1, "alt": 1}
     assert report["databases"]["market_kline.db"]["ignored_source_tables"] == [
         "legacy_unused_cache"
     ]
@@ -828,7 +828,7 @@ def test_full_migration_sanitization_verify_and_identity_sequences(
     # 大表 kline_daily 导入前卸载并重建了非主键二级索引
     kline_stats = report["tables"]["kline_daily"]
     assert "idx_kline_daily_trade_date" in kline_stats["dropped_indexes"]
-    assert "idx_kline_symbol_date" in kline_stats["dropped_indexes"]
+    assert "idx_kline_symbol_date" not in kline_stats["dropped_indexes"]
     assert set(kline_stats["rebuilt_indexes"]) == set(kline_stats["dropped_indexes"])
 
     # 验证清洗统计（NUL 与 NaN/Inf）
@@ -895,7 +895,8 @@ def test_full_migration_sanitization_verify_and_identity_sequences(
                 (pg_schema,),
             ).fetchall()
         }
-        assert {"idx_kline_daily_trade_date", "idx_kline_symbol_date"} <= indexes
+        assert "idx_kline_daily_trade_date" in indexes
+        assert "idx_kline_symbol_date" not in indexes
 
     # 核心校验：导入后立即往全部 6 张自增主键表与 jobs 写入新行，绝不报主键/序列冲突
     with pg_connection(pg_dsn) as conn:
