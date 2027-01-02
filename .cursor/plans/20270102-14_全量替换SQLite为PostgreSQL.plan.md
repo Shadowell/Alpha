@@ -12,38 +12,38 @@ Alpha 当前依赖 4 个本地 SQLite 数据库（`funnel_state.db` 10 表、`ma
 
 ## 任务分解（checklist）
 
-- [ ] **Wave 0（`pg-foundation`）：连接池、版本化迁移、统一只读适配与测试隔离夹具**
+- [x] **Wave 0（`pg-foundation`）：连接池、版本化迁移、统一只读适配与测试隔离夹具**
   - `requirements-base.txt` 精确锁定 `psycopg[binary]==3.3.11` 与 `psycopg-pool==3.3.4`。
   - 新增 `app/services/pg_pool.py`（进程内 `ConnectionPool`、`resolve_database_url`、`pg_connection`、`ro_connection`、`close_all_pools`、`check_pg_readable`）。
   - 新增 `app/services/pg_migrations.py`（`schema_migrations` 表 + `pg_advisory_xact_lock` + 4 namespace 32 表全部 DDL，所有浮点列用 `DOUBLE PRECISION`，`jobs` 新增 `seq IDENTITY` 替代 `rowid`，`kline_daily` 新增 `idx_kline_daily_trade_date` 索引）。
   - 新增 `app/services/pg_reader.py`（供 `strategy/` 与只读服务使用的 `open_readonly`、`query_frame`、`table_exists`、`available_columns`，无 SQLAlchemy 依赖）。
   - 更新 `tests/conftest.py`（支持 `ALPHA_PG_SCHEMA` 懒创建与测试后 `DROP SCHEMA ... CASCADE` 隔离）与 `pyproject.toml`，新增 `tests/test_pg_migrations.py`。
 
-- [ ] **Wave 1A（`slice-kline-store`）：行情与打板数据存储层切 PG**
+- [x] **Wave 1A（`slice-kline-store`）：行情与打板数据存储层切 PG**
   - 迁移 `app/services/kline_store.py`、`app/services/data_provider.py`、`app/routers/kline.py`（含 `pg_dump -Fc` 每日热备与 `pg_total_relation_size` 统计、`ON CONFLICT` / `ILIKE` / `UPDATE ... FROM VALUES` 适配）。
   - 迁移并跑通 `tests/test_kline_*.py` 与 `tests/test_limit_board_*.py`。
 
-- [ ] **Wave 1B（`slice-state-stores`）：状态、模拟盘、Hermes、任务与另类情绪存储切 PG**
+- [x] **Wave 1B（`slice-state-stores`）：状态、模拟盘、Hermes、任务与另类情绪存储切 PG**
   - 迁移 `app/services/sqlite_store.py`、`app/services/paper_trading.py`、`app/services/hermes_memory.py`（`RETURNING id`）、`app/services/job_store.py`（`seq` 替 `rowid`）、`app/services/alt_sentiment/store.py`、`app/services/funnel_service.py`、`app/services/predict_funnel_service.py`。
   - 迁移并跑通 `tests/test_sqlite_store.py`、`test_paper_*.py`、`test_jobs*.py`、`test_alt_sentiment_*.py`、`test_funnel_*.py`、`test_custom_strategy_*.py`、`test_notice_service.py`、`test_hot_stock_ai_service.py`、`test_pool_*.py`、`test_market_session.py`、`test_time_consistency.py`。
 
-- [ ] **Wave 1C（`slice-daban-strategy`）：打板分析、回测与 `strategy/` 全量切 PG**
+- [x] **Wave 1C（`slice-daban-strategy`）：打板分析、回测与 `strategy/` 全量切 PG**
   - 迁移 `app/routers/daban.py`、`app/services/limit_up_backtest.py`、`app/services/sentiment_factors.py`、`app/services/first_limit_alpha_service.py`。
   - 迁移 `strategy/daban_factors/{_base,capital_flow}.py`、`strategy/daban_hotmoney/{source,profile,factors,follow,validation,sample_data}.py`、`strategy/first_limit_alpha/{data_builder,features,label_engine,microstructure_features,sequence_dataset,train_sequence}.py` 统一走 `pg_reader`。
   - 迁移并跑通 `tests/test_daban_*.py`、`test_limit_up_backtest.py`、`test_sentiment_factors.py`、`test_first_limit_alpha.py`。
 
-- [ ] **Wave 1D（`slice-migration-tools`）：520 万行高速迁移脚本与缓存修复工具**
+- [x] **Wave 1D（`slice-migration-tools`）：520 万行高速迁移脚本与缓存修复工具**
   - 新增 `scripts/migrate_sqlite_to_pg.py`（`COPY FROM STDIN`、清洗 `\x00`/`NaN`、6 张自增表 `setval`、`--verify` 逐表行数与校验和强比对）及 `tests/test_migrate_sqlite_to_pg.py`。
   - 迁移 `scripts/repair_market_cache.py` 与 `tests/test_repair_market_cache.py` 到 PG（`strpos` 替 `instr`）。
 
-- [ ] **Wave 2（`slice-runtime-infra`）：容器装配、健康检查、Docker/CI/运维与文档收口**
+- [x] **Wave 2（`slice-runtime-infra`）：容器装配、健康检查、Docker/CI/运维与文档收口**
   - 迁移 `app/container.py`、`app/main.py`、`app/services/observability.py`、`app/services/paths.py`、`app/routers/system.py`，删除 `app/services/sqlite_migrations.py` 与 `tests/test_sqlite_migrations.py`。
   - 更新 `docker-compose.yml`（新增 `postgres:16-alpine`，内网通信不占宿主机 5432）、`Dockerfile`（补 `postgresql-client`）、`.env.example`、`deploy/deploy.sh`、`.github/workflows/{tests,e2e,model-tests,deploy}.yml`（增加 `services.postgres`）、`start.sh`/`stop.sh`/`restart.sh`、`AGENTS.md`、`README.md`。
   - 迁移并跑通 `tests/test_health.py`、`test_paths.py`、`test_p1_runtime_fixes.py`、`test_dependency_profiles.py`、`tests/benchmark_kronos.py`。
 
 - [ ] **Wave 3（`verifier` 终验与部署上线）**
-  - 合并全部分支，跑通全仓 `ruff check app strategy tests scripts`、`ruff format --check`、`pytest`（含真实 PG 上跑 `test_api_regression.py`）、守卫断言（`app/` 与 `strategy/` 零 `import sqlite3`）及 `migrate_sqlite_to_pg.py` 端到端压测校验。
-  - 推送 `origin/main`，按生产停写窗口执行线上数据迁移、部署新版容器并完成冒烟验证。
+  - [x] 合并全部分支，跑通全仓 `ruff check app strategy scripts tests`、`ruff format --check`（14 文件）、`mypy`、`pytest`（1106 单元 + 84 API 回归）、零 `import sqlite3` 守卫断言及真实 `data/` 5,308,660 行 `migrate_sqlite_to_pg.py --verify` 端到端压测校验（46.7s 全绿）。
+  - [ ] 推送 `origin/main`，按生产停写窗口执行线上数据迁移、部署新版容器并完成冒烟验证。
 
 ## 验收标准
 
