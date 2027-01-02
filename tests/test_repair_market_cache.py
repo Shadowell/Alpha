@@ -1,100 +1,104 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
-import sqlite3
 
+import psycopg
+from psycopg import sql
+from psycopg.rows import tuple_row
 import pytest
 
+from app.services.pg_migrations import MARKET_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, ro_connection
 from scripts import repair_market_cache
 
 
-def _make_database(path):
-    with sqlite3.connect(path) as conn:
-        conn.executescript(
+def _seed_market_database(dsn: str) -> None:
+    migrate_namespace(dsn, "market", MARKET_PG_MIGRATIONS)
+    with pg_connection(dsn) as conn:
+        conn.execute(
             """
-            CREATE TABLE kline_daily (
-                symbol TEXT NOT NULL,
-                trade_date TEXT NOT NULL,
-                open REAL NOT NULL,
-                high REAL NOT NULL,
-                low REAL NOT NULL,
-                close REAL NOT NULL,
-                volume REAL NOT NULL,
-                amount REAL NOT NULL,
-                PRIMARY KEY (symbol, trade_date)
-            );
-            CREATE TABLE kline_sync_state (
-                id INTEGER PRIMARY KEY,
-                last_attempt_trade_date TEXT,
-                last_success_trade_date TEXT,
-                status TEXT NOT NULL,
-                symbol_count INTEGER NOT NULL DEFAULT 0,
-                total_symbols INTEGER NOT NULL DEFAULT 0,
-                synced_symbols INTEGER NOT NULL DEFAULT 0,
-                success_symbols INTEGER NOT NULL DEFAULT 0,
-                failed_symbols INTEGER NOT NULL DEFAULT 0,
-                task_id TEXT,
-                trigger_mode TEXT NOT NULL DEFAULT 'auto',
-                updated_at TEXT NOT NULL,
-                message TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE kline_sync_tasks (
-                task_id TEXT PRIMARY KEY,
-                trigger_mode TEXT NOT NULL,
-                trade_date TEXT NOT NULL,
-                status TEXT NOT NULL,
-                total_symbols INTEGER NOT NULL DEFAULT 0,
-                synced_symbols INTEGER NOT NULL DEFAULT 0,
-                success_symbols INTEGER NOT NULL DEFAULT 0,
-                failed_symbols INTEGER NOT NULL DEFAULT 0,
-                started_at TEXT NOT NULL,
-                finished_at TEXT,
-                message TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE kline_sync_task_details (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                status TEXT NOT NULL,
-                elapsed_ms INTEGER NOT NULL DEFAULT 0,
-                error_message TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                data_source TEXT NOT NULL DEFAULT '',
-                fallback_reason TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE kline_check_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                check_time TEXT NOT NULL,
-                report_json TEXT NOT NULL
-            );
-            INSERT INTO kline_daily VALUES
-                ('000001', '1992-05-04', 1, 1, 1, 1, 1, 1),
-                ('000001', '2026-08-08', 2, 2, 2, 2, 2, 2);
-            INSERT INTO kline_sync_tasks VALUES
+            INSERT INTO kline_daily
+                (symbol, trade_date, open, high, low, close, volume, amount,
+                 source, fallback_reason, updated_at)
+            VALUES
+                ('000001', '1992-05-04', 1, 1, 1, 1, 1, 1, 'tushare', '', 'now'),
+                ('000001', '2026-08-08', 2, 2, 2, 2, 2, 2, 'tushare', '', 'now')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO kline_sync_tasks
+                (task_id, trigger_mode, trade_date, status, total_symbols,
+                 synced_symbols, success_symbols, failed_symbols,
+                 started_at, finished_at, message)
+            VALUES
                 ('bad-task', 'auto', '1992-05-04', 'success', 1, 1, 1, 0, 'now', 'now', ''),
-                ('good-task', 'auto', '2026-08-08', 'success', 1, 1, 1, 0, 'now', 'now', '');
+                ('good-task', 'auto', '2026-08-08', 'success', 1, 1, 1, 0, 'now', 'now', '')
+            """
+        )
+        conn.execute(
+            """
             INSERT INTO kline_sync_task_details
                 (task_id, symbol, status, created_at)
-                VALUES ('bad-task', '000001', 'success', 'now'),
-                       ('good-task', '000001', 'success', 'now');
-            INSERT INTO kline_sync_state VALUES
+            VALUES
+                ('bad-task', '000001', 'success', 'now'),
+                ('good-task', '000001', 'success', 'now')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO kline_sync_state
+                (id, last_attempt_trade_date, last_success_trade_date, status,
+                 symbol_count, total_symbols, synced_symbols, success_symbols,
+                 failed_symbols, task_id, trigger_mode, updated_at, message)
+            VALUES
                 (1, '1992-05-04', '1992-05-04', 'success', 1, 1, 1, 1, 0,
-                 'bad-task', 'auto', 'now', 'bad state');
-            INSERT INTO kline_check_reports(check_time, report_json)
-                VALUES ('now', '{"trade_date":"1992-05-04"}'),
-                       ('now', '{"trade_date":"2026-08-08"}');
+                 'bad-task', 'auto', 'now', 'bad state')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO kline_check_reports (check_time, report_json)
+            VALUES
+                ('now', '{"trade_date":"1992-05-04"}'),
+                ('now', '{"trade_date":"2026-08-08"}')
             """
         )
 
 
-def test_dry_run_reports_without_mutation(tmp_path):
-    db_path = tmp_path / "market.db"
-    _make_database(db_path)
-    before = db_path.read_bytes()
+def _snapshot_market_tables(dsn: str) -> dict[str, list[tuple]]:
+    with ro_connection(dsn, dict_rows=False) as conn:
+        return {
+            "kline_daily": conn.execute(
+                "SELECT symbol, trade_date, close FROM kline_daily "
+                "ORDER BY symbol, trade_date"
+            ).fetchall(),
+            "kline_sync_tasks": conn.execute(
+                "SELECT task_id, trade_date FROM kline_sync_tasks ORDER BY task_id"
+            ).fetchall(),
+            "kline_sync_task_details": conn.execute(
+                "SELECT task_id, symbol FROM kline_sync_task_details ORDER BY id"
+            ).fetchall(),
+            "kline_sync_state": conn.execute(
+                "SELECT id, last_attempt_trade_date, last_success_trade_date, "
+                "status, task_id FROM kline_sync_state ORDER BY id"
+            ).fetchall(),
+            "kline_check_reports": conn.execute(
+                "SELECT id, report_json FROM kline_check_reports ORDER BY id"
+            ).fetchall(),
+        }
 
-    report = repair_market_cache.inspect_database(db_path)
+
+def test_dry_run_reports_without_mutation(pg_dsn: str) -> None:
+    _seed_market_database(pg_dsn)
+    before = _snapshot_market_tables(pg_dsn)
+
+    report = repair_market_cache.inspect_database(pg_dsn)
 
     assert report["mode"] == "dry-run"
+    assert report["applied"] is False
+    assert report["integrity_check"] == "ok"
     assert report["invalid_dates"] == ["1992-05-04"]
     assert report["affected"] == {
         "kline_daily": 1,
@@ -103,20 +107,38 @@ def test_dry_run_reports_without_mutation(tmp_path):
         "kline_sync_state": 1,
         "kline_check_reports": 1,
     }
-    assert db_path.read_bytes() == before
+    assert _snapshot_market_tables(pg_dsn) == before
 
 
-def test_apply_creates_backup_and_repairs_transactionally(tmp_path):
-    db_path = tmp_path / "market.db"
+def test_apply_creates_backup_and_repairs_transactionally(
+    pg_dsn: str,
+    tmp_path: Path,
+) -> None:
     backup_dir = tmp_path / "backups"
-    _make_database(db_path)
+    _seed_market_database(pg_dsn)
 
-    report = repair_market_cache.repair_database(db_path, backup_dir)
+    report = repair_market_cache.repair_database(pg_dsn, backup_dir)
 
     backup_path = Path(report["backup_path"])
     assert backup_path.is_file()
+    assert backup_path.suffix == ".sql"
+    backup_sql = backup_path.read_text(encoding="utf-8")
+    assert "1992-05-04" in backup_sql
+    assert "2026-08-08" in backup_sql
+
+    assert report["mode"] == "apply"
+    assert report["applied"] is True
     assert report["total_affected_rows"] == 0
-    with sqlite3.connect(db_path) as conn:
+    assert report["integrity_check"] == "ok"
+    assert report["deleted"] == {
+        "kline_sync_task_details": 1,
+        "kline_sync_tasks": 1,
+        "kline_daily": 1,
+        "kline_check_reports": 1,
+        "kline_sync_state_reset": 1,
+    }
+
+    with ro_connection(pg_dsn, dict_rows=False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM kline_daily").fetchone()[0] == 1
         assert (
             conn.execute("SELECT trade_date FROM kline_daily").fetchone()[0]
@@ -130,64 +152,120 @@ def test_apply_creates_backup_and_repairs_transactionally(tmp_path):
             conn.execute("SELECT task_id FROM kline_sync_task_details").fetchone()[0]
             == "good-task"
         )
+        assert conn.execute(
+            "SELECT report_json FROM kline_check_reports"
+        ).fetchall() == [('{"trade_date":"2026-08-08"}',)]
         state = conn.execute(
-            "SELECT last_attempt_trade_date, last_success_trade_date, status, task_id FROM kline_sync_state"
+            "SELECT last_attempt_trade_date, last_success_trade_date, status, task_id "
+            "FROM kline_sync_state"
         ).fetchone()
         assert state == (None, None, "idle", None)
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    with sqlite3.connect(backup_path) as backup:
-        assert backup.execute("SELECT COUNT(*) FROM kline_daily").fetchone()[0] == 2
-        assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
-def test_apply_is_idempotent_and_skips_second_backup(tmp_path):
-    db_path = tmp_path / "market.db"
+def test_apply_is_idempotent_and_skips_second_backup(
+    pg_dsn: str,
+    tmp_path: Path,
+) -> None:
     backup_dir = tmp_path / "backups"
-    _make_database(db_path)
+    _seed_market_database(pg_dsn)
 
-    repair_market_cache.repair_database(db_path, backup_dir)
-    second = repair_market_cache.repair_database(db_path, backup_dir)
+    repair_market_cache.repair_database(pg_dsn, backup_dir)
+    second = repair_market_cache.repair_database(pg_dsn, backup_dir)
 
     assert second["applied"] is True
     assert second["total_affected_rows"] == 0
     assert second["backup_path"] is None
-    assert len(list(backup_dir.glob("*.db"))) == 1
+    assert len(list(backup_dir.glob("*.sql"))) == 1
 
 
-def test_backup_failure_prevents_mutation(tmp_path, monkeypatch):
-    db_path = tmp_path / "market.db"
-    _make_database(db_path)
-    before = db_path.read_bytes()
+def test_backup_failure_prevents_mutation(
+    pg_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_market_database(pg_dsn)
+    before = _snapshot_market_tables(pg_dsn)
 
     def fail_backup(*args, **kwargs):
         raise OSError("backup unavailable")
 
     monkeypatch.setattr(repair_market_cache, "create_backup", fail_backup)
     with pytest.raises(OSError, match="backup unavailable"):
-        repair_market_cache.repair_database(db_path, tmp_path / "backups")
+        repair_market_cache.repair_database(pg_dsn, tmp_path / "backups")
 
-    assert db_path.read_bytes() == before
+    assert _snapshot_market_tables(pg_dsn) == before
 
 
-def test_delete_failure_rolls_back_database(tmp_path):
-    db_path = tmp_path / "market.db"
-    _make_database(db_path)
-    with sqlite3.connect(db_path) as conn:
+def test_delete_failure_rolls_back_database(
+    pg_dsn: str,
+    pg_schema: str,
+    tmp_path: Path,
+) -> None:
+    _seed_market_database(pg_dsn)
+    with pg_connection(pg_dsn) as conn:
         conn.execute(
-            """
-            CREATE TRIGGER block_corrupt_delete
-            BEFORE DELETE ON kline_daily
-            WHEN OLD.trade_date = '1992-05-04'
-            BEGIN
-                SELECT RAISE(ABORT, 'blocked for rollback test');
-            END
-            """
+            sql.SQL(
+                """
+                CREATE OR REPLACE FUNCTION {schema}.block_corrupt_delete_fn()
+                RETURNS TRIGGER AS $$
+                BEGIN
+                    IF OLD.trade_date = '1992-05-04' THEN
+                        RAISE EXCEPTION 'blocked for rollback test'
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                    RETURN OLD;
+                END;
+                $$ LANGUAGE plpgsql;
+
+                CREATE TRIGGER block_corrupt_delete
+                BEFORE DELETE ON {schema}.kline_daily
+                FOR EACH ROW
+                EXECUTE FUNCTION {schema}.block_corrupt_delete_fn();
+                """
+            ).format(schema=sql.Identifier(pg_schema))
         )
 
-    with pytest.raises(sqlite3.IntegrityError, match="blocked for rollback test"):
-        repair_market_cache.repair_database(db_path, tmp_path / "backups")
+    with pytest.raises(
+        psycopg.errors.CheckViolation, match="blocked for rollback test"
+    ):
+        repair_market_cache.repair_database(pg_dsn, tmp_path / "backups")
 
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM kline_daily").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM kline_sync_tasks").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM kline_sync_task_details").fetchone()[0] == 2
+    with ro_connection(pg_dsn, dict_rows=False) as conn:
+        with conn.cursor(row_factory=tuple_row) as cur:
+            assert cur.execute("SELECT COUNT(*) FROM kline_daily").fetchone()[0] == 2
+            assert (
+                cur.execute("SELECT COUNT(*) FROM kline_sync_tasks").fetchone()[0] == 2
+            )
+            assert (
+                cur.execute("SELECT COUNT(*) FROM kline_sync_task_details").fetchone()[
+                    0
+                ]
+                == 2
+            )
+
+
+def test_cli_dry_run_apply_and_min_year_validation(
+    pg_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _seed_market_database(pg_dsn)
+    backup_dir = tmp_path / "cli_backups"
+
+    rc = repair_market_cache.main(["--dsn", pg_dsn])
+    assert rc == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["mode"] == "dry-run"
+    assert dry_payload["total_affected_rows"] == 5
+
+    rc_apply = repair_market_cache.main(
+        ["--dsn", pg_dsn, "--backup-dir", str(backup_dir), "--apply"]
+    )
+    assert rc_apply == 0
+    apply_payload = json.loads(capsys.readouterr().out)
+    assert apply_payload["applied"] is True
+    assert apply_payload["total_affected_rows"] == 0
+    assert Path(apply_payload["backup_path"]).is_file()
+
+    with pytest.raises(SystemExit):
+        repair_market_cache.main(["--dsn", pg_dsn, "--min-year", "1980"])
