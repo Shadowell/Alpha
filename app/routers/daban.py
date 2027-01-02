@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import sqlite3
+from contextlib import closing
 from datetime import date, timedelta
 from typing import Any
 
@@ -14,11 +17,16 @@ from pydantic import BaseModel, Field
 
 from app.container import ServiceContainer
 from app.dependencies import get_container
+from app.services.error_response import error_detail
 from app.services.limit_up_backtest import run_limit_up_backtest
-from app.services.sentiment_factors import compute_sentiment_frame
+from app.services.sentiment_factors import VALID_MARKET_SCOPES, compute_sentiment_frame
 from app.services.time_utils import now_cn
 
+log = logging.getLogger("routers.daban")
+
 router = APIRouter(tags=["打板研究"])
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$|^\d{8}$")
 
 
 def _safe_float(val: Any) -> float | None:
@@ -26,6 +34,27 @@ def _safe_float(val: Any) -> float | None:
         return None
     f = float(val)
     return f if pd.notna(f) else None
+
+
+def _parse_optional_date(value: str | None, field_name: str) -> str | None:
+    """校验可选日期参数（YYYY-MM-DD / YYYYMMDD）并归一化为 ISO 格式；非法直接 400。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not _DATE_RE.match(text):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} 需为 YYYY-MM-DD 或 YYYYMMDD",
+        )
+    iso = f"{text[:4]}-{text[4:6]}-{text[6:8]}" if len(text) == 8 else text
+    try:
+        date.fromisoformat(iso)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} 不是有效日期",
+        ) from None
+    return iso
 
 
 class SentimentComputeRequest(BaseModel):
@@ -39,10 +68,20 @@ class SentimentComputeRequest(BaseModel):
 async def compute_market_sentiment(
     req: SentimentComputeRequest,
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#25：计算（并可选落库至 market_sentiment_daily）市场情绪周期与连板梯队因子。"""
-    end_d = req.end_date or now_cn().date().isoformat()
-    start_d = req.start_date or (date.fromisoformat(end_d) - timedelta(days=30)).isoformat()
+    end_d = _parse_optional_date(req.end_date, "end_date") or now_cn().date().isoformat()
+    start_d = _parse_optional_date(req.start_date, "start_date") or (
+        date.fromisoformat(end_d) - timedelta(days=30)
+    ).isoformat()
+    if start_d > end_d:
+        raise HTTPException(status_code=400, detail="start_date 不能晚于 end_date")
+    if req.market_scope not in VALID_MARKET_SCOPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"market_scope 仅支持: {', '.join(VALID_MARKET_SCOPES)}",
+        )
+
     db_path = container.kline_db_path
 
     def _run() -> list[dict[str, Any]]:
@@ -58,7 +97,7 @@ async def compute_market_sentiment(
             records.append(rec)
 
         if req.persist:
-            with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
                 for rec in records:
                     conn.execute(
                         """
@@ -99,26 +138,48 @@ async def compute_market_sentiment(
                 conn.commit()
         return records
 
-    items = await asyncio.to_thread(_run)
+    try:
+        items = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "市场情绪计算暂时不可用，请稍后重试",
+            exc,
+            status_code=500,
+            logger=log,
+            context="compute market sentiment failed",
+        )
     return {"status": "ok", "count": len(items), "items": items[-10:]}
 
 
 @router.get("/market/sentiment/latest")
 async def get_latest_market_sentiment(
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#25：读取最新一日市场情绪周期快照。"""
     db_path = container.kline_db_path
 
     def _query() -> dict[str, Any] | None:
-        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT * FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT 1"
             ).fetchone()
             return dict(row) if row is not None else None
 
-    latest = await asyncio.to_thread(_query)
+    try:
+        latest = await asyncio.to_thread(_query)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "市场情绪快照暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="latest market sentiment query failed",
+        )
     return {"available": latest is not None, "latest": latest}
 
 
@@ -126,12 +187,12 @@ async def get_latest_market_sentiment(
 async def get_market_sentiment_history(
     limit: int = Query(30, ge=1, le=500),
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#25：读取历史市场情绪周期序列。"""
     db_path = container.kline_db_path
 
     def _query() -> list[dict[str, Any]]:
-        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT ?",
@@ -139,7 +200,18 @@ async def get_market_sentiment_history(
             ).fetchall()
             return [dict(r) for r in rows]
 
-    items = await asyncio.to_thread(_query)
+    try:
+        items = await asyncio.to_thread(_query)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "市场情绪历史暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="market sentiment history query failed",
+        )
     return {"count": len(items), "items": items}
 
 
@@ -154,18 +226,30 @@ class LimitUpBacktestRequest(BaseModel):
 async def post_daban_backtest(
     req: LimitUpBacktestRequest,
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#26：打板可成交性、容量与真实交易约束回测入口。"""
     if req.mode not in ("strict", "loose"):
         raise HTTPException(status_code=400, detail="mode 仅支持 strict / loose")
-    result = await asyncio.to_thread(
-        run_limit_up_backtest,
-        req.signals,
-        db_path=container.kline_db_path,
-        as_of=req.as_of,
-        mode=req.mode,
-        initial_capital=req.initial_cash,
-    )
+    as_of = _parse_optional_date(req.as_of, "as_of")
+    try:
+        result = await asyncio.to_thread(
+            run_limit_up_backtest,
+            req.signals,
+            db_path=container.kline_db_path,
+            as_of=as_of,
+            mode=req.mode,
+            initial_capital=req.initial_cash,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "打板回测执行失败，请稍后重试",
+            exc,
+            status_code=500,
+            logger=log,
+            context="daban backtest failed",
+        )
     return result
 
 
@@ -174,23 +258,38 @@ async def get_microstructure_quality(
     as_of_date: str | None = Query(default=None),
     symbols: str | None = Query(default=None, description="逗号分隔股票代码"),
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#24：涨停微观结构与股性因子质量报告。"""
-    from strategy.first_limit_alpha.microstructure_features import (
-        microstructure_quality_report,
-    )
-
-    dt = as_of_date or now_cn().date().isoformat()
+    dt = _parse_optional_date(as_of_date, "as_of_date") or now_cn().date().isoformat()
     sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else []
-    if not sym_list:
-        with sqlite3.connect(str(container.kline_db_path), timeout=5.0) as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT symbol FROM limit_board_daily ORDER BY trade_date DESC LIMIT 50"
-            ).fetchall()
-            sym_list = [str(r[0]) for r in rows if r and r[0]]
-    report = await asyncio.to_thread(
-        microstructure_quality_report, container.kline_db_path, sym_list, dt
-    )
+    db_path = container.kline_db_path
+
+    def _run() -> dict[str, Any]:
+        from strategy.first_limit_alpha.microstructure_features import (
+            microstructure_quality_report,
+        )
+
+        target_symbols = list(sym_list)
+        if not target_symbols:
+            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT symbol FROM limit_board_daily ORDER BY trade_date DESC LIMIT 50"
+                ).fetchall()
+                target_symbols = [str(r[0]) for r in rows if r and r[0]]
+        return microstructure_quality_report(db_path, target_symbols, dt)
+
+    try:
+        report = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "微观结构质量报告暂时不可用",
+            exc,
+            status_code=500,
+            logger=log,
+            context="microstructure quality failed",
+        )
     return report
 
 
@@ -205,19 +304,44 @@ class LabelBuildRequest(BaseModel):
 async def post_daban_labels_build(
     req: LabelBuildRequest,
     container: ServiceContainer = Depends(get_container),
-) -> dict[str, Any]:
+) -> Any:
     """#23：构建打板可执行标签数据集并返回分布报告。"""
-    from strategy.first_limit_alpha.label_engine import build_executable_label_dataset
+    start_d = _parse_optional_date(req.start_date, "start_date")
+    end_d = _parse_optional_date(req.end_date, "end_date")
+    if start_d and end_d and start_d > end_d:
+        raise HTTPException(status_code=400, detail="start_date 不能晚于 end_date")
 
-    res = await asyncio.to_thread(
-        build_executable_label_dataset,
-        container.kline_db_path,
-        None,
-        mode=req.mode,
-        start_date=req.start_date,
-        end_date=req.end_date,
-        symbols=req.symbols,
-    )
+    try:
+        from strategy.first_limit_alpha.label_engine import (
+            SAMPLE_MODES,
+            build_executable_label_dataset,
+        )
+
+        if req.mode not in SAMPLE_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"mode 仅支持: {', '.join(SAMPLE_MODES)}",
+            )
+
+        res = await asyncio.to_thread(
+            build_executable_label_dataset,
+            container.kline_db_path,
+            None,
+            mode=req.mode,
+            start_date=start_d,
+            end_date=end_d,
+            symbols=req.symbols,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "打板标签构建失败，请稍后重试",
+            exc,
+            status_code=500,
+            logger=log,
+            context="daban labels build failed",
+        )
     summary = {k: v for k, v in res.items() if k != "frame"}
     frame = res.get("frame")
     summary["row_count"] = int(len(frame)) if isinstance(frame, pd.DataFrame) else 0
@@ -230,54 +354,69 @@ class ValidationRunRequest(BaseModel):
 
 
 @router.post("/daban/validation/run")
-async def post_daban_validation_run(req: ValidationRunRequest) -> dict[str, Any]:
+async def post_daban_validation_run(req: ValidationRunRequest) -> Any:
     """#36：运行序列与多模态模型增量验证（基于 Synthetic/Panel 契约）。"""
-    from strategy.model_validation.cli import (
-        GateConfig,
-        ModelSpec,
-        ROLE_BASELINE,
-        ROLE_CANDIDATE,
-        SCENARIOS,
-        SyntheticConfig,
-        ValidationConfig,
-        WalkForwardConfig,
-        make_synthetic_panel,
-        run_validation,
-    )
-
-    if req.scenario not in SCENARIOS:
-        raise HTTPException(
-            status_code=400, detail=f"scenario 仅支持: {', '.join(SCENARIOS)}"
+    try:
+        from strategy.model_validation.cli import (
+            GateConfig,
+            ModelSpec,
+            ROLE_BASELINE,
+            ROLE_CANDIDATE,
+            SCENARIOS,
+            SyntheticConfig,
+            ValidationConfig,
+            WalkForwardConfig,
+            make_synthetic_panel,
+            run_validation,
         )
-    panel = make_synthetic_panel(
-        SyntheticConfig(scenario=req.scenario, n_dates=req.n_dates)  # type: ignore[arg-type]
-    )
-    cfg = ValidationConfig(
-        seed=42,
-        label_horizon=2,
-        top_k=5,
-        walk_forward=WalkForwardConfig(
-            test_size=6, train_size=20, embargo=1, max_folds=3
-        ),
-        gate=GateConfig(min_windows=3),
-        models=(
-            ModelSpec(
-                "tabular_baseline",
-                ROLE_BASELINE,
-                "RidgeTabularModel",
-                {"name": "tabular_baseline"},
-            ),
-            ModelSpec(
-                "sequence_candidate",
-                ROLE_CANDIDATE,
-                "SequenceTemporalModel",
-                {"name": "sequence_candidate"},
-            ),
-        ),
-        data_version=f"synthetic:{req.scenario}",
-        feature_version="synthetic:v0",
-    )
-    report = await asyncio.to_thread(run_validation, panel, cfg)
+
+        if req.scenario not in SCENARIOS:
+            raise HTTPException(
+                status_code=400, detail=f"scenario 仅支持: {', '.join(SCENARIOS)}"
+            )
+
+        def _run() -> Any:
+            panel = make_synthetic_panel(
+                SyntheticConfig(scenario=req.scenario, n_dates=req.n_dates)  # type: ignore[arg-type]
+            )
+            cfg = ValidationConfig(
+                seed=42,
+                label_horizon=2,
+                top_k=5,
+                walk_forward=WalkForwardConfig(
+                    test_size=6, train_size=20, embargo=1, max_folds=3
+                ),
+                gate=GateConfig(min_windows=3),
+                models=(
+                    ModelSpec(
+                        "tabular_baseline",
+                        ROLE_BASELINE,
+                        "RidgeTabularModel",
+                        {"name": "tabular_baseline"},
+                    ),
+                    ModelSpec(
+                        "sequence_candidate",
+                        ROLE_CANDIDATE,
+                        "SequenceTemporalModel",
+                        {"name": "sequence_candidate"},
+                    ),
+                ),
+                data_version=f"synthetic:{req.scenario}",
+                feature_version="synthetic:v0",
+            )
+            return run_validation(panel, cfg)
+
+        report = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 脱敏内部异常
+        return error_detail(
+            "模型增量验证执行失败，请稍后重试",
+            exc,
+            status_code=500,
+            logger=log,
+            context="daban validation run failed",
+        )
     return {
         "scenario": req.scenario,
         "overall_decision": getattr(report, "overall_decision", "reject"),

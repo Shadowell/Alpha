@@ -4,7 +4,7 @@ import asyncio
 import logging
 import math
 import time
-from datetime import datetime
+from datetime import date, timedelta
 from typing import Any
 
 import pandas as pd
@@ -12,8 +12,9 @@ import pandas as pd
 from app.services.data_provider import AkshareDataProvider, normalize_symbol
 from app.services.kline_store import KlineSQLiteStore
 from app.services.kronos_predict_service import KronosPredictService
+from app.services.pool_transition import buy_pool_full_message, validate_pool_transition
 from app.services.sqlite_store import SQLiteStateStore
-from app.services.time_utils import now_cn
+from app.services.time_utils import now_cn, parse_cn_datetime
 from app.services.trading_day_utils import (
     count_missing_trading_days,
     latest_trade_date_on_or_before,
@@ -31,8 +32,11 @@ log = logging.getLogger(__name__)
 POOL_CANDIDATE = "candidate"
 POOL_FOCUS = "focus"
 POOL_BUY = "buy"
+VALID_POOLS = (POOL_CANDIDATE, POOL_FOCUS, POOL_BUY)
 STATE_KEY = "hot_stock_ai"
 DISCUSSION_STATE_KEY = "hot_stock_ai_tradingagents_discussions"
+DISCUSSION_CACHE_MAX_AGE_DAYS = 7
+DISCUSSION_CACHE_MAX_ITEMS = 200
 
 # Issue #51：仅允许「缓存恰好差决策当日一个交易日」且实时 bar 可验证时追加合成当日 bar；
 # 其余落后情形（>1 个交易日、或昨收校验不过）直接跳过该股并计入 skipped_stale，绝不混算。
@@ -183,38 +187,59 @@ class HotStockAIService:
     def move_pool(self, symbol: str, target_pool: str) -> dict[str, Any]:
         clean_symbol = normalize_symbol(symbol)
         target = str(target_pool or "").strip()
-        if target not in {POOL_CANDIDATE, POOL_FOCUS, POOL_BUY}:
-            raise ValueError("invalid target pool")
+        if target not in VALID_POOLS:
+            decision = validate_pool_transition(POOL_CANDIDATE, target)
+            raise ValueError(decision.message)
 
         pools = self._snapshot.setdefault(
             "pools",
             {POOL_CANDIDATE: [], POOL_FOCUS: [], POOL_BUY: []},
         )
-        for pool_name in (POOL_CANDIDATE, POOL_FOCUS, POOL_BUY):
+        for pool_name in VALID_POOLS:
             pools.setdefault(pool_name, [])
 
+        current_pool: str | None = None
         moved: dict[str, Any] | None = None
-        for pool_name in (POOL_CANDIDATE, POOL_FOCUS, POOL_BUY):
-            remaining: list[dict[str, Any]] = []
+        for pool_name in VALID_POOLS:
             for item in pools.get(pool_name, []):
                 if normalize_symbol(item.get("symbol", "")) == clean_symbol:
+                    current_pool = pool_name
                     moved = dict(item)
-                else:
-                    remaining.append(item)
-            pools[pool_name] = remaining
+                    break
+            if moved is not None:
+                break
 
         if moved is None:
             for item in self._snapshot.get("entries", []):
                 if normalize_symbol(item.get("symbol", "")) == clean_symbol:
                     moved = dict(item)
+                    current_pool = str(item.get("pool") or POOL_CANDIDATE).strip()
                     break
 
         if moved is None:
             raise KeyError(clean_symbol)
 
+        decision = validate_pool_transition(current_pool, target)
+        if not decision.allowed:
+            raise ValueError(decision.message)
+
+        cfg = self.get_config()
+        max_buy = int(cfg["max_buy_pool_size"])
+        if target == POOL_BUY and current_pool != POOL_BUY:
+            if len(pools[POOL_BUY]) >= max_buy:
+                raise ValueError(buy_pool_full_message(max_buy))
+
+        for pool_name in VALID_POOLS:
+            pools[pool_name] = [
+                item
+                for item in pools.get(pool_name, [])
+                if normalize_symbol(item.get("symbol", "")) != clean_symbol
+            ]
+
+        moved_at = now_cn().isoformat()
         moved["pool"] = target
         moved["manual_pool"] = target
-        moved["manual_moved_at"] = now_cn().isoformat()
+        moved["manual_moved_at"] = moved_at
         pools[target].append(moved)
         pools[target].sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
 
@@ -222,23 +247,23 @@ class HotStockAIService:
             if normalize_symbol(item.get("symbol", "")) == clean_symbol:
                 item["pool"] = target
                 item["manual_pool"] = target
-                item["manual_moved_at"] = moved["manual_moved_at"]
+                item["manual_moved_at"] = moved_at
                 break
 
-        self._snapshot["updated_at"] = now_cn().isoformat()
+        self._snapshot["updated_at"] = moved_at
         self._snapshot.setdefault("meta", {})["manual_pool_moves"] = int(
             self._snapshot.get("meta", {}).get("manual_pool_moves", 0)
         ) + 1
         self._save_state()
-        return {"success": True, "message": "迁移成功", "snapshot": self.get_snapshot()}
+        return {"success": True, "message": decision.message, "snapshot": self.get_snapshot()}
 
     def is_stale(self) -> bool:
         cfg = self.get_config()
-        updated_at = str(self._snapshot.get("updated_at") or "")
+        updated_at = str(self._snapshot.get("updated_at") or "").strip()
         if not updated_at:
             return True
         try:
-            ts = datetime.fromisoformat(updated_at)
+            ts = parse_cn_datetime(updated_at)
         except Exception:
             return True
         age = (now_cn() - ts).total_seconds()
@@ -361,6 +386,14 @@ class HotStockAIService:
         prediction_available = any(item.get("predicted_kline") for item in entries)
         pred_missing_count = sum(1 for item in entries if not item.get("predicted_kline"))
         pools = self._build_pools(entries, cfg, prediction_available=prediction_available)
+        manual_overrides = self._extract_manual_pool_overrides(realtime_trade_date)
+        if manual_overrides:
+            pools = self._apply_manual_pool_overrides(
+                pools,
+                entries,
+                manual_overrides,
+                max_buy=int(cfg["max_buy_pool_size"]),
+            )
         valid_kline_dates = [d for d in seen_kline_dates if d]
         kline_max_date = max(valid_kline_dates) if valid_kline_dates else None
         trade_date = realtime_trade_date
@@ -441,11 +474,129 @@ class HotStockAIService:
         except Exception:
             return {}
 
-    def _save_discussion_cache(self, payload: dict[str, Any]) -> None:
+    def _save_discussion_cache(
+        self,
+        payload: dict[str, Any],
+        *,
+        reference_date: date | None = None,
+    ) -> None:
+        if not isinstance(payload, dict):
+            return
+        anchor_date = reference_date or now_cn().date()
+        pruned = self._prune_discussion_cache(payload, reference_date=anchor_date)
         try:
-            self.state_store.set_kv(DISCUSSION_STATE_KEY, payload)
+            self.state_store.set_kv(DISCUSSION_STATE_KEY, pruned)
         except Exception:
             pass
+
+    @staticmethod
+    def _prune_discussion_cache(
+        payload: dict[str, Any],
+        *,
+        reference_date: date,
+        max_age_days: int = DISCUSSION_CACHE_MAX_AGE_DAYS,
+        max_items: int = DISCUSSION_CACHE_MAX_ITEMS,
+    ) -> dict[str, Any]:
+        cutoff = reference_date - timedelta(days=max_age_days)
+        kept: list[tuple[str, int, str, Any]] = []
+        for idx, (raw_key, value) in enumerate(payload.items()):
+            key = str(raw_key)
+            prefix = key.split(":", 1)[0].strip()
+            sort_date = ""
+            try:
+                key_date = date.fromisoformat(prefix)
+            except ValueError:
+                key_date = None
+            if key_date is not None:
+                if key_date < cutoff:
+                    continue
+                sort_date = key_date.isoformat()
+            kept.append((sort_date, idx, key, value))
+        if len(kept) > max_items:
+            kept.sort(key=lambda item: (item[0], item[1]))
+            kept = kept[-max_items:]
+        return {key: value for _, _, key, value in kept}
+
+    def _extract_manual_pool_overrides(
+        self,
+        realtime_trade_date: str,
+    ) -> dict[str, tuple[str, str]]:
+        prev_snapshot = self._snapshot if isinstance(self._snapshot, dict) else {}
+        if str(prev_snapshot.get("trade_date") or "").strip() != realtime_trade_date:
+            return {}
+        overrides: dict[str, tuple[str, str]] = {}
+        for item in prev_snapshot.get("entries", []) or []:
+            if not isinstance(item, dict):
+                continue
+            sym = normalize_symbol(item.get("symbol", ""))
+            manual_pool = str(item.get("manual_pool") or "").strip()
+            if sym and manual_pool in VALID_POOLS:
+                overrides[sym] = (manual_pool, str(item.get("manual_moved_at") or ""))
+        prev_pools = prev_snapshot.get("pools") or {}
+        if isinstance(prev_pools, dict):
+            for pool_name in VALID_POOLS:
+                for item in prev_pools.get(pool_name, []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    sym = normalize_symbol(item.get("symbol", ""))
+                    manual_pool = str(item.get("manual_pool") or "").strip()
+                    if sym and manual_pool in VALID_POOLS:
+                        existing_moved_at = overrides[sym][1] if sym in overrides else ""
+                        moved_at = str(item.get("manual_moved_at") or "") or existing_moved_at
+                        overrides[sym] = (manual_pool, moved_at)
+        return overrides
+
+    @staticmethod
+    def _apply_manual_pool_overrides(
+        pools: dict[str, list[dict[str, Any]]],
+        entries: list[dict[str, Any]],
+        manual_overrides: dict[str, tuple[str, str]],
+        *,
+        max_buy: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        matched_entries: list[tuple[dict[str, Any], str, str]] = []
+        matched_symbols: set[str] = set()
+        for entry in entries:
+            sym = normalize_symbol(entry.get("symbol", ""))
+            if sym in manual_overrides:
+                target_pool, moved_at = manual_overrides[sym]
+                matched_entries.append((entry, target_pool, moved_at))
+                matched_symbols.add(sym)
+
+        if not matched_entries:
+            return pools
+
+        for pool_name in VALID_POOLS:
+            pools[pool_name] = [
+                item
+                for item in pools.get(pool_name, [])
+                if normalize_symbol(item.get("symbol", "")) not in matched_symbols
+            ]
+
+        # 先恢复降级或迁入 candidate / focus 的标的，避免占用买入池配额
+        buy_requests: list[tuple[dict[str, Any], str]] = []
+        for entry, target_pool, moved_at in matched_entries:
+            if target_pool == POOL_BUY:
+                buy_requests.append((entry, moved_at))
+                continue
+            entry["pool"] = target_pool
+            entry["manual_pool"] = target_pool
+            if moved_at:
+                entry["manual_moved_at"] = moved_at
+            pools[target_pool].append(entry)
+
+        # 再按 entries 排序（高分优先）恢复买入池，遵守 max_buy_pool_size，超限降回 focus
+        for entry, moved_at in buy_requests:
+            effective_pool = POOL_BUY if len(pools[POOL_BUY]) < max_buy else POOL_FOCUS
+            entry["pool"] = effective_pool
+            entry["manual_pool"] = effective_pool
+            if moved_at:
+                entry["manual_moved_at"] = moved_at
+            pools[effective_pool].append(entry)
+
+        for pool_name in VALID_POOLS:
+            pools[pool_name].sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
+        return pools
 
     async def _attach_tradingagents_discussions(
         self,
@@ -504,7 +655,11 @@ class HotStockAIService:
                 failed += 1
                 item["tradingagents"] = {"status": "failed", "error": str(exc)}
 
-        self._save_discussion_cache(cache)
+        try:
+            ref_date = date.fromisoformat(trade_date[:10])
+        except ValueError:
+            ref_date = now_cn().date()
+        self._save_discussion_cache(cache, reference_date=ref_date)
         return {"discussed_count": discussed_count, "cache_hits": cache_hits, "failed": failed}
 
     @staticmethod
@@ -726,14 +881,19 @@ class HotStockAIService:
             score = float(item.get("score", 0.0))
             if score >= float(cfg["threshold_buy"]):
                 if len(pools[POOL_BUY]) < max_buy:
+                    item["pool"] = POOL_BUY
                     pools[POOL_BUY].append(item)
                 else:
+                    item["pool"] = POOL_FOCUS
                     pools[POOL_FOCUS].append(item)
             elif score >= float(cfg["threshold_focus"]):
+                item["pool"] = POOL_FOCUS
                 pools[POOL_FOCUS].append(item)
             elif score >= float(cfg["threshold_candidate"]):
+                item["pool"] = POOL_CANDIDATE
                 pools[POOL_CANDIDATE].append(item)
             elif item.get("tradingagents", {}).get("status") == "ok":
+                item["pool"] = POOL_CANDIDATE
                 pools[POOL_CANDIDATE].append(item)
         return pools
 
@@ -751,12 +911,16 @@ class HotStockAIService:
             score = float(item.get("score", 0.0))
             if score < floor:
                 if item.get("tradingagents", {}).get("status") == "ok":
+                    item["pool"] = POOL_CANDIDATE
                     pools[POOL_CANDIDATE].append(item)
                 continue
             if idx < buy_take:
+                item["pool"] = POOL_BUY
                 pools[POOL_BUY].append(item)
             elif idx < focus_end:
+                item["pool"] = POOL_FOCUS
                 pools[POOL_FOCUS].append(item)
             else:
+                item["pool"] = POOL_CANDIDATE
                 pools[POOL_CANDIDATE].append(item)
         return pools

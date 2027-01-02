@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
-from app.services.hot_stock_ai_service import HotStockAIService
+from app.services.hot_stock_ai_service import (
+    DISCUSSION_CACHE_MAX_ITEMS,
+    HotStockAIService,
+)
+from app.services.pool_transition import INVALID_TARGET_MESSAGE, buy_pool_full_message
 from app.services.sqlite_store import SQLiteStateStore
+from app.services.time_utils import now_cn
 
 # 固定「决策交易日」：与 FakeKlineStore 的 K 线末日对齐，保证 lag==0。
 FRESH_TRADE_DATE = "2026-04-24"
@@ -486,3 +493,213 @@ def test_hot_stock_ai_auto_light_run_reports_prediction_disabled(tmp_path: Path)
     assert meta["prediction_enabled"] is False
     assert meta["prediction_available"] is False
     assert meta["pool_tier_mode"] == "quantile_degraded"
+
+
+def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(tmp_path: Path):
+    """迁池必须逐级晋升（复用 pool_transition），跨级晋升与非法目标池均抛 ValueError 且不破坏原池。"""
+    service = HotStockAIService(
+        provider=FakeProvider(),
+        realtime_trade_date=FRESH_TRADE_DATE,
+        kline_store=FakeKlineStore(),
+        kronos_service=FakeKronos(),
+        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+    )
+    asyncio.run(service.run(trigger="manual"))
+
+    # 600003 在 candidate 池，禁止直接跨级迁到 buy 池
+    with pytest.raises(ValueError, match="禁止跨级晋升"):
+        service.move_pool("600003", "buy")
+
+    # 拒绝后 600003 仍安全留在 candidate 池
+    snap = service.get_snapshot()
+    assert any(item["symbol"] == "600003" for item in snap["pools"]["candidate"])
+    assert all(item["symbol"] != "600003" for item in snap["pools"]["buy"])
+
+    # 非法目标池
+    with pytest.raises(ValueError, match=INVALID_TARGET_MESSAGE):
+        service.move_pool("600003", "watch")
+
+    # 不存在的标的仍抛 KeyError
+    with pytest.raises(KeyError):
+        service.move_pool("999999", "focus")
+
+    # 逐级晋升 candidate -> focus -> buy 及降级 buy -> candidate 均合法
+    assert service.move_pool("600003", "focus")["success"] is True
+    assert service.move_pool("600003", "buy")["success"] is True
+    demoted = service.move_pool("600003", "candidate")
+    assert demoted["success"] is True
+    assert any(item["symbol"] == "600003" for item in demoted["snapshot"]["pools"]["candidate"])
+
+
+def test_hot_stock_ai_move_rejects_when_buy_pool_full(tmp_path: Path):
+    """买入池达到 max_buy_pool_size 上限时拒绝新标的迁入，已在买入池的同级幂等仍放行。"""
+    service = HotStockAIService(
+        provider=FakeProvider(),
+        realtime_trade_date=FRESH_TRADE_DATE,
+        kline_store=FakeKlineStore(),
+        kronos_service=FakeKronos(),
+        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+    )
+    service.update_config({"max_buy_pool_size": 1})
+    asyncio.run(service.run(trigger="manual"))
+
+    # 此时 600001 在 buy（已满 1 只），600002 在 focus
+    with pytest.raises(ValueError) as exc_info:
+        service.move_pool("600002", "buy")
+    assert str(exc_info.value) == buy_pool_full_message(1)
+
+    snap = service.get_snapshot()
+    assert len(snap["pools"]["buy"]) == 1
+    assert snap["pools"]["buy"][0]["symbol"] == "600001"
+    assert any(item["symbol"] == "600002" for item in snap["pools"]["focus"])
+
+    # 已在买入池的 600001 同级幂等迁移仍允许
+    idem = service.move_pool("600001", "buy")
+    assert idem["success"] is True
+    assert len(idem["snapshot"]["pools"]["buy"]) == 1
+
+
+def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(tmp_path: Path):
+    """同日自动刷新保留用户手动迁池与时间戳；进入 buy 池超限时降回 focus；跨日不继承。"""
+    service = HotStockAIService(
+        provider=FakeProvider(),
+        realtime_trade_date=FRESH_TRADE_DATE,
+        kline_store=FakeKlineStore(),
+        kronos_service=FakeKronos(),
+        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+    )
+    service.update_config({"max_buy_pool_size": 2})
+    asyncio.run(service.run(trigger="manual"))
+
+    # 用户手动：600003 candidate -> focus，600002 focus -> buy
+    moved_3 = service.move_pool("600003", "focus")
+    moved_2 = service.move_pool("600002", "buy")
+    moved_at_3 = next(
+        item["manual_moved_at"]
+        for item in moved_3["snapshot"]["entries"]
+        if item["symbol"] == "600003"
+    )
+    moved_at_2 = next(
+        item["manual_moved_at"]
+        for item in moved_2["snapshot"]["entries"]
+        if item["symbol"] == "600002"
+    )
+
+    # 同日自动刷新（light_auto 降级分位数分层）不应覆盖手动迁池结果
+    asyncio.run(service.run(trigger="auto"))
+    snap = service.get_snapshot()
+    buy_syms = [item["symbol"] for item in snap["pools"]["buy"]]
+    focus_syms = [item["symbol"] for item in snap["pools"]["focus"]]
+    cand_syms = [item["symbol"] for item in snap["pools"]["candidate"]]
+
+    assert "600002" in buy_syms
+    assert "600003" in focus_syms
+    assert "600003" not in cand_syms
+    # 每只标的只出现在一个池中
+    assert len(buy_syms) + len(focus_syms) + len(cand_syms) == len(set(buy_syms + focus_syms + cand_syms))
+    entry_3 = next(item for item in snap["entries"] if item["symbol"] == "600003")
+    entry_2 = next(item for item in snap["entries"] if item["symbol"] == "600002")
+    assert entry_3["manual_pool"] == "focus"
+    assert entry_3["manual_moved_at"] == moved_at_3
+    assert entry_2["manual_pool"] == "buy"
+    assert entry_2["manual_moved_at"] == moved_at_2
+
+    # 调小 max_buy_pool_size=1 后再同日刷新：系统排第 1 的 600001 占满 buy，手动迁入 buy 的 600002 超限降回 focus
+    service.update_config({"max_buy_pool_size": 1})
+    asyncio.run(service.run(trigger="auto"))
+    snap_capped = service.get_snapshot()
+    assert len(snap_capped["pools"]["buy"]) == 1
+    assert snap_capped["pools"]["buy"][0]["symbol"] == "600001"
+    assert any(item["symbol"] == "600002" for item in snap_capped["pools"]["focus"])
+    assert all(item["symbol"] != "600002" for item in snap_capped["pools"]["buy"])
+
+    # 跨交易日刷新不继承前一日手动迁池
+    service._snapshot["trade_date"] = "2026-04-23"
+    asyncio.run(service.run(trigger="manual"))
+    snap_next = service.get_snapshot()
+    assert snap_next["pools"]["candidate"][0]["symbol"] == "600003"
+    assert "manual_pool" not in next(item for item in snap_next["entries"] if item["symbol"] == "600003")
+
+
+def test_hot_stock_ai_discussion_cache_prunes_expired_and_oversized(tmp_path: Path):
+    """讨论缓存保存时自动清理超过 7 天的过期记录，且超过 200 条仅保留最近 200 条。"""
+    service = HotStockAIService(
+        provider=FakeProvider(),
+        realtime_trade_date=FRESH_TRADE_DATE,
+        kline_store=FakeKlineStore(),
+        kronos_service=FakeKronos(),
+        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+    )
+    anchor = date(2026, 4, 24)
+    expired_8d = (anchor - timedelta(days=8)).isoformat()
+    expired_30d = (anchor - timedelta(days=30)).isoformat()
+    boundary_7d = (anchor - timedelta(days=7)).isoformat()
+    today = anchor.isoformat()
+
+    raw_cache = {
+        f"{expired_30d}:600001:deepseek:chat:reasoner": {"decision": "OLD30"},
+        f"{expired_8d}:600002:deepseek:chat:reasoner": {"decision": "OLD8"},
+        f"{boundary_7d}:600003:deepseek:chat:reasoner": {"decision": "KEEP7"},
+        f"{today}:600004:deepseek:chat:reasoner": {"decision": "KEEP0"},
+    }
+    service._save_discussion_cache(raw_cache, reference_date=anchor)
+    loaded = service._load_discussion_cache()
+
+    assert f"{expired_30d}:600001:deepseek:chat:reasoner" not in loaded
+    assert f"{expired_8d}:600002:deepseek:chat:reasoner" not in loaded
+    assert f"{boundary_7d}:600003:deepseek:chat:reasoner" in loaded
+    assert f"{today}:600004:deepseek:chat:reasoner" in loaded
+
+    # 构造 250 条 7 天内记录（较新日期先插入，较旧日期后插入），验证按日期优先保留最近 200 条
+    oversized: dict[str, dict] = {}
+    recent_day = anchor.isoformat()
+    older_day = (anchor - timedelta(days=3)).isoformat()
+    for i in range(150):
+        oversized[f"{recent_day}:60{i:04d}:deepseek:chat:reasoner"] = {"idx": i}
+    for i in range(100):
+        oversized[f"{older_day}:00{i:04d}:deepseek:chat:reasoner"] = {"idx": i}
+
+    service._save_discussion_cache(oversized, reference_date=anchor)
+    pruned = service._load_discussion_cache()
+
+    assert len(pruned) == DISCUSSION_CACHE_MAX_ITEMS
+    # 150 条较新日期全部保留
+    for i in range(150):
+        assert f"{recent_day}:60{i:04d}:deepseek:chat:reasoner" in pruned
+    # 较旧日期仅保留较晚的 50 条（50..99），早期的 0..49 被裁掉
+    for i in range(50):
+        assert f"{older_day}:00{i:04d}:deepseek:chat:reasoner" not in pruned
+    for i in range(50, 100):
+        assert f"{older_day}:00{i:04d}:deepseek:chat:reasoner" in pruned
+
+    # 默认不传 reference_date 时按 now_cn().date() 清理超过 7 天的过期记录
+    now_today = now_cn().date()
+    default_old = f"{(now_today - timedelta(days=9)).isoformat()}:600001:deepseek:chat:reasoner"
+    default_now = f"{now_today.isoformat()}:600001:deepseek:chat:reasoner"
+    service._save_discussion_cache({default_old: {"v": 1}, default_now: {"v": 2}})
+    loaded_default = service._load_discussion_cache()
+    assert default_old not in loaded_default
+    assert default_now in loaded_default
+
+
+def test_hot_stock_ai_is_stale_handles_naive_timestamps(tmp_path: Path):
+    """is_stale() 使用 parse_cn_datetime，安全兼容历史 naive 时间戳而不抛 TypeError。"""
+    service = HotStockAIService(
+        provider=FakeProvider(),
+        realtime_trade_date=FRESH_TRADE_DATE,
+        kline_store=FakeKlineStore(),
+        kronos_service=FakeKronos(),
+        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+    )
+    service.update_config({"refresh_interval_minutes": 5})
+
+    fresh_naive = (now_cn() - timedelta(seconds=30)).replace(tzinfo=None).isoformat()
+    service._snapshot["updated_at"] = fresh_naive
+    assert service.is_stale() is False
+
+    old_naive = (now_cn() - timedelta(minutes=10)).replace(tzinfo=None).isoformat()
+    service._snapshot["updated_at"] = old_naive
+    assert service.is_stale() is True
+
+    service._snapshot["updated_at"] = "not-a-timestamp"
+    assert service.is_stale() is True

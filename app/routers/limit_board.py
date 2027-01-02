@@ -43,7 +43,10 @@ _BOARDS = ("U", "D", "Z")
 
 
 def _service(container: ServiceContainer) -> LimitBoardService:
-    return container.limit_board_service
+    service = getattr(container, "limit_board_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="LimitBoardService 未初始化")
+    return service
 
 
 def _normalize_trade_date(value: str) -> str:
