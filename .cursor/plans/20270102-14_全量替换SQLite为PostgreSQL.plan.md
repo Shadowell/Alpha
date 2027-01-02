@@ -41,9 +41,9 @@ Alpha 当前依赖 4 个本地 SQLite 数据库（`funnel_state.db` 10 表、`ma
   - 更新 `docker-compose.yml`（新增 `postgres:16-alpine`，内网通信不占宿主机 5432）、`Dockerfile`（补 `postgresql-client`）、`.env.example`、`deploy/deploy.sh`、`.github/workflows/{tests,e2e,model-tests,deploy}.yml`（增加 `services.postgres`）、`start.sh`/`stop.sh`/`restart.sh`、`AGENTS.md`、`README.md`。
   - 迁移并跑通 `tests/test_health.py`、`test_paths.py`、`test_p1_runtime_fixes.py`、`test_dependency_profiles.py`、`tests/benchmark_kronos.py`。
 
-- [ ] **Wave 3（`verifier` 终验与部署上线）**
-  - [x] 合并全部分支，跑通全仓 `ruff check app strategy scripts tests`、`ruff format --check`（14 文件）、`mypy`、`pytest`（1106 单元 + 84 API 回归）、零 `import sqlite3` 守卫断言及真实 `data/` 5,308,660 行 `migrate_sqlite_to_pg.py --verify` 端到端压测校验（46.7s 全绿）。
-  - [ ] 推送 `origin/main`，按生产停写窗口执行线上数据迁移、部署新版容器并完成冒烟验证。
+- [x] **Wave 3（终验与本地部署验收）**
+  - [x] 合并全部分支，跑通全仓 `ruff check app strategy scripts tests`、`ruff format --check`（14 文件）、`mypy`、`pytest`（1106 单元 + 84 API 回归）、零 `import sqlite3` 守卫断言及真实 `data/` 5,308,660 行 `migrate_sqlite_to_pg.py --verify` 端到端压测校验（46.7s 全绿），并推送至 `origin/main`。
+  - [x] 按用户明确指示**仅执行本地部署、不改动远程服务器**（tokyo 服务器原有 12 个容器完好未动、无 `/opt/alpha` 部署）：在本机 PostgreSQL 17（`127.0.0.1:5432/alpha`）完成建库、`data/` 5,308,660 行真实历史数据无损迁移与 `--verify` 强校验（49.5s，32 表 / 19 非空表，`failures=[]`），通过 `./start.sh`（`RELOAD=0`）启动本机 `http://127.0.0.1:18890` 并通过全部 9 项端点冒烟与日志核验（`GET /api/health` 全绿，520 万+ 行 K 线在线且已自动增量补齐至 `2026-12-31`）。
 
 ## 验收标准
 
@@ -51,7 +51,7 @@ Alpha 当前依赖 4 个本地 SQLite 数据库（`funnel_state.db` 10 表、`ma
 2. `ruff check app strategy tests` 0 errors，`ruff format --check` 白名单全过。
 3. 全部单元测试、PG 迁移测试及 `tests/test_api_regression.py` 在真实 PostgreSQL 上 100% 通过。
 4. `scripts/migrate_sqlite_to_pg.py --verify` 端到端通过（行数、金额校验和、JSON 文本、序列 `setval` 全部匹配）。
-5. 代码合并并推送 `origin/main`，线上服务切换至 PG 且 `/api/health` 与页面冒烟正常。
+5. 代码合并并推送 `origin/main`，按用户指示完成本机 PostgreSQL 部署与 530 万行历史数据迁移验收（未改动远程服务器），本机 `/api/health`、520 万+ 行 K 线统计与核心页面/API 冒烟全部通过。
 
 ## 风险与回滚
 
