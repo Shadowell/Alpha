@@ -2,15 +2,15 @@
 
 AkShare / Tushare 都是同步库，只能在子线程里跑。如果直接使用
 ``asyncio.to_thread``，它们会占用事件循环的默认线程池；上游无响应时线程
-会被长期占满，Kronos 推理和所有本地 ``to_thread`` 调用都会排队（见 issue #9）。
+会被长期占满，所有本地 ``to_thread`` 调用都会排队（见 issue #9）。
 
 这里把外部调用隔离到独立的有界线程池：
 
 * 超时可配置（``ALPHA_EXTERNAL_TIMEOUT_SECONDS``，默认 12 秒）；
 * 超时抛出可识别的 :class:`ExternalTimeoutError`（``TimeoutError`` 子类），
   调用方可以继续走既有降级路径；
-* 连续超时后按数据源熔断冷却（``ALPHA_EXTERNAL_BREAKER_THRESHOLD`` /
-  ``ALPHA_EXTERNAL_BREAKER_COOLDOWN_SECONDS``）；
+* 连续超时或代理/连接类网络故障后按数据源熔断冷却
+  （``ALPHA_EXTERNAL_BREAKER_THRESHOLD`` / ``ALPHA_EXTERNAL_BREAKER_COOLDOWN_SECONDS``）；
 * 每次调用记录结构化日志与进程内计数，便于 ``/api/health`` 或日志排查。
 
 由于超时只取消 asyncio future，工作线程本身仍会继续执行到返回为止；
@@ -110,8 +110,72 @@ def _get_executor() -> ThreadPoolExecutor:
 
 _stats_lock = threading.Lock()
 _stats: Counter[str] = Counter()
-# name -> (连续超时次数, 熔断截止 monotonic 时间)
+# name -> (连续失败次数, 熔断截止 monotonic 时间)
 _breaker_state: dict[str, tuple[int, float]] = {}
+
+_NETWORK_ERROR_TYPE_NAMES = frozenset(
+    {
+        "ProxyError",
+        "ConnectionError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ReadTimeoutError",
+        "TimeoutError",
+        "RemoteDisconnected",
+        "SSLError",
+        "OSError",
+        "MaxRetryError",
+        "NewConnectionError",
+        "ProtocolError",
+        "ChunkedEncodingError",
+        "BadStatusLine",
+        "IncompleteRead",
+        "URLError",
+        "gaierror",
+        "NetworkError",
+        "RemoteProtocolError",
+        "PoolError",
+        "TimeoutException",
+    }
+)
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """判断异常（含异常链与嵌套参数）是否属于代理/连接/网络类故障（不硬依赖第三方包）。"""
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        if isinstance(cur, (ConnectionError, TimeoutError, OSError)):
+            return True
+        for cls in type(cur).__mro__:
+            if cls.__name__ in _NETWORK_ERROR_TYPE_NAMES:
+                return True
+
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
+
+
+def is_circuit_open(name: str) -> bool:
+    """只读检查指定数据源熔断器是否处于冷却打开状态（不递增统计计数）。"""
+    if not breaker_enabled():
+        return False
+    now = time.monotonic()
+    with _stats_lock:
+        failures, open_until = _breaker_state.get(name, (0, 0.0))
+    return bool(failures and open_until > now)
 
 
 def reset_external_io_state() -> None:
@@ -140,6 +204,7 @@ def _check_breaker(name: str) -> None:
     if not breaker_enabled():
         return
     now = time.monotonic()
+    remaining = 0.0
     with _stats_lock:
         failures, open_until = _breaker_state.get(name, (0, 0.0))
         if open_until > now:
@@ -147,7 +212,7 @@ def _check_breaker(name: str) -> None:
             remaining = open_until - now
     if failures and open_until > now:
         logger.warning(
-            "external_circuit_open name=%s remaining_s=%.1f consecutive_timeouts=%d",
+            "external_circuit_open name=%s remaining_s=%.1f consecutive_failures=%d",
             name,
             remaining,
             failures,
@@ -166,7 +231,7 @@ def _record_timeout(name: str, timeout: float, elapsed: float) -> None:
             _stats[f"{name}|breaker_trips"] += 1
         _breaker_state[name] = (failures, open_until)
     logger.warning(
-        "external_timeout name=%s timeout_s=%.2f elapsed_s=%.2f consecutive_timeouts=%d",
+        "external_timeout name=%s timeout_s=%.2f elapsed_s=%.2f consecutive_failures=%d",
         name,
         timeout,
         elapsed,
@@ -182,17 +247,40 @@ def _record_success(name: str) -> None:
 
 
 def _record_error(name: str, exc: BaseException) -> None:
+    network_err = is_network_error(exc)
+    now = time.monotonic()
+    failures = 0
+    tripped = False
     with _stats_lock:
         _stats[f"{name}|errors"] += 1
-        # 非超时错误说明数据源有响应，重置连续超时计数。
-        if name in _breaker_state:
-            _breaker_state[name] = (0, 0.0)
-    logger.warning(
-        "external_error name=%s error=%s message=%s",
-        name,
-        type(exc).__name__,
-        str(exc)[:200],
-    )
+        if network_err:
+            failures, open_until = _breaker_state.get(name, (0, 0.0))
+            failures += 1
+            if breaker_enabled() and failures >= breaker_threshold():
+                open_until = now + breaker_cooldown_seconds()
+                _stats[f"{name}|breaker_trips"] += 1
+                tripped = True
+            _breaker_state[name] = (failures, open_until)
+        else:
+            # 非网络/非超时错误（如解析异常）说明上游有响应，重置连续失败计数。
+            if name in _breaker_state:
+                _breaker_state[name] = (0, 0.0)
+    if network_err:
+        logger.warning(
+            "external_network_error name=%s error=%s consecutive_failures=%d breaker_tripped=%s message=%s",
+            name,
+            type(exc).__name__,
+            failures,
+            tripped,
+            str(exc)[:200],
+        )
+    else:
+        logger.warning(
+            "external_error name=%s error=%s message=%s",
+            name,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
 
 
 async def run_blocking(
@@ -205,7 +293,7 @@ async def run_blocking(
     """在线程池中执行同步函数，并施加超时。
 
     与 ``asyncio.to_thread`` 的区别：使用独立的有界线程池，坏掉的数据源不会
-    占满默认执行器（Kronos / 本地 SQLite 仍可用）。超时抛出
+    占满默认执行器（本地 PG 与其他异步任务仍可用）。超时抛出
     :class:`ExternalTimeoutError`，调用方捕获后走降级路径。
     """
     _check_breaker(name)

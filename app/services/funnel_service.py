@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +26,7 @@ from app.services.concept_engine import (
     map_stock_concepts,
 )
 from app.services.data_provider import AkshareDataProvider, normalize_symbol
-from app.services.market_session import resolve_market_session
+from app.services.market_session import build_session_payload, resolve_market_session
 from app.services.pool_transition import (
     INVALID_TARGET_MESSAGE,
     MISSING_ENTRY_MESSAGE,
@@ -35,6 +37,20 @@ from app.services.pool_transition import (
 from app.services.strategy_engine import apply_transition_rules, compute_intraday_score, get_last_n_trade_window
 from app.services.sqlite_store import SQLiteStateStore
 from app.services.time_utils import elapsed_market_ratio, is_after_close, now_cn, parse_cn_datetime
+
+logger = logging.getLogger("alpha.funnel")
+
+DEFAULT_FOREGROUND_REFRESH_TIMEOUT_SECONDS = 4.0
+
+
+def _foreground_refresh_timeout_seconds() -> float:
+    raw = os.getenv("ALPHA_FOREGROUND_REFRESH_TIMEOUT_SECONDS")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_FOREGROUND_REFRESH_TIMEOUT_SECONDS
+    try:
+        return max(0.05, min(float(str(raw).strip()), 30.0))
+    except ValueError:
+        return DEFAULT_FOREGROUND_REFRESH_TIMEOUT_SECONDS
 
 
 class FunnelService:
@@ -55,6 +71,12 @@ class FunnelService:
         self.legacy_json_file = Path(legacy_json_path) if legacy_json_path else None
 
         self.lock = asyncio.Lock()
+        # 外部行情刷新独立串行/防重入锁与 single-flight 任务，严禁在持有 self.lock 时做任何外部 I/O
+        self._market_refresh_lock = asyncio.Lock()
+        self._hot_stocks_refresh_lock = asyncio.Lock()
+        self._concepts_refresh_lock = asyncio.Lock()
+        self._hot_stocks_refresh_task: asyncio.Task[bool] | None = None
+        self._concepts_refresh_task: asyncio.Task[bool] | None = None
         self.trade_date = now_cn().date().isoformat()
         self.entries: dict[str, dict[str, Any]] = {}
         self.hot_concepts: list[dict[str, Any]] = []
@@ -180,17 +202,18 @@ class FunnelService:
                 self._save_state()
 
     async def _warmup_name_cache(self) -> None:
-        """预热股票代码→名称映射：优先 provider 缓存；不足时从 entries 补齐。"""
+        """预热股票代码→名称映射：优先 provider 缓存；不足时从 entries 补齐（不在持锁期间做外部 I/O）。"""
         try:
             name_map = await self.provider.get_symbol_name_map(cache_ttl_seconds=3600)
         except Exception:
             name_map = {}
 
         merged: dict[str, str] = dict(name_map or {})
-        for symbol, entry in self.entries.items():
-            n = entry.get("name", "")
-            if n and n != symbol and symbol not in merged:
-                merged[symbol] = n
+        async with self.lock:
+            for symbol, entry in self.entries.items():
+                n = entry.get("name", "")
+                if n and n != symbol and symbol not in merged:
+                    merged[symbol] = n
 
         if merged:
             self.provider.symbol_name_cache = (now_cn(), merged)
@@ -198,26 +221,26 @@ class FunnelService:
     async def backfill_names(self) -> int:
         """刷新名称缓存，并把缺名 entries 回填。返回被回填数量。"""
         await self._warmup_name_cache()
-        filled = 0
         name_map: dict[str, str] = {}
         if self.provider.symbol_name_cache is not None:
             _, name_map = self.provider.symbol_name_cache
         if not name_map:
             return 0
-        for symbol, entry in self.entries.items():
-            current = entry.get("name", "")
-            if (not current or current == symbol) and symbol in name_map:
-                entry["name"] = name_map[symbol]
-                filled += 1
-        if filled > 0:
-            self._save_state()
+        filled = 0
+        async with self.lock:
+            for symbol, entry in self.entries.items():
+                current = entry.get("name", "")
+                if (not current or current == symbol) and symbol in name_map:
+                    entry["name"] = name_map[symbol]
+                    filled += 1
+            if filled > 0:
+                self._save_state()
         return filled
 
-    async def _refresh_scores_unlocked(self, symbol: str | None = None, force_concept_refresh: bool = False) -> None:
-        """Refresh scores. Caller MUST hold self.lock."""
-        snapshot = await self.provider.get_realtime_snapshot()
+    def _apply_snapshot_scores_unlocked(self, snapshot: pd.DataFrame, symbol: str | None = None) -> bool:
+        """纯内存评分与自动迁池计算。调用方必须持有 self.lock，且不执行任何外部 I/O。"""
         if snapshot.empty or not self.entries:
-            return
+            return False
 
         snap_idx = self._snapshot_index(snapshot)
         elapsed_ratio = elapsed_market_ratio(now_cn())
@@ -263,16 +286,32 @@ class FunnelService:
                     entry["recommended_pool"] = None
                     self._record_trigger(entry, f"自动迁池: {old_pool} -> {auto_move_to}", "info")
 
-        await self._refresh_market_panels_unlocked(force=force_concept_refresh)
         self.updated_at = now_cn().isoformat()
         self._save_state()
+        return True
 
     async def refresh_scores(self, symbol: str | None = None, force_concept_refresh: bool = False) -> None:
         async with self.lock:
-            await self._refresh_scores_unlocked(symbol, force_concept_refresh)
+            if not self.entries:
+                return
+            snapshot_trade_date = self.trade_date
+
+        # 无锁执行外部实时快照拉取，绝不阻塞 /api/funnel、/api/strategy/profile 等读路径
+        snapshot = await self.provider.get_realtime_snapshot()
+        if snapshot is None or snapshot.empty:
+            return
+
+        async with self.lock:
+            if self.trade_date != snapshot_trade_date or not self.entries:
+                return
+            applied = self._apply_snapshot_scores_unlocked(snapshot, symbol=symbol)
+        if not applied:
+            return
+
+        await self.refresh_market_panels(force=force_concept_refresh)
 
     async def _refresh_concepts_unlocked(self, force: bool = False) -> None:
-        """Refresh concepts. Caller MUST hold self.lock."""
+        """历史兼容入口（仅供外部已持锁单测调用）；内部请一律使用无锁 ``_refresh_concepts``。"""
         if self.frozen and is_after_close(now_cn()) and not force:
             return
 
@@ -296,31 +335,28 @@ class FunnelService:
         selected_symbols = {s for s, e in self.entries.items() if e.get("pool") in VALID_POOLS}
         self.hot_concepts = build_hot_concepts_payload(concept_heat_df, selected_symbols, stock_map, top_n=10)
 
-    async def _refresh_hot_stocks_unlocked(self, force: bool = False) -> None:
-        """Refresh hot stocks. Caller MUST hold self.lock."""
-        if not force and self.hot_stocks and not self._is_hot_stocks_stale(ttl_seconds=300):
-            return
-        hot_df = await self.provider.get_hot_stocks(top_n=30, cache_ttl_seconds=300)
-        if hot_df.empty:
-            return
+    def _build_hot_stock_items(self, hot_df: pd.DataFrame) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        has_10d_col = "change_10d_pct" in hot_df.columns
         for _, row in hot_df.iterrows():
+            symbol = str(row.get("symbol", ""))
+            latest_price = float(row.get("latest_price", 0.0))
+            if has_10d_col and pd.notna(row.get("change_10d_pct")):
+                cum_10d = round(float(row.get("change_10d_pct", 0.0)), 2)
+            else:
+                cum_10d = self._calc_hot_stock_10d_pct(symbol, latest_price)
             items.append(
                 {
                     "rank": int(row.get("rank", 0)),
-                    "symbol": str(row.get("symbol", "")),
+                    "symbol": symbol,
                     "name": str(row.get("name", "")),
-                    "latest_price": float(row.get("latest_price", 0.0)),
+                    "latest_price": latest_price,
                     "change_pct": float(row.get("change_pct", 0.0)),
                     "change_amount": float(row.get("change_amount", 0.0)),
-                    "cumulative_10d_pct": self._calc_hot_stock_10d_pct(
-                        str(row.get("symbol", "")),
-                        float(row.get("latest_price", 0.0)),
-                    ),
+                    "cumulative_10d_pct": cum_10d,
                 }
             )
-        self.hot_stocks = items
-        self.hot_stocks_updated_at = now_cn().isoformat()
+        return items
 
     def _calc_hot_stock_10d_pct(self, symbol: str, latest_price: float) -> float:
         store = getattr(self.provider, "kline_store", None)
@@ -341,14 +377,171 @@ class FunnelService:
         except Exception:
             return 0.0
 
+    def _is_task_active(self, task: asyncio.Task[bool] | None) -> bool:
+        if task is None or task.done():
+            return False
+        try:
+            return task.get_loop() is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    async def _do_refresh_concepts(self, force: bool = False) -> bool:
+        """短锁读取状态 → 无锁拉取概念热度 → 短锁原子写回。"""
+        async with self.lock:
+            if self.frozen and is_after_close(now_cn()) and not force:
+                return False
+            snapshot_trade_date = self.trade_date
+            symbols = set(self.entries.keys())
+            existing_candidates = {
+                s: list(e.get("concept_candidates", []))
+                for s, e in self.entries.items()
+            }
+
+        concept_heat_df = await build_concept_heat(self.provider, top_n=120)
+        if concept_heat_df is None or concept_heat_df.empty:
+            print("[funnel] concept refresh skipped: empty concept source")
+            return False
+
+        data_source = str(concept_heat_df.get("数据源", pd.Series(["em"])).iloc[0]).lower()
+        if data_source == "em":
+            stock_map = await map_stock_concepts(self.provider, symbols, concept_heat_df)
+        else:
+            stock_map = existing_candidates
+
+        async with self.lock:
+            if self.trade_date != snapshot_trade_date:
+                return False
+            if data_source == "em":
+                for symbol, entry in self.entries.items():
+                    if symbol in stock_map:
+                        concepts = stock_map[symbol]
+                        entry["concept_candidates"] = concepts
+                        entry["concept_tags"] = build_top_tags(concepts, top_k=3)
+            current_stock_map = {
+                s: (
+                    stock_map[s]
+                    if (data_source == "em" and s in stock_map)
+                    else e.get("concept_candidates", [])
+                )
+                for s, e in self.entries.items()
+            }
+            selected_symbols = {s for s, e in self.entries.items() if e.get("pool") in VALID_POOLS}
+            self.hot_concepts = build_hot_concepts_payload(
+                concept_heat_df, selected_symbols, current_stock_map, top_n=10
+            )
+            self.updated_at = now_cn().isoformat()
+            self._save_state()
+        return True
+
+    async def _do_refresh_hot_stocks(self, force: bool = False) -> bool:
+        """短锁检查过期 → 无锁拉取热门股并计算 10 日涨幅 → 短锁原子写回。"""
+        async with self.lock:
+            if not force and self.hot_stocks and not self._is_hot_stocks_stale(ttl_seconds=300):
+                return False
+            snapshot_trade_date = self.trade_date
+
+        hot_df = await self.provider.get_hot_stocks(top_n=30, cache_ttl_seconds=300)
+        if hot_df is None or hot_df.empty:
+            return False
+        items = await asyncio.to_thread(self._build_hot_stock_items, hot_df)
+        if not items:
+            return False
+
+        async with self.lock:
+            if self.trade_date != snapshot_trade_date:
+                return False
+            self.hot_stocks = items
+            self.hot_stocks_updated_at = now_cn().isoformat()
+            self._save_state()
+        return True
+
+    def _ensure_concepts_refresh_task(self, force: bool = False) -> asyncio.Task[bool]:
+        if self._is_task_active(self._concepts_refresh_task):
+            assert self._concepts_refresh_task is not None
+            return self._concepts_refresh_task
+
+        async def _runner() -> bool:
+            try:
+                async with self._concepts_refresh_lock:
+                    return await self._do_refresh_concepts(force=force)
+            except Exception as exc:
+                logger.warning("concepts refresh failed: %s", exc)
+                return False
+            finally:
+                if self._concepts_refresh_task is asyncio.current_task():
+                    self._concepts_refresh_task = None
+
+        task = asyncio.create_task(_runner(), name="funnel-refresh-concepts")
+        self._concepts_refresh_task = task
+        return task
+
+    def _ensure_hot_stocks_refresh_task(self, force: bool = False) -> asyncio.Task[bool]:
+        if self._is_task_active(self._hot_stocks_refresh_task):
+            assert self._hot_stocks_refresh_task is not None
+            return self._hot_stocks_refresh_task
+
+        async def _runner() -> bool:
+            try:
+                async with self._hot_stocks_refresh_lock:
+                    return await self._do_refresh_hot_stocks(force=force)
+            except Exception as exc:
+                logger.warning("hot_stocks refresh failed: %s", exc)
+                return False
+            finally:
+                if self._hot_stocks_refresh_task is asyncio.current_task():
+                    self._hot_stocks_refresh_task = None
+
+        task = asyncio.create_task(_runner(), name="funnel-refresh-hot-stocks")
+        self._hot_stocks_refresh_task = task
+        return task
+
+    async def _refresh_concepts(self, force: bool = False) -> bool:
+        async with self.lock:
+            if not force and self.frozen and is_after_close(now_cn()):
+                return False
+        task = self._ensure_concepts_refresh_task(force=force)
+        return await asyncio.shield(task)
+
+    async def _refresh_hot_stocks(self, force: bool = False) -> bool:
+        async with self.lock:
+            if not force and self.hot_stocks and not self._is_hot_stocks_stale(ttl_seconds=300):
+                return False
+        task = self._ensure_hot_stocks_refresh_task(force=force)
+        return await asyncio.shield(task)
+
     async def _refresh_market_panels_unlocked(self, force: bool = False) -> None:
-        """Refresh market panels. Caller MUST hold self.lock."""
-        await self._refresh_concepts_unlocked(force=force)
-        await self._refresh_hot_stocks_unlocked(force=force)
+        """历史兼容签名：委托给无锁面板刷新实现。"""
+        await self._refresh_concepts(force=force)
+        await self._refresh_hot_stocks(force=force)
 
     async def refresh_market_panels(self, force: bool = False) -> None:
-        async with self.lock:
+        if "_refresh_market_panels_unlocked" in self.__dict__:
             await self._refresh_market_panels_unlocked(force=force)
+            return
+        async with self._market_refresh_lock:
+            await self._refresh_concepts(force=force)
+            await self._refresh_hot_stocks(force=force)
+
+    async def _refresh_market_panels_bounded(self, force: bool = True) -> None:
+        """前台写操作后触发面板刷新：施加紧凑超时，超时降级为后台继续完成，不拖死接口。"""
+        if "_refresh_market_panels_unlocked" in self.__dict__:
+            await self._refresh_market_panels_unlocked(force=force)
+            return
+        timeout = _foreground_refresh_timeout_seconds()
+        tasks = [
+            self._ensure_concepts_refresh_task(force=force),
+            self._ensure_hot_stocks_refresh_task(force=force),
+        ]
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(asyncio.shield(t) for t in tasks), return_exceptions=True),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "market panels foreground refresh timed out after %.2fs; continuing in background",
+                timeout,
+            )
 
     async def move_pool(self, symbol: str, target_pool: str, note: str | None = None) -> MovePoolResponse:
         async with self.lock:
@@ -378,11 +571,11 @@ class FunnelService:
             entry["recommended_pool"] = None
             entry["updated_at"] = now_cn().isoformat()
             self._record_trigger(entry, note or decision.reason)
-
-            await self._refresh_market_panels_unlocked(force=True)
             self.updated_at = now_cn().isoformat()
             self._save_state()
-            return MovePoolResponse(success=True, message="迁移成功", symbol=symbol, pool=target_pool)
+
+        await self._refresh_market_panels_bounded(force=True)
+        return MovePoolResponse(success=True, message="迁移成功", symbol=symbol, pool=target_pool)
 
     def _build_enroll_entry(
         self, symbol: str, name: str, source: str
@@ -441,11 +634,10 @@ class FunnelService:
                 pool=POOL_CANDIDATE,
             )
 
+        # 第一步：短锁预检，确认是否需要无锁查询股票字典
         async with self.lock:
-            entry = self.entries.get(clean_symbol)
-            created = False
-            if entry is None:
-                # 新入池先做层级预检：跨级请求直接拒绝且不创建条目，避免留下半成品。
+            need_name_lookup = clean_symbol not in self.entries
+            if need_name_lookup:
                 gate = validate_pool_transition(
                     POOL_CANDIDATE, clean_target or POOL_CANDIDATE
                 )
@@ -456,14 +648,33 @@ class FunnelService:
                         symbol=clean_symbol,
                         pool=POOL_CANDIDATE,
                     )
-                try:
-                    raw_map = await self.provider.get_symbol_name_map(
-                        cache_ttl_seconds=3600
-                    )
-                    name_map = dict(raw_map or {})
-                except Exception:
-                    name_map = {}
 
+        # 第二步：无锁查询股票名称字典（避免阻塞 self.lock）
+        name_map: dict[str, str] = {}
+        if need_name_lookup:
+            try:
+                raw_map = await self.provider.get_symbol_name_map(
+                    cache_ttl_seconds=3600
+                )
+                name_map = dict(raw_map or {})
+            except Exception:
+                name_map = {}
+
+        # 第三步：短锁原子入池与迁池落盘
+        async with self.lock:
+            entry = self.entries.get(clean_symbol)
+            created = False
+            if entry is None:
+                gate = validate_pool_transition(
+                    POOL_CANDIDATE, clean_target or POOL_CANDIDATE
+                )
+                if not gate.allowed:
+                    return PoolEnrollResponse(
+                        success=False,
+                        message=gate.message,
+                        symbol=clean_symbol,
+                        pool=POOL_CANDIDATE,
+                    )
                 if name_map and clean_symbol not in name_map:
                     return PoolEnrollResponse(
                         success=False,
@@ -528,18 +739,19 @@ class FunnelService:
                 message = "迁移成功" if moved else "已在目标池（幂等成功）"
 
             entry["updated_at"] = now_cn().isoformat()
-            if created or moved:
-                await self._refresh_market_panels_unlocked(force=True)
             self.updated_at = now_cn().isoformat()
             self._save_state()
-            return PoolEnrollResponse(
-                success=True,
-                message=message,
-                symbol=clean_symbol,
-                pool=final_pool,
-                created=created,
-                moved=moved,
-            )
+
+        if created or moved:
+            await self._refresh_market_panels_bounded(force=True)
+        return PoolEnrollResponse(
+            success=True,
+            message=message,
+            symbol=clean_symbol,
+            pool=final_pool,
+            created=created,
+            moved=moved,
+        )
 
     async def remove_pool(
         self, symbol: str, note: str | None = None
@@ -571,7 +783,16 @@ class FunnelService:
     async def recompute(self, symbol: str | None = None) -> None:
         async with self.lock:
             force_refresh = not (self.frozen and is_after_close(now_cn()))
-            await self._refresh_scores_unlocked(symbol=symbol, force_concept_refresh=force_refresh)
+        await self.refresh_scores(symbol=symbol, force_concept_refresh=force_refresh)
+
+    async def _resolve_market_session_fast(self) -> dict[str, Any]:
+        """无锁解析交易时段，带紧凑超时兜底，避免外部交易日历拖慢 /api/funnel。"""
+        budget = min(_foreground_refresh_timeout_seconds(), 2.0)
+        try:
+            return await asyncio.wait_for(resolve_market_session(self.provider), timeout=budget)
+        except Exception as exc:
+            logger.warning("resolve_market_session degraded to local fallback: %s", exc)
+            return build_session_payload()
 
     async def get_funnel(self, trade_date: str | None = None) -> FunnelResponse:
         async with self.lock:
@@ -610,18 +831,20 @@ class FunnelService:
                 "focus": len(pools[POOL_FOCUS]),
                 "buy": len(pools[POOL_BUY]),
             }
+            current_trade_date = self.trade_date
+            current_updated_at = self.updated_at
 
-            # #57：随漏斗响应附带服务端统一时段口径，前端状态灯/买卖闸门据此切换服务端口径。
-            session = await resolve_market_session(self.provider)
-            return FunnelResponse(
-                trade_date=self.trade_date,
-                updated_at=self.updated_at,
-                pools=pools,
-                stats=stats,
-                market_session=session["market_session"],
-                is_trading_day=session["is_trading_day"],
-                china_time=session["china_time"],
-            )
+        # #57：释放 self.lock 后再解析服务端统一时段口径，避免外部日历调用阻塞锁。
+        session = await self._resolve_market_session_fast()
+        return FunnelResponse(
+            trade_date=current_trade_date,
+            updated_at=current_updated_at,
+            pools=pools,
+            stats=stats,
+            market_session=session["market_session"],
+            is_trading_day=session["is_trading_day"],
+            china_time=session["china_time"],
+        )
 
     async def get_strategy_profile(self) -> dict[str, Any]:
         async with self.lock:
@@ -637,19 +860,35 @@ class FunnelService:
                     frozen=False,
                     items=[],
                 )
-            if not self.hot_concepts:
-                await self._refresh_concepts_unlocked(force=True)
-                self.updated_at = now_cn().isoformat()
-                self._save_state()
-            elif len(self.hot_concepts) > 10:
+            if len(self.hot_concepts) > 10:
                 self.hot_concepts = self.hot_concepts[:10]
                 self.updated_at = now_cn().isoformat()
                 self._save_state()
+            if self.hot_concepts:
+                return HotConceptResponse(
+                    trade_date=self.trade_date,
+                    updated_at=self.updated_at,
+                    frozen=self.frozen,
+                    items=list(self.hot_concepts),
+                )
+
+        # 内存中尚无概念快照时，无锁单飞触发刷新并施加紧凑超时（绝不阻塞 self.lock 或拖死前端 10s 超时）
+        task = self._ensure_concepts_refresh_task(force=True)
+        timeout = _foreground_refresh_timeout_seconds()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "get_hot_concepts foreground refresh timed out after %.2fs; returning cached snapshot",
+                timeout,
+            )
+
+        async with self.lock:
             return HotConceptResponse(
                 trade_date=self.trade_date,
                 updated_at=self.updated_at,
                 frozen=self.frozen,
-                items=self.hot_concepts,
+                items=list(self.hot_concepts[:10]),
             )
 
     async def get_hot_stocks(self, trade_date: str | None = None) -> HotStocksResponse:
@@ -661,14 +900,35 @@ class FunnelService:
                     frozen=False,
                     items=[],
                 )
-            if (not self.hot_stocks) or self._is_hot_stocks_stale(ttl_seconds=300):
-                await self._refresh_hot_stocks_unlocked(force=True)
-                self._save_state()
+            has_items = bool(self.hot_stocks)
+            is_stale = (not has_items) or self._is_hot_stocks_stale(ttl_seconds=300)
+            if has_items and (not is_stale or self._is_task_active(self._hot_stocks_refresh_task)):
+                return HotStocksResponse(
+                    trade_date=self.trade_date,
+                    updated_at=self.hot_stocks_updated_at,
+                    frozen=self.frozen,
+                    items=list(self.hot_stocks),
+                )
+            cached_count = len(self.hot_stocks)
+
+        # 无锁单飞触发刷新，并施加紧凑超时，超时立即返回已有缓存/空结构并记录降级
+        task = self._ensure_hot_stocks_refresh_task(force=True)
+        timeout = _foreground_refresh_timeout_seconds()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "get_hot_stocks foreground refresh timed out after %.2fs; returning cached snapshot (count=%d)",
+                timeout,
+                cached_count,
+            )
+
+        async with self.lock:
             return HotStocksResponse(
                 trade_date=self.trade_date,
                 updated_at=self.hot_stocks_updated_at,
                 frozen=self.frozen,
-                items=self.hot_stocks,
+                items=list(self.hot_stocks),
             )
 
     async def _get_latest_trade_date(self) -> str | None:
@@ -713,29 +973,29 @@ class FunnelService:
                 # 当前版本不保存历史池快照；历史日期明确返回 404，不能重置当前状态。
                 raise KeyError(symbol)
             entry = self.entries.get(symbol)
-            if entry:
-                entry_copy = dict(entry)
-            else:
-                # 股票不在漏斗池内：退化为基础详情（供缩量启动/热门个股等场景使用）
-                name = ""
-                try:
-                    name_map = await self.provider.get_symbol_name_map()
-                    name = name_map.get(symbol, "")
-                except Exception:
-                    pass
-                entry_copy = {
-                    "symbol": symbol,
-                    "name": name or symbol,
-                    "pool": "candidate",  # 非漏斗内：用 candidate 占位
-                    "score": 0.0,
-                    "recommended_pool": None,
-                    "score_breakdown": {},
-                    "metrics": {"external": True},
-                    "concept_tags": [],
-                    "concept_candidates": [],
-                    "trigger_log": [],
-                }
+            entry_copy = dict(entry) if entry else None
             current_trade_date = self.trade_date
+
+        if entry_copy is None:
+            # 股票不在漏斗池内：无锁解析名称并退化为基础详情（供缩量启动/热门个股等场景使用）
+            name = ""
+            try:
+                name_map = await self.provider.get_symbol_name_map()
+                name = name_map.get(symbol, "")
+            except Exception:
+                pass
+            entry_copy = {
+                "symbol": symbol,
+                "name": name or symbol,
+                "pool": "candidate",  # 非漏斗内：用 candidate 占位
+                "score": 0.0,
+                "recommended_pool": None,
+                "score_breakdown": {},
+                "metrics": {"external": True},
+                "concept_tags": [],
+                "concept_candidates": [],
+                "trigger_log": [],
+            }
 
         trade_days = await self.provider.get_trade_days()
         try:
@@ -804,20 +1064,20 @@ class FunnelService:
             if today != self.trade_date:
                 self._reset_state(today)
                 self._save_state()
-            hot_stocks_refreshed = False
-            if (not self.hot_stocks) or self._is_hot_stocks_stale(ttl_seconds=300):
-                await self._refresh_hot_stocks_unlocked(force=True)
-                self._save_state()
-                hot_stocks_refreshed = True
+            need_hot_stocks = (not self.hot_stocks) or self._is_hot_stocks_stale(ttl_seconds=300)
             has_entries = bool(self.entries)
             is_frozen = self.frozen
+
+        hot_stocks_refreshed = False
+        if need_hot_stocks:
+            hot_stocks_refreshed = await self._refresh_hot_stocks(force=True)
 
         if not has_entries and is_after_close(now_cn()):
             return hot_stocks_refreshed
 
         if not has_entries:
+            await self.refresh_market_panels(force=False)
             async with self.lock:
-                await self._refresh_market_panels_unlocked(force=False)
                 self.updated_at = now_cn().isoformat()
                 self._save_state()
             return hot_stocks_refreshed

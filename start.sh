@@ -14,6 +14,40 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
   echo "已加载 .env"
 fi
 
+# 默认将国内行情域名合并追加到 NO_PROXY / no_proxy，避免本机外网代理阻断东财/新浪/同花顺/Tushare
+ALPHA_MARKET_NO_PROXY="${ALPHA_MARKET_NO_PROXY:-1}"
+_market_no_proxy_flag="$(printf '%s' "$ALPHA_MARKET_NO_PROXY" | tr '[:upper:]' '[:lower:]')"
+if [[ "$_market_no_proxy_flag" != "0" && "$_market_no_proxy_flag" != "false" && "$_market_no_proxy_flag" != "no" && "$_market_no_proxy_flag" != "off" ]]; then
+  _domestic_no_proxy="localhost,127.0.0.1,::1,eastmoney.com,.eastmoney.com,push2.eastmoney.com,82.push2.eastmoney.com,10jqka.com.cn,.10jqka.com.cn,sina.com.cn,.sina.com.cn,sinajs.cn,.sinajs.cn,tushare.pro,.tushare.pro,gtimg.cn,.gtimg.cn"
+  _existing_raw=""
+  if [[ -n "${NO_PROXY:-}" && -n "${no_proxy:-}" ]]; then
+    _existing_raw="${NO_PROXY},${no_proxy}"
+  elif [[ -n "${NO_PROXY:-}" ]]; then
+    _existing_raw="${NO_PROXY}"
+  elif [[ -n "${no_proxy:-}" ]]; then
+    _existing_raw="${no_proxy}"
+  fi
+  if [[ "${NO_PROXY:-}" == "*" || "${no_proxy:-}" == "*" ]]; then
+    export NO_PROXY="*"
+    export no_proxy="*"
+  else
+    _merged_no_proxy=""
+    _combined_raw="${_existing_raw:+${_existing_raw},}${_domestic_no_proxy}"
+    IFS=',' read -r -a _no_proxy_parts <<< "$_combined_raw"
+    for _item in "${_no_proxy_parts[@]}"; do
+      _item="${_item#"${_item%%[![:space:]]*}"}"
+      _item="${_item%"${_item##*[![:space:]]}"}"
+      [[ -z "$_item" ]] && continue
+      case ",${_merged_no_proxy}," in
+        *",${_item},"*) ;;
+        *) _merged_no_proxy="${_merged_no_proxy:+${_merged_no_proxy},}${_item}" ;;
+      esac
+    done
+    export NO_PROXY="$_merged_no_proxy"
+    export no_proxy="$_merged_no_proxy"
+  fi
+fi
+
 PORT="${PORT:-18890}"
 HOST="${HOST:-127.0.0.1}"
 RELOAD="${RELOAD:-0}"

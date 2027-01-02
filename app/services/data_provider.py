@@ -5,13 +5,100 @@ from dataclasses import dataclass, field
 from datetime import datetime, time as dtime
 import os
 import re
+import threading
 from typing import Any
 
 import akshare as ak
 import pandas as pd
 
-from app.services.blocking_io import ExternalTimeoutError, external_timeout_seconds, run_blocking
+from app.services.blocking_io import (
+    ExternalCircuitOpenError,
+    ExternalTimeoutError,
+    external_timeout_seconds,
+    is_circuit_open,
+    is_network_error,
+    run_blocking,
+)
 from app.services.time_utils import now_cn
+
+DOMESTIC_MARKET_NO_PROXY_DOMAINS: tuple[str, ...] = (
+    "eastmoney.com",
+    ".eastmoney.com",
+    "push2.eastmoney.com",
+    "82.push2.eastmoney.com",
+    "10jqka.com.cn",
+    ".10jqka.com.cn",
+    "sina.com.cn",
+    ".sina.com.cn",
+    "sinajs.cn",
+    ".sinajs.cn",
+    "tushare.pro",
+    ".tushare.pro",
+    "gtimg.cn",
+    ".gtimg.cn",
+)
+
+_no_proxy_lock = threading.Lock()
+
+
+def _market_no_proxy_enabled() -> bool:
+    raw = os.getenv("ALPHA_MARKET_NO_PROXY")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def ensure_domestic_market_no_proxy() -> str:
+    """将国内行情域名合并进进程 ``NO_PROXY`` / ``no_proxy``（线程安全，不影响外网代理）。"""
+    if not _market_no_proxy_enabled():
+        return os.environ.get("NO_PROXY", "") or os.environ.get("no_proxy", "")
+    with _no_proxy_lock:
+        existing_entries: list[str] = []
+        seen: set[str] = set()
+        for key in ("NO_PROXY", "no_proxy"):
+            raw = os.environ.get(key, "")
+            for part in raw.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                lowered = item.lower()
+                if lowered not in seen:
+                    seen.add(lowered)
+                    existing_entries.append(item)
+        if existing_entries == ["*"]:
+            return "*"
+        for domain in DOMESTIC_MARKET_NO_PROXY_DOMAINS:
+            lowered = domain.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                existing_entries.append(domain)
+        merged = ",".join(existing_entries)
+        os.environ["NO_PROXY"] = merged
+        os.environ["no_proxy"] = merged
+        return merged
+
+
+def _is_proxy_error(exc: BaseException) -> bool:
+    """识别异常链中的 ProxyError，便于快速失败不再无意义重试或撞同一代理。"""
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        for cls in type(cur).__mro__:
+            if cls.__name__ == "ProxyError":
+                return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def _live_market_data_enabled() -> bool:
@@ -36,9 +123,16 @@ class AkshareDataProvider:
     realtime_snapshot_cache: tuple[datetime, pd.DataFrame] | None = None
     realtime_snapshot_source: str = "none"  # em_live / db_fallback / stale_cache / none
     hot_stocks_cache: tuple[datetime, pd.DataFrame] | None = None
+    hot_stocks_source: str = "none"  # em_live / ths_cxg / ths_lxsz / db_fallback / stale_cache / none
     symbol_name_cache: tuple[datetime, dict[str, str]] | None = None
     kline_store: Any = None
     realtime_snapshot_timed_out: bool = False
+    realtime_snapshot_fast_failed: bool = False
+    hot_stocks_fast_failed: bool = False
+
+    def __post_init__(self) -> None:
+        # 启动时一次性线程安全合并国内行情域名到 NO_PROXY / no_proxy，避免国内行情误走本机外网代理
+        ensure_domestic_market_no_proxy()
 
     def _snapshot_from_db(self) -> pd.DataFrame:
         """从本地 K 线数据库构建类行情快照（仅用于盘后或实时接口不可用时）。"""
@@ -51,6 +145,14 @@ class AkshareDataProvider:
             name_map: dict[str, str] = {}
             if self.symbol_name_cache is not None:
                 _, name_map = self.symbol_name_cache
+            elif hasattr(self.kline_store, "load_symbol_names"):
+                try:
+                    loaded = self.kline_store.load_symbol_names() or {}
+                    if loaded:
+                        name_map = dict(loaded)
+                        self.symbol_name_cache = (now_cn(), name_map)
+                except Exception:
+                    name_map = {}
             items = []
             for r in rows:
                 s = r["symbol"]
@@ -84,10 +186,11 @@ class AkshareDataProvider:
     async def _fetch_spot_em(self) -> pd.DataFrame:
         """拉取东财全市场 spot 快照（真正的实时接口），失败自动降级到 sina。
 
-        东财超时说明上游已挂起，此时不再级联尝试新浪（否则最坏要等两个超时），
+        东财超时、熔断打开或命中 ProxyError 说明上游/代理不可用，此时不再级联尝试新浪，
         由调用方直接走 DB/stale cache 降级。
         """
         self.realtime_snapshot_timed_out = False
+        self.realtime_snapshot_fast_failed = False
         try:
             df = await run_blocking(
                 ak.stock_zh_a_spot_em,
@@ -100,11 +203,18 @@ class AkshareDataProvider:
                 return payload
         except ExternalTimeoutError as exc:
             self.realtime_snapshot_timed_out = True
-            print(f"[data_provider] _fetch_spot_em timeout, skip sina fallback: {exc}")
+            self.realtime_snapshot_fast_failed = True
+            print(f"[data_provider] _fetch_spot_em timeout/circuit_open, skip sina fallback: {exc}")
             return pd.DataFrame()
         except Exception as exc:
             print(f"[data_provider] _fetch_spot_em failed: {exc}")
-        # 兜底：新浪 spot（同样受超时保护）
+            if _is_proxy_error(exc):
+                self.realtime_snapshot_fast_failed = True
+                return pd.DataFrame()
+        # 兜底：新浪 spot（同样受超时与熔断保护）
+        if is_circuit_open("akshare.stock_zh_a_spot"):
+            self.realtime_snapshot_fast_failed = True
+            return pd.DataFrame()
         try:
             df = await run_blocking(
                 ak.stock_zh_a_spot,
@@ -117,9 +227,12 @@ class AkshareDataProvider:
             return payload
         except ExternalTimeoutError as exc:
             self.realtime_snapshot_timed_out = True
-            print(f"[data_provider] _fetch_spot_sina timeout: {exc}")
+            self.realtime_snapshot_fast_failed = True
+            print(f"[data_provider] _fetch_spot_sina timeout/circuit_open: {exc}")
             return pd.DataFrame()
         except Exception as exc:
+            if is_network_error(exc):
+                self.realtime_snapshot_fast_failed = True
             print(f"[data_provider] _fetch_spot_sina failed: {exc}")
             return pd.DataFrame()
 
@@ -171,8 +284,8 @@ class AkshareDataProvider:
             if age <= max(1, cache_ttl_seconds) and not cached.empty:
                 return cached.copy()
 
-        # 2) 尝试实时源（带重试）
-        if prefer_live:
+        # 2) 尝试实时源（熔断已开或命中超时/ProxyError/网络故障时快速失败不再 sleep 重撞）
+        if prefer_live and not is_circuit_open("akshare.stock_zh_a_spot_em"):
             last_exc: Exception | None = None
             for idx in range(retries + 1):
                 try:
@@ -183,7 +296,9 @@ class AkshareDataProvider:
                         return df.copy()
                 except Exception as exc:
                     last_exc = exc
-                if self.realtime_snapshot_timed_out:
+                    if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                        break
+                if self.realtime_snapshot_timed_out or self.realtime_snapshot_fast_failed:
                     break
                 if idx < retries:
                     await asyncio.sleep(retry_wait_seconds * (idx + 1))
@@ -191,7 +306,7 @@ class AkshareDataProvider:
                 print(f"[data_provider] realtime spot failed: {last_exc}")
 
         # 3) DB fallback
-        db_df = self._snapshot_from_db()
+        db_df = await asyncio.to_thread(self._snapshot_from_db)
         if not db_df.empty:
             self.realtime_snapshot_cache = (now_cn(), db_df)
             self.realtime_snapshot_source = "db_fallback"
@@ -259,6 +374,8 @@ class AkshareDataProvider:
                     return payload
             except Exception as exc:
                 last_exc = exc
+                if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                    break
                 if idx < retries:
                     await asyncio.sleep(retry_wait_seconds * (idx + 1))
 
@@ -413,7 +530,11 @@ class AkshareDataProvider:
                 return cached.copy()
 
         try:
-            df = await run_blocking(ak.stock_board_industry_summary_ths, name="akshare.stock_board_industry_summary_ths")
+            df = await run_blocking(
+                ak.stock_board_industry_summary_ths,
+                timeout=self._spot_timeout(),
+                name="akshare.stock_board_industry_summary_ths",
+            )
             if df is not None and not df.empty:
                 result = _normalize_ths_industry(df)
                 if not result.empty:
@@ -453,6 +574,8 @@ class AkshareDataProvider:
                     return df.copy(), "em"
             except Exception as exc:
                 last_exc = exc
+                if isinstance(exc, ExternalCircuitOpenError) or _is_proxy_error(exc):
+                    break
                 if attempt < retries - 1:
                     await asyncio.sleep(base_delay_sec * (attempt + 1))
         print(f"[data_provider] stock_board_concept_name_em failed after {retries} tries: {last_exc}")
@@ -491,6 +614,8 @@ class AkshareDataProvider:
             except Exception as exc:
                 if attempt == em_attempts - 1:
                     print(f"[data_provider] concept cons em failed ({concept_name}): {exc}")
+                if isinstance(exc, ExternalCircuitOpenError) or _is_proxy_error(exc):
+                    break
                 await asyncio.sleep(min(8.0, 1.0 * (2**attempt)))
         if df is None or df.empty:
             ind_attempts = 3
@@ -506,11 +631,51 @@ class AkshareDataProvider:
                 except Exception as exc:
                     if attempt == ind_attempts - 1:
                         print(f"[data_provider] industry cons em failed ({concept_name}): {exc}")
+                    if isinstance(exc, ExternalCircuitOpenError) or _is_proxy_error(exc):
+                        break
                     await asyncio.sleep(min(6.0, 1.0 * (2**attempt)))
         if df is not None and not df.empty:
             self.concept_constituents_cache[concept_name] = df.copy()
             return df.copy()
         return pd.DataFrame()
+
+    def _calc_change_10d_pct(self, symbol: str, latest_price: float) -> float:
+        store = self.kline_store
+        if store is None or not hasattr(store, "get_kline"):
+            return 0.0
+        try:
+            rows = store.get_kline(symbol, days=12)
+        except Exception:
+            return 0.0
+        if not rows or len(rows) < 11:
+            return 0.0
+        try:
+            base = float(rows[-11].get("close") or 0.0)
+            current = float(latest_price or rows[-1].get("close") or 0.0)
+            if base <= 0 or current <= 0:
+                return 0.0
+            return round(((current / base) - 1.0) * 100.0, 2)
+        except Exception:
+            return 0.0
+
+    async def _hot_stocks_from_db(self, top_n: int = 30) -> pd.DataFrame:
+        """基于本地 PG 最近交易日快照（涨幅 + 成交额）构建 Top N 热门股降级榜单。"""
+        snapshot = await asyncio.to_thread(self._snapshot_from_db)
+        if snapshot is None or snapshot.empty:
+            return pd.DataFrame(columns=["rank", "symbol", "name", "latest_price", "change_amount", "change_pct"])
+        ranked = self._hot_stocks_from_snapshot(snapshot)
+        if ranked.empty:
+            return ranked
+        top_df = ranked.head(max(1, top_n)).copy()
+        top_df["change_10d_pct"] = await asyncio.to_thread(
+            lambda df: [
+                self._calc_change_10d_pct(str(r["symbol"]), float(r["latest_price"]))
+                for _, r in df.iterrows()
+            ],
+            top_df,
+        )
+        top_df["source"] = "db_fallback"
+        return top_df.reset_index(drop=True)
 
     async def get_hot_stocks(
         self,
@@ -526,9 +691,12 @@ class AkshareDataProvider:
                 return cached.head(top_n).copy()
 
         if not _live_market_data_enabled():
-            df = self._hot_stocks_from_snapshot(self._snapshot_from_db())
+            df = await self._hot_stocks_from_db(top_n=max(top_n, 30))
             if not df.empty:
                 self.hot_stocks_cache = (now_cn(), df)
+                self.hot_stocks_source = "db_fallback"
+            else:
+                self.hot_stocks_source = "none"
             return df.head(top_n).copy()
 
         last_exc: Exception | None = None
@@ -540,16 +708,34 @@ class AkshareDataProvider:
                     return df.head(top_n).copy()
             except Exception as exc:
                 last_exc = exc
-                if idx < retries:
-                    await asyncio.sleep(retry_wait_seconds * (idx + 1))
+                if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                    break
+            if (
+                self.hot_stocks_fast_failed
+                or self.realtime_snapshot_timed_out
+                or self.realtime_snapshot_fast_failed
+            ):
+                break
+            if idx < retries:
+                await asyncio.sleep(retry_wait_seconds * (idx + 1))
+
+        # 外部实时源均失败/超时/熔断时，快速降级到本地 PG（最近交易日涨幅 + 成交额）
+        db_df = await self._hot_stocks_from_db(top_n=max(top_n, 30))
+        if not db_df.empty:
+            self.hot_stocks_cache = (now_cn(), db_df)
+            self.hot_stocks_source = "db_fallback"
+            print(f"[data_provider] hot stocks degraded to local PG db_fallback: {len(db_df)} rows")
+            return db_df.head(top_n).copy()
 
         if self.hot_stocks_cache is not None:
             _, cached = self.hot_stocks_cache
             if not cached.empty:
+                self.hot_stocks_source = "stale_cache"
                 return cached.head(top_n).copy()
 
         if last_exc is not None:
             print(f"[data_provider] get_hot_stocks failed: {last_exc}")
+        self.hot_stocks_source = "none"
         return pd.DataFrame(columns=["rank", "symbol", "name", "latest_price", "change_amount", "change_pct"])
 
     async def _fetch_hot_stocks_from_spot(self) -> pd.DataFrame:
@@ -558,52 +744,83 @@ class AkshareDataProvider:
         只在实时接口完全拿不到时才回退到同花顺的 rank 榜单（但同花顺 lxsz 是连涨累计涨幅，
         字段语义与"当日涨跌幅"不同，仅作最后兜底）。
         """
-        # 1) 主路径：全市场实时 snapshot（保证 "涨跌幅" 就是当日真实涨幅）
-        try:
-            payload = await self._fetch_spot_em()
-            if payload is not None and not payload.empty:
-                df = payload.copy()
-                # 只保留沪深主板/创业板/科创板主 A 股；过滤 ST / 未上市
-                df = df[df["最新价"].astype(float) > 0]
-                if "名称" in df.columns:
-                    df = df[~df["名称"].astype(str).str.upper().str.contains("ST", na=False)]
-                df = df[df["代码"].astype(str).str[:2].isin(["00", "30", "60", "68"])]
-                df = df.sort_values("涨跌幅", ascending=False).reset_index(drop=True)
+        self.hot_stocks_fast_failed = False
 
-                result = pd.DataFrame()
-                result["rank"] = range(1, len(df) + 1)
-                result["symbol"] = df["代码"].values
-                result["name"] = df["名称"].values
-                result["latest_price"] = pd.to_numeric(df["最新价"], errors="coerce").fillna(0.0).values
-                result["change_amount"] = pd.to_numeric(df.get("涨跌额", 0), errors="coerce").fillna(0.0).values
-                result["change_pct"] = pd.to_numeric(df["涨跌幅"], errors="coerce").fillna(0.0).values
-                print("[data_provider] hot stocks via live spot interface: "
-                      f"{len(result)} rows")
-                return result
-        except Exception as exc:
-            print(f"[data_provider] live spot path failed: {exc}")
+        # 1) 主路径：全市场实时 snapshot（保证 "涨跌幅" 就是当日真实涨幅）
+        if is_circuit_open("akshare.stock_zh_a_spot_em"):
+            self.hot_stocks_fast_failed = True
+        else:
+            try:
+                payload = await self._fetch_spot_em()
+                if payload is not None and not payload.empty:
+                    df = payload.copy()
+                    # 只保留沪深主板/创业板/科创板主 A 股；过滤 ST / 未上市
+                    df = df[df["最新价"].astype(float) > 0]
+                    if "名称" in df.columns:
+                        df = df[~df["名称"].astype(str).str.upper().str.contains("ST", na=False)]
+                    df = df[df["代码"].astype(str).str[:2].isin(["00", "30", "60", "68"])]
+                    df = df.sort_values("涨跌幅", ascending=False).reset_index(drop=True)
+
+                    result = pd.DataFrame()
+                    result["rank"] = range(1, len(df) + 1)
+                    result["symbol"] = df["代码"].values
+                    result["name"] = df["名称"].values
+                    result["latest_price"] = pd.to_numeric(df["最新价"], errors="coerce").fillna(0.0).values
+                    result["change_amount"] = pd.to_numeric(df.get("涨跌额", 0), errors="coerce").fillna(0.0).values
+                    result["change_pct"] = pd.to_numeric(df["涨跌幅"], errors="coerce").fillna(0.0).values
+                    self.hot_stocks_source = "em_live"
+                    print("[data_provider] hot stocks via live spot interface: "
+                          f"{len(result)} rows")
+                    return result
+                if self.realtime_snapshot_timed_out or self.realtime_snapshot_fast_failed:
+                    self.hot_stocks_fast_failed = True
+            except Exception as exc:
+                if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                    self.hot_stocks_fast_failed = True
+                print(f"[data_provider] live spot path failed: {exc}")
 
         # 2) 兜底：同花顺创新高榜（"涨跌幅"是当日）
-        try:
-            df = await run_blocking(ak.stock_rank_cxg_ths, name="akshare.stock_rank_cxg_ths")
-            if df is not None and not df.empty:
-                result = _normalize_ths_cxg(df)
-                if not result.empty:
-                    print(f"[data_provider] hot stocks via stock_rank_cxg_ths: {len(result)} rows")
-                    return result
-        except Exception as e:
-            print(f"[data_provider] stock_rank_cxg_ths failed: {e}")
+        ths_failed_fast = False
+        if is_circuit_open("akshare.stock_rank_cxg_ths"):
+            self.hot_stocks_fast_failed = True
+            ths_failed_fast = True
+        else:
+            try:
+                df = await run_blocking(
+                    ak.stock_rank_cxg_ths,
+                    timeout=self._spot_timeout(),
+                    name="akshare.stock_rank_cxg_ths",
+                )
+                if df is not None and not df.empty:
+                    result = _normalize_ths_cxg(df)
+                    if not result.empty:
+                        self.hot_stocks_source = "ths_cxg"
+                        print(f"[data_provider] hot stocks via stock_rank_cxg_ths: {len(result)} rows")
+                        return result
+            except Exception as exc:
+                if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                    self.hot_stocks_fast_failed = True
+                    ths_failed_fast = True
+                print(f"[data_provider] stock_rank_cxg_ths failed: {exc}")
 
-        # 3) 最终兜底：lxsz 连涨榜（change_pct 是累计连涨幅，字段不准，仅保证页面非空）
-        try:
-            df = await run_blocking(ak.stock_rank_lxsz_ths, name="akshare.stock_rank_lxsz_ths")
-            if df is not None and not df.empty:
-                result = _normalize_ths_lxsz(df)
-                if not result.empty:
-                    print(f"[data_provider] hot stocks via stock_rank_lxsz_ths (fallback, 累计连涨幅): {len(result)} rows")
-                    return result
-        except Exception as e:
-            print(f"[data_provider] stock_rank_lxsz_ths failed: {e}")
+        # 3) 最终兜底：lxsz 连涨榜（若同花顺已超时/代理报错/熔断则跳过，避免重复撞同域名）
+        if not ths_failed_fast and not is_circuit_open("akshare.stock_rank_lxsz_ths"):
+            try:
+                df = await run_blocking(
+                    ak.stock_rank_lxsz_ths,
+                    timeout=self._spot_timeout(),
+                    name="akshare.stock_rank_lxsz_ths",
+                )
+                if df is not None and not df.empty:
+                    result = _normalize_ths_lxsz(df)
+                    if not result.empty:
+                        self.hot_stocks_source = "ths_lxsz"
+                        print(f"[data_provider] hot stocks via stock_rank_lxsz_ths (fallback, 累计连涨幅): {len(result)} rows")
+                        return result
+            except Exception as exc:
+                if isinstance(exc, ExternalTimeoutError) or is_network_error(exc):
+                    self.hot_stocks_fast_failed = True
+                print(f"[data_provider] stock_rank_lxsz_ths failed: {exc}")
 
         print("[data_provider] _fetch_hot_stocks_from_spot: no data")
         return pd.DataFrame()
@@ -618,7 +835,22 @@ class AkshareDataProvider:
         if "名称" in frame.columns:
             frame = frame[~frame["名称"].astype(str).str.upper().str.contains("ST", na=False)]
         frame = frame[frame["代码"].astype(str).str[:2].isin(["00", "30", "60", "68"])]
-        frame = frame.sort_values("涨跌幅", ascending=False).reset_index(drop=True)
+        if frame.empty:
+            return pd.DataFrame(columns=columns)
+        frame["涨跌幅"] = pd.to_numeric(frame.get("涨跌幅", 0.0), errors="coerce").fillna(0.0)
+        if "成交额" in frame.columns:
+            frame["_amount"] = pd.to_numeric(frame["成交额"], errors="coerce").fillna(0.0)
+        else:
+            frame["_amount"] = 0.0
+        if (frame["_amount"] > 0).any():
+            pct_rank = frame["涨跌幅"].rank(pct=True, method="max")
+            amt_rank = frame["_amount"].rank(pct=True, method="max")
+            frame["_hot_score"] = 0.7 * pct_rank + 0.3 * amt_rank
+            frame = frame.sort_values(
+                ["_hot_score", "涨跌幅", "_amount"], ascending=False
+            ).reset_index(drop=True)
+        else:
+            frame = frame.sort_values("涨跌幅", ascending=False).reset_index(drop=True)
         result = pd.DataFrame()
         result["rank"] = range(1, len(frame) + 1)
         result["symbol"] = frame["代码"].astype(str).values
@@ -645,8 +877,9 @@ class AkshareDataProvider:
                 persisted = await asyncio.to_thread(self.kline_store.load_symbol_names)
                 if persisted:
                     self.symbol_name_cache = (now, persisted)
-                    # DB 命中后仍尝试后台刷新，但不阻塞
-                    asyncio.create_task(self._refresh_names_from_live())
+                    # DB 命中后仅在实盘模式且未熔断时尝试后台刷新，避免无谓撞熔断器
+                    if _live_market_data_enabled() and not is_circuit_open("akshare.stock_zh_a_spot_em"):
+                        asyncio.create_task(self._refresh_names_from_live())
                     return dict(persisted)
             except Exception as exc:
                 print(f"[data_provider] load_symbol_names from DB failed: {exc}")
@@ -657,23 +890,28 @@ class AkshareDataProvider:
                 return dict(payload)
             return {}
 
-        # 冷启动：统一走 _fetch_spot_em（含 sina 兜底），最多 3 次
-        for attempt in range(3):
-            payload = await self._fetch_spot_em()
-            if not payload.empty:
-                name_map = {
-                    str(r["代码"]): str(r["名称"])
-                    for _, r in payload.iterrows()
-                    if r.get("代码") and r.get("名称")
-                }
-                if name_map:
-                    # _ensure_names_from_snapshot 已经在 _fetch_spot_em 里落盘
-                    self.realtime_snapshot_cache = (now, payload)
-                    self.realtime_snapshot_source = "em_live"
-                    return name_map
-            await asyncio.sleep(1.5 * (attempt + 1))
-        print("[data_provider] get_symbol_name_map cold-start failed after retries, will retry in background")
-        asyncio.create_task(self._refresh_names_from_live())
+        # 冷启动：统一走 _fetch_spot_em（含 sina 兜底），熔断/超时/ProxyError 立即停止重试
+        if not is_circuit_open("akshare.stock_zh_a_spot_em"):
+            for attempt in range(3):
+                payload = await self._fetch_spot_em()
+                if not payload.empty:
+                    name_map = {
+                        str(r["代码"]): str(r["名称"])
+                        for _, r in payload.iterrows()
+                        if r.get("代码") and r.get("名称")
+                    }
+                    if name_map:
+                        # _ensure_names_from_snapshot 已经在 _fetch_spot_em 里落盘
+                        self.realtime_snapshot_cache = (now, payload)
+                        self.realtime_snapshot_source = "em_live"
+                        return name_map
+                if self.realtime_snapshot_timed_out or self.realtime_snapshot_fast_failed:
+                    break
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+            print("[data_provider] get_symbol_name_map cold-start failed, will retry later")
+            if not is_circuit_open("akshare.stock_zh_a_spot_em"):
+                asyncio.create_task(self._refresh_names_from_live())
 
         if self.symbol_name_cache is not None:
             _, payload = self.symbol_name_cache
