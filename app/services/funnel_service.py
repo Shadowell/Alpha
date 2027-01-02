@@ -43,14 +43,16 @@ class FunnelService:
         provider: AkshareDataProvider,
         config: StrategyConfig | None = None,
         kline_cache_service: Any | None = None,
-        persist_db_path: str = "data/funnel_state.db",
-        legacy_json_path: str = "data/funnel_state.json",
+        persist_db_path: str | Path | None = "data/funnel_state.db",
+        legacy_json_path: str | Path | None = "data/funnel_state.json",
+        *,
+        dsn: str | None = None,
     ) -> None:
         self.provider = provider
         self.config = config or StrategyConfig()
         self.kline_cache_service = kline_cache_service
-        self.state_store = SQLiteStateStore(persist_db_path)
-        self.legacy_json_file = Path(legacy_json_path)
+        self.state_store = SQLiteStateStore(persist_db_path, dsn=dsn)
+        self.legacy_json_file = Path(legacy_json_path) if legacy_json_path else None
 
         self.lock = asyncio.Lock()
         self.trade_date = now_cn().date().isoformat()
@@ -75,7 +77,11 @@ class FunnelService:
 
     def _load_state(self) -> None:
         payload = self.state_store.load_state()
-        if payload is None and self.legacy_json_file.exists():
+        if (
+            payload is None
+            and self.legacy_json_file is not None
+            and self.legacy_json_file.exists()
+        ):
             try:
                 payload = json.loads(self.legacy_json_file.read_text(encoding="utf-8"))
                 self.state_store.save_state(payload)

@@ -1,12 +1,7 @@
-"""另类情绪数据落库（issue #33）。
+"""另类情绪数据落库（issue #33，PostgreSQL ``alt`` Schema）。
 
-为了让本包能独立开发 / 测试且不与并行改动冲突，这里**自带建表语句**并使用
-独立库文件 ``data/alt_sentiment.db``（路径通过既有 ``app.services.paths`` 解析），
-不修改 ``app/services/sqlite_migrations.py``。
-
-主 agent 若要把它并入 ``funnel_state.db`` 的版本化迁移，见交付报告里的
-「集成说明」片段（``alt_sentiment_raw`` / ``alt_sentiment_daily`` 两表 +
-``(symbol, trade_date)`` upsert）。
+Schema 迁移统一托管在 ``app.services.pg_migrations.ALT_PG_MIGRATIONS``
+（``alt_sentiment_raw`` / ``alt_sentiment_daily`` 两表）。
 
 一致性要点：
 
@@ -18,121 +13,48 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any
 
 from app.services.alt_sentiment.records import (
     AltRecord,
     AltSentimentDaily,
     as_cn_datetime,
 )
-from app.services.paths import DATA_DIR, data_path
+from app.services.pg_migrations import ALT_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, redact_dsn, resolve_database_url
 from app.services.time_utils import now_cn
-
-ALT_DB_FILENAME = "alt_sentiment.db"
-ALT_DB_PATH = data_path(ALT_DB_FILENAME)
 
 RAW_TABLE = "alt_sentiment_raw"
 DAILY_TABLE = "alt_sentiment_daily"
 
-_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS {RAW_TABLE} (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    source TEXT NOT NULL,
-    symbol TEXT NOT NULL,
-    external_id TEXT,
-    event_time TEXT,
-    as_of_time TEXT NOT NULL,
-    trade_date TEXT NOT NULL,
-    title TEXT,
-    text TEXT,
-    url TEXT,
-    metrics_json TEXT NOT NULL DEFAULT '{{}}',
-    meta_json TEXT NOT NULL DEFAULT '{{}}',
-    fetched_at TEXT,
-    content_hash TEXT NOT NULL,
-    UNIQUE(source, symbol, content_hash)
-);
-CREATE INDEX IF NOT EXISTS idx_alt_raw_symbol_date
-    ON {RAW_TABLE} (source, symbol, trade_date);
-CREATE INDEX IF NOT EXISTS idx_alt_raw_as_of
-    ON {RAW_TABLE} (as_of_time);
-CREATE TABLE IF NOT EXISTS {DAILY_TABLE} (
-    symbol TEXT NOT NULL,
-    trade_date TEXT NOT NULL,
-    as_of_time TEXT NOT NULL,
-    first_seen_as_of TEXT,
-    values_json TEXT NOT NULL DEFAULT '{{}}',
-    availability_json TEXT NOT NULL DEFAULT '{{}}',
-    sources_json TEXT NOT NULL DEFAULT '[]',
-    alt_attention_score REAL,
-    record_count INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'ok',
-    notes_json TEXT NOT NULL DEFAULT '{{}}',
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (symbol, trade_date)
-);
-CREATE INDEX IF NOT EXISTS idx_alt_daily_date ON {DAILY_TABLE} (trade_date);
-"""
-
-
-def default_db_path() -> Path:
-    return DATA_DIR / ALT_DB_FILENAME
-
 
 class AltSentimentStore:
-    """短连接 + WAL 的另类情绪存储（读路径不执行 DDL）。"""
+    """基于 PostgreSQL 连接池的另类情绪存储（读路径不执行 DDL）。"""
 
     def __init__(
         self,
         db_path: str | Path | None = None,
         *,
+        dsn: str | None = None,
         timeout: float = 5.0,
         busy_timeout_ms: int = 5000,
     ) -> None:
-        self.db_path = (
-            Path(db_path) if db_path is not None else default_db_path()
-        ).expanduser()
-        if not self.db_path.is_absolute():
-            self.db_path = data_path(self.db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.dsn = resolve_database_url(dsn or db_path)
         self.timeout = timeout
         self.busy_timeout_ms = max(0, int(busy_timeout_ms))
         self._migrate()
 
-    # ─── 连接与建表 ───
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=self.timeout)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
+    # ─── 迁移与生命周期 ───
 
     def _migrate(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
+        migrate_namespace(self.dsn, "alt", ALT_PG_MIGRATIONS)
 
     def checkpoint(self) -> None:
-        """供 lifespan / 运维脚本调用，规避 macOS WAL fsync 卡死。"""
-        conn = sqlite3.connect(str(self.db_path), timeout=self.timeout)
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            conn.close()
-
-    @property
-    def db_file(self) -> Path:
-        return self.db_path
+        """兼容历史运维调用接口；PostgreSQL 服务端自主管理 WAL checkpoint。"""
+        return None
 
     # ─── 原始记录 ───
 
@@ -141,16 +63,17 @@ class AltSentimentStore:
         if not records:
             return {"inserted": 0, "skipped": 0}
         inserted = 0
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             for record in records:
                 row = record.to_row()
-                cursor = conn.execute(
+                returned = conn.execute(
                     f"""
                     INSERT INTO {RAW_TABLE} (
                         source, symbol, external_id, event_time, as_of_time, trade_date,
                         title, text, url, metrics_json, meta_json, fetched_at, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT(source, symbol, content_hash) DO NOTHING
+                    RETURNING id
                     """,
                     (
                         row["source"],
@@ -167,8 +90,9 @@ class AltSentimentStore:
                         row["fetched_at"],
                         row["content_hash"],
                     ),
-                )
-                inserted += int(cursor.rowcount or 0)
+                ).fetchone()
+                if returned is not None:
+                    inserted += 1
         return {"inserted": inserted, "skipped": len(records) - inserted}
 
     def load_records(
@@ -184,26 +108,28 @@ class AltSentimentStore:
         clauses: list[str] = []
         params: list[Any] = []
         if symbol:
-            clauses.append("symbol = ?")
+            clauses.append("symbol = %s")
             params.append(symbol)
         if source:
-            clauses.append("source = ?")
+            clauses.append("source = %s")
             params.append(source)
         if trade_date:
-            clauses.append("trade_date = ?")
+            clauses.append("trade_date = %s")
             params.append(trade_date)
         cutoff = as_cn_datetime(until_as_of) if until_as_of else None
         if cutoff is not None:
-            clauses.append("as_of_time <= ?")
+            clauses.append("as_of_time <= %s")
             params.append(cutoff.isoformat())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM {RAW_TABLE} {where} ORDER BY as_of_time ASC LIMIT ?"
-        with self._connect() as conn:
-            rows = conn.execute(sql, (*params, int(limit))).fetchall()
+        sql_stmt = (
+            f"SELECT * FROM {RAW_TABLE} {where} ORDER BY as_of_time ASC LIMIT %s"
+        )
+        with pg_connection(self.dsn) as conn:
+            rows = conn.execute(sql_stmt, (*params, int(limit))).fetchall()
         return [self._row_to_record(row) for row in rows]
 
     @staticmethod
-    def _row_to_record(row: sqlite3.Row) -> AltRecord:
+    def _row_to_record(row: Mapping[str, Any]) -> AltRecord:
         return AltRecord(
             source=str(row["source"]),
             symbol=str(row["symbol"]),
@@ -230,22 +156,23 @@ class AltSentimentStore:
         clauses: list[str] = []
         params: list[Any] = []
         if symbol:
-            clauses.append("symbol = ?")
+            clauses.append("symbol = %s")
             params.append(symbol)
         if source:
-            clauses.append("source = ?")
+            clauses.append("source = %s")
             params.append(source)
         if before_date:
-            clauses.append("trade_date < ?")
+            clauses.append("trade_date < %s")
             params.append(before_date)
         if after_date:
-            clauses.append("trade_date > ?")
+            clauses.append("trade_date > %s")
             params.append(after_date)
         if not clauses:
             raise ValueError("delete_records requires at least one filter")
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             cursor = conn.execute(
-                f"DELETE FROM {RAW_TABLE} WHERE {' AND '.join(clauses)}", tuple(params)
+                f"DELETE FROM {RAW_TABLE} WHERE {' AND '.join(clauses)}",
+                tuple(params),
             )
             return int(cursor.rowcount or 0)
 
@@ -253,19 +180,19 @@ class AltSentimentStore:
         self, *, symbol: str | None = None, limit: int = 200
     ) -> list[dict[str, Any]]:
         """审计视图：只返回结构与时间，不返回正文，避免日志泄漏。"""
-        clauses = []
+        clauses: list[str] = []
         params: list[Any] = []
         if symbol:
-            clauses.append("symbol = ?")
+            clauses.append("symbol = %s")
             params.append(symbol)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
                 f"""
                 SELECT source, symbol, trade_date, as_of_time, event_time, url,
                        fetched_at, content_hash
                 FROM {RAW_TABLE} {where}
-                ORDER BY as_of_time DESC LIMIT ?
+                ORDER BY as_of_time DESC LIMIT %s
                 """,
                 (*params, int(limit)),
             ).fetchall()
@@ -277,7 +204,7 @@ class AltSentimentStore:
         if not rows:
             return 0
         written = 0
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             for row in rows:
                 payload = row.to_row()
                 conn.execute(
@@ -286,19 +213,19 @@ class AltSentimentStore:
                         symbol, trade_date, as_of_time, first_seen_as_of, values_json,
                         availability_json, sources_json, alt_attention_score,
                         record_count, status, notes_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                        as_of_time=excluded.as_of_time,
-                        first_seen_as_of=COALESCE({DAILY_TABLE}.first_seen_as_of,
-                                                   excluded.first_seen_as_of),
-                        values_json=excluded.values_json,
-                        availability_json=excluded.availability_json,
-                        sources_json=excluded.sources_json,
-                        alt_attention_score=excluded.alt_attention_score,
-                        record_count=excluded.record_count,
-                        status=excluded.status,
-                        notes_json=excluded.notes_json,
-                        updated_at=excluded.updated_at
+                        as_of_time = excluded.as_of_time,
+                        first_seen_as_of = COALESCE({DAILY_TABLE}.first_seen_as_of,
+                                                    excluded.first_seen_as_of),
+                        values_json = excluded.values_json,
+                        availability_json = excluded.availability_json,
+                        sources_json = excluded.sources_json,
+                        alt_attention_score = excluded.alt_attention_score,
+                        record_count = excluded.record_count,
+                        status = excluded.status,
+                        notes_json = excluded.notes_json,
+                        updated_at = excluded.updated_at
                     """,
                     (
                         payload["symbol"],
@@ -329,20 +256,20 @@ class AltSentimentStore:
         clauses: list[str] = []
         params: list[Any] = []
         if symbol:
-            clauses.append("symbol = ?")
+            clauses.append("symbol = %s")
             params.append(symbol)
         if start_date:
-            clauses.append("trade_date >= ?")
+            clauses.append("trade_date >= %s")
             params.append(start_date)
         if end_date:
-            clauses.append("trade_date <= ?")
+            clauses.append("trade_date <= %s")
             params.append(end_date)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM {DAILY_TABLE} {where}
-                ORDER BY trade_date ASC, symbol ASC LIMIT ?
+                ORDER BY trade_date ASC, symbol ASC LIMIT %s
                 """,
                 (*params, int(limit)),
             ).fetchall()
@@ -375,14 +302,14 @@ class AltSentimentStore:
         clauses: list[str] = []
         params: list[Any] = []
         if symbol:
-            clauses.append("symbol = ?")
+            clauses.append("symbol = %s")
             params.append(symbol)
         if before_date:
-            clauses.append("trade_date < ?")
+            clauses.append("trade_date < %s")
             params.append(before_date)
         if not clauses:
             raise ValueError("delete_daily requires at least one filter")
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             cursor = conn.execute(
                 f"DELETE FROM {DAILY_TABLE} WHERE {' AND '.join(clauses)}",
                 tuple(params),
@@ -394,12 +321,12 @@ class AltSentimentStore:
         unique = [str(s) for s in dict.fromkeys(symbols) if s]
         if not unique:
             return {"trade_date": trade_date, "total": 0, "covered": 0, "ratio": None}
-        placeholders = ",".join("?" for _ in unique)
-        with self._connect() as conn:
+        placeholders = ",".join("%s" for _ in unique)
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT symbol FROM {DAILY_TABLE}
-                WHERE trade_date = ? AND record_count > 0 AND symbol IN ({placeholders})
+                WHERE trade_date = %s AND record_count > 0 AND symbol IN ({placeholders})
                 """,
                 (trade_date, *unique),
             ).fetchall()
@@ -413,20 +340,23 @@ class AltSentimentStore:
         }
 
     def stats(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             raw = conn.execute(
                 f"SELECT source, COUNT(*) AS n, MIN(trade_date) AS first_date,"
                 f" MAX(trade_date) AS last_date FROM {RAW_TABLE} GROUP BY source"
             ).fetchall()
-            daily = conn.execute(
-                f"""
-                SELECT COUNT(*) AS rows, COUNT(DISTINCT trade_date) AS dates,
-                       MAX(trade_date) AS last_date
-                FROM {DAILY_TABLE}
-                """
-            ).fetchone()
+            daily = (
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS rows, COUNT(DISTINCT trade_date) AS dates,
+                           MAX(trade_date) AS last_date
+                    FROM {DAILY_TABLE}
+                    """
+                ).fetchone()
+                or {}
+            )
         return {
-            "db_path": str(self.db_path),
+            "dsn": redact_dsn(self.dsn),
             "raw_by_source": [
                 {
                     "source": str(row["source"]),
@@ -436,9 +366,9 @@ class AltSentimentStore:
                 }
                 for row in raw
             ],
-            "daily_rows": int(daily["rows"] or 0),
-            "daily_dates": int(daily["dates"] or 0),
-            "daily_last_date": daily["last_date"],
+            "daily_rows": int(daily.get("rows") or 0),
+            "daily_dates": int(daily.get("dates") or 0),
+            "daily_last_date": daily.get("last_date"),
         }
 
 

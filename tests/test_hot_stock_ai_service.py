@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, timedelta
-from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -151,13 +150,13 @@ class FakeTradingAgentsAdapter:
         }
 
 
-def test_hot_stock_ai_builds_three_pools(tmp_path: Path):
+def test_hot_stock_ai_builds_three_pools(pg_dsn: str):
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -172,14 +171,13 @@ def test_hot_stock_ai_builds_three_pools(tmp_path: Path):
     assert "score_breakdown" in snap["entries"][0]
 
 
-def test_hot_stock_ai_move_candidate_to_focus_pool(tmp_path: Path):
-    state_path = tmp_path / "state.db"
+def test_hot_stock_ai_move_candidate_to_focus_pool(pg_dsn: str):
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(state_path)),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -196,19 +194,19 @@ def test_hot_stock_ai_move_candidate_to_focus_pool(tmp_path: Path):
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(state_path)),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     assert any(item["symbol"] == "600003" for item in reloaded.get_snapshot()["pools"]["focus"])
 
 
-def test_hot_stock_ai_applies_tradingagents_bonus_and_cache(tmp_path: Path):
+def test_hot_stock_ai_applies_tradingagents_bonus_and_cache(pg_dsn: str):
     adapter = FakeTradingAgentsAdapter()
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
     service.update_config({"tradingagents_top_n": 2, "tradingagents_enabled": True})
@@ -237,13 +235,13 @@ def test_hot_stock_ai_applies_tradingagents_bonus_and_cache(tmp_path: Path):
     assert entry1_cached["tradingagents"]["source"] == "cache"
 
 
-def test_hot_stock_ai_config_is_clamped(tmp_path: Path):
+def test_hot_stock_ai_config_is_clamped(pg_dsn: str):
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     cfg = service.update_config(
@@ -273,7 +271,7 @@ def test_hot_stock_ai_config_is_clamped(tmp_path: Path):
     assert cfg["tradingagents_provider"] == "deepseek"
 
 
-def test_hot_stock_ai_auto_run_uses_light_mode(tmp_path: Path):
+def test_hot_stock_ai_auto_run_uses_light_mode(pg_dsn: str):
     kronos = FakeKronos()
     adapter = FakeTradingAgentsAdapter()
     service = HotStockAIService(
@@ -281,7 +279,7 @@ def test_hot_stock_ai_auto_run_uses_light_mode(tmp_path: Path):
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=kronos,
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
     service.update_config({"use_kronos": True, "tradingagents_enabled": True, "top_n": 20})
@@ -298,14 +296,14 @@ def test_hot_stock_ai_auto_run_uses_light_mode(tmp_path: Path):
     assert adapter.calls == []
 
 
-def test_hot_stock_ai_meta_exposes_tradingagents_backend(tmp_path: Path):
+def test_hot_stock_ai_meta_exposes_tradingagents_backend(pg_dsn: str):
     adapter = FakeTradingAgentsAdapter()
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
 
@@ -316,14 +314,14 @@ def test_hot_stock_ai_meta_exposes_tradingagents_backend(tmp_path: Path):
     assert snap["meta"]["tradingagents_provider"] == "deepseek"
 
 
-def test_hot_stock_ai_keeps_discussed_result_in_candidate_pool(tmp_path: Path):
+def test_hot_stock_ai_keeps_discussed_result_in_candidate_pool(pg_dsn: str):
     adapter = FakeTradingAgentsAdapter()
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
         tradingagents_adapter=adapter,
     )
     service.update_config({
@@ -352,7 +350,7 @@ class EmptyKronos:
         return {"predicted_kline": []}
 
 
-def test_hot_stock_ai_skips_stale_kline_symbols(tmp_path: Path):
+def test_hot_stock_ai_skips_stale_kline_symbols(pg_dsn: str):
     """Issue #51：缓存严重落后（约一个月）时，实时价不得与陈旧窗口混算——整只跳过并计入 skipped_stale。"""
     stale_rows = {
         "600001": _make_rows(12.0, 0.0042, 220_000_000, end="2026-03-02"),
@@ -364,7 +362,7 @@ def test_hot_stock_ai_skips_stale_kline_symbols(tmp_path: Path):
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(stale_rows),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -383,7 +381,7 @@ def test_hot_stock_ai_skips_stale_kline_symbols(tmp_path: Path):
     assert not any(abs(float(item["dist_ma20_pct"])) > 30 for item in snap["entries"])
 
 
-def test_hot_stock_ai_appends_only_verifiable_realtime_bar(tmp_path: Path):
+def test_hot_stock_ai_appends_only_verifiable_realtime_bar(pg_dsn: str):
     """Issue #51：缓存恰好缺当日时，只有「实时价昨收口径可与缓存收盘对账」的标的才追加当日 bar 统一计算。"""
     kline_rows = {
         # 平稳 10.0 收盘到周五 2026-04-03；实时 10.8 (+8%) → 推导昨收恰为 10.0，可验证 → 追加
@@ -402,7 +400,7 @@ def test_hot_stock_ai_appends_only_verifiable_realtime_bar(tmp_path: Path):
         realtime_trade_date="2026-04-06",
         kline_store=FakeKlineStore(kline_rows),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -429,14 +427,14 @@ def test_hot_stock_ai_appends_only_verifiable_realtime_bar(tmp_path: Path):
     assert abs(entry["dist_ma20_pct"]) < 10.0
 
 
-def test_hot_stock_ai_quantile_tiering_when_prediction_missing(tmp_path: Path):
+def test_hot_stock_ai_quantile_tiering_when_prediction_missing(pg_dsn: str):
     """Issue #52：Kronos 无预测结果时，改用分位数降级分层，重点/买入池不再静默恒空。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=EmptyKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -455,14 +453,14 @@ def test_hot_stock_ai_quantile_tiering_when_prediction_missing(tmp_path: Path):
     assert snap["pools"]["buy"][0]["symbol"] == "600001"
 
 
-def test_hot_stock_ai_absolute_tiering_kept_when_prediction_available(tmp_path: Path):
+def test_hot_stock_ai_absolute_tiering_kept_when_prediction_available(pg_dsn: str):
     """Issue #52：有 Kronos 预测时保持原绝对阈值语义（向后兼容）。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="manual"))
@@ -476,14 +474,14 @@ def test_hot_stock_ai_absolute_tiering_kept_when_prediction_available(tmp_path: 
     assert snap["pools"]["focus"][0]["symbol"] == "600002"
 
 
-def test_hot_stock_ai_auto_light_run_reports_prediction_disabled(tmp_path: Path):
+def test_hot_stock_ai_auto_light_run_reports_prediction_disabled(pg_dsn: str):
     """Issue #52：自动轻量模式（未启用 Kronos）同样暴露降级状态而非静默。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
 
     asyncio.run(service.run(trigger="auto"))
@@ -495,14 +493,14 @@ def test_hot_stock_ai_auto_light_run_reports_prediction_disabled(tmp_path: Path)
     assert meta["pool_tier_mode"] == "quantile_degraded"
 
 
-def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(tmp_path: Path):
+def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(pg_dsn: str):
     """迁池必须逐级晋升（复用 pool_transition），跨级晋升与非法目标池均抛 ValueError 且不破坏原池。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     asyncio.run(service.run(trigger="manual"))
 
@@ -531,14 +529,14 @@ def test_hot_stock_ai_move_rejects_skip_level_and_invalid_target(tmp_path: Path)
     assert any(item["symbol"] == "600003" for item in demoted["snapshot"]["pools"]["candidate"])
 
 
-def test_hot_stock_ai_move_rejects_when_buy_pool_full(tmp_path: Path):
+def test_hot_stock_ai_move_rejects_when_buy_pool_full(pg_dsn: str):
     """买入池达到 max_buy_pool_size 上限时拒绝新标的迁入，已在买入池的同级幂等仍放行。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"max_buy_pool_size": 1})
     asyncio.run(service.run(trigger="manual"))
@@ -559,14 +557,14 @@ def test_hot_stock_ai_move_rejects_when_buy_pool_full(tmp_path: Path):
     assert len(idem["snapshot"]["pools"]["buy"]) == 1
 
 
-def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(tmp_path: Path):
+def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(pg_dsn: str):
     """同日自动刷新保留用户手动迁池与时间戳；进入 buy 池超限时降回 focus；跨日不继承。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"max_buy_pool_size": 2})
     asyncio.run(service.run(trigger="manual"))
@@ -621,14 +619,14 @@ def test_hot_stock_ai_auto_refresh_preserves_same_day_manual_moves(tmp_path: Pat
     assert "manual_pool" not in next(item for item in snap_next["entries"] if item["symbol"] == "600003")
 
 
-def test_hot_stock_ai_discussion_cache_prunes_expired_and_oversized(tmp_path: Path):
+def test_hot_stock_ai_discussion_cache_prunes_expired_and_oversized(pg_dsn: str):
     """讨论缓存保存时自动清理超过 7 天的过期记录，且超过 200 条仅保留最近 200 条。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     anchor = date(2026, 4, 24)
     expired_8d = (anchor - timedelta(days=8)).isoformat()
@@ -682,14 +680,14 @@ def test_hot_stock_ai_discussion_cache_prunes_expired_and_oversized(tmp_path: Pa
     assert default_now in loaded_default
 
 
-def test_hot_stock_ai_is_stale_handles_naive_timestamps(tmp_path: Path):
+def test_hot_stock_ai_is_stale_handles_naive_timestamps(pg_dsn: str):
     """is_stale() 使用 parse_cn_datetime，安全兼容历史 naive 时间戳而不抛 TypeError。"""
     service = HotStockAIService(
         provider=FakeProvider(),
         realtime_trade_date=FRESH_TRADE_DATE,
         kline_store=FakeKlineStore(),
         kronos_service=FakeKronos(),
-        state_store=SQLiteStateStore(str(tmp_path / "state.db")),
+        state_store=SQLiteStateStore(dsn=pg_dsn),
     )
     service.update_config({"refresh_interval_minutes": 5})
 

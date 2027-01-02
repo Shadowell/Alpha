@@ -69,8 +69,10 @@ class FakeProvider:
         return {}
 
 
-def _funnel(tmp_path, pool="candidate"):
-    service = FunnelService(provider=FakeProvider(), persist_db_path=str(tmp_path / "funnel_state.db"))
+def _funnel(pg_dsn: str, pool="candidate"):
+    service = FunnelService(
+        provider=FakeProvider(), persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.entries = {
         SYMBOL: {
             "symbol": SYMBOL,
@@ -88,7 +90,8 @@ def _funnel(tmp_path, pool="candidate"):
     return service
 
 
-def _notice(tmp_path, pool="candidate"):
+def _notice(pg_dsn: str, pool="candidate"):
+    _ = pg_dsn
     service = NoticeService(state_store=SimpleNamespace(load_notice_state=lambda: None, save_notice_state=lambda payload: None))
     service.entries = {
         SYMBOL: {
@@ -108,8 +111,8 @@ def _notice(tmp_path, pool="candidate"):
 
 
 @pytest.mark.parametrize("factory", [_funnel, _notice], ids=["funnel", "notice"])
-def test_cross_level_promotion_rejected_identically(tmp_path, factory):
-    service = factory(tmp_path)
+def test_cross_level_promotion_rejected_identically(pg_dsn, factory):
+    service = factory(pg_dsn)
 
     async def _move():
         if isinstance(service, FunnelService):
@@ -121,7 +124,7 @@ def test_cross_level_promotion_rejected_identically(tmp_path, factory):
     msg = asyncio.run(_move())
     assert "禁止跨级晋升" in msg
     # 两侧文案逐字一致
-    other = _notice(tmp_path) if isinstance(service, FunnelService) else _funnel(tmp_path)
+    other = _notice(pg_dsn) if isinstance(service, FunnelService) else _funnel(pg_dsn)
 
     async def _other():
         if isinstance(other, FunnelService):
@@ -133,8 +136,8 @@ def test_cross_level_promotion_rejected_identically(tmp_path, factory):
 
 
 @pytest.mark.parametrize("factory", [_funnel, _notice], ids=["funnel", "notice"])
-def test_stepwise_promote_demote_and_idempotent(tmp_path, factory):
-    service = factory(tmp_path)
+def test_stepwise_promote_demote_and_idempotent(pg_dsn, factory):
+    service = factory(pg_dsn)
 
     async def _move(target):
         if isinstance(service, FunnelService):
@@ -161,8 +164,8 @@ def test_stepwise_promote_demote_and_idempotent(tmp_path, factory):
 
 
 @pytest.mark.parametrize("factory", [_funnel, _notice], ids=["funnel", "notice"])
-def test_buy_pool_capacity_shared_rule(tmp_path, factory):
-    service = factory(tmp_path, pool="focus")
+def test_buy_pool_capacity_shared_rule(pg_dsn, factory):
+    service = factory(pg_dsn, pool="focus")
     max_size = service.config.buy_pool_max_size if isinstance(service, FunnelService) else None
     from app.config import StrategyConfig
 
@@ -199,8 +202,8 @@ def test_buy_pool_capacity_shared_rule(tmp_path, factory):
 
 
 @pytest.mark.parametrize("factory", [_funnel, _notice], ids=["funnel", "notice"])
-def test_missing_symbol_same_message(tmp_path, factory):
-    service = factory(tmp_path)
+def test_missing_symbol_same_message(pg_dsn, factory):
+    service = factory(pg_dsn)
 
     async def _move():
         if isinstance(service, FunnelService):
@@ -216,9 +219,9 @@ def test_missing_symbol_same_message(tmp_path, factory):
 
 
 @pytest.fixture()
-def client(tmp_path):
-    funnel = _funnel(tmp_path)
-    notice = _notice(tmp_path)
+def client(pg_dsn):
+    funnel = _funnel(pg_dsn)
+    notice = _notice(pg_dsn)
     container = SimpleNamespace(
         funnel_service=funnel,
         notice_service=notice,

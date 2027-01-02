@@ -1,23 +1,23 @@
 """模拟盘交易服务 — 下单、持仓、平仓、盈亏计算。
 
-数据存储在 data/funnel_state.db 的 paper_positions / paper_trades 表中。
+数据存储在 PostgreSQL ``funnel`` Schema 的 ``paper_positions`` / ``paper_trades`` / ``kv_store`` 表中。
 """
 
 from __future__ import annotations
 
 import json
 import math
-import sqlite3
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.services.sqlite_migrations import FUNNEL_DB_MIGRATIONS, migrate_database
+import psycopg
+
+from app.services.pg_migrations import FUNNEL_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, resolve_database_url
 from app.services.time_utils import now_cn
-
-
-_DB_PATH = Path("data/funnel_state.db")
 
 # A股交易费用默认值
 DEFAULT_COMMISSION_RATE = 0.00025  # 佣金费率 万2.5（双向）
@@ -76,30 +76,31 @@ class Position:
 
 
 class PaperTradingService:
-    def __init__(self, db_path: str | Path = _DB_PATH):
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        dsn: str | None = None,
+    ) -> None:
+        self.dsn = resolve_database_url(dsn or db_path)
         self.commission_rate = DEFAULT_COMMISSION_RATE
         self.min_commission = DEFAULT_MIN_COMMISSION
         self.stamp_tax_rate = DEFAULT_STAMP_TAX_RATE
         self.slippage_rate = DEFAULT_SLIPPAGE_RATE
-        # funnel_state.db is shared with SQLiteStateStore: both stores run the
-        # same migration registry so PRAGMA user_version stays consistent.
-        migrate_database(self.db_path, FUNNEL_DB_MIGRATIONS)
+        # funnel Schema 与 SQLiteStateStore / HermesMemory 共用同一迁移注册表。
+        migrate_namespace(self.dsn, "funnel", FUNNEL_PG_MIGRATIONS)
         self._load_settings()
 
     def _load_settings(self) -> None:
         """从 kv_store 加载已持久化的费用配置，不存在或非法时回退默认值。"""
-        conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT value_json FROM kv_store WHERE key = ?",
-                (SETTINGS_KV_KEY,),
-            ).fetchone()
-        except sqlite3.Error:
+            with pg_connection(self.dsn) as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM kv_store WHERE key = %s",
+                    (SETTINGS_KV_KEY,),
+                ).fetchone()
+        except psycopg.Error:
             return
-        finally:
-            conn.close()
         if row is None:
             return
         try:
@@ -120,21 +121,17 @@ class PaperTradingService:
     def _save_settings(self, settings: dict[str, float]) -> None:
         payload = json.dumps(settings, ensure_ascii=False)
         updated_at = now_cn().isoformat()
-        conn = self._connect()
-        try:
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO kv_store (key, value_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value_json = excluded.value_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (SETTINGS_KV_KEY, payload, updated_at),
-                )
-        finally:
-            conn.close()
+        with pg_connection(self.dsn) as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_store (key, value_json, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (SETTINGS_KV_KEY, payload, updated_at),
+            )
 
     def update_settings(self, **kwargs: Any) -> None:
         """Update fee settings atomically after range validation.
@@ -180,15 +177,6 @@ class PaperTradingService:
         total_fee = commission + stamp_tax
         return round(slip_price, 4), round(total_fee, 2)
 
-    # ── schema ──
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
-
     # ── 开仓 ──
 
     def open_position(
@@ -198,27 +186,32 @@ class PaperTradingService:
         price: float,
         qty: int = 100,
         note: str = "",
-    ) -> dict:
+    ) -> dict[str, Any]:
         pid = uuid.uuid4().hex[:12]
         tid = uuid.uuid4().hex[:12]
         ts = now_cn().isoformat(timespec="seconds")
 
         actual_price, buy_fee = self._calc_buy_cost(price, qty)
 
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
-                """INSERT INTO paper_positions
-                   (id, symbol, name, direction, qty, cost_price, current_price, opened_at, status, buy_fee, note)
-                   VALUES (?, ?, ?, 'long', ?, ?, ?, ?, 'open', ?, ?)""",
+                """
+                INSERT INTO paper_positions
+                    (id, symbol, name, direction, qty, cost_price, current_price,
+                     opened_at, status, buy_fee, note)
+                VALUES (%s, %s, %s, 'long', %s, %s, %s, %s, 'open', %s, %s)
+                """,
                 (pid, symbol, name, qty, actual_price, actual_price, ts, buy_fee, note),
             )
             conn.execute(
-                """INSERT INTO paper_trades
-                   (id, position_id, symbol, name, action, qty, price, fee, created_at, note)
-                   VALUES (?, ?, ?, ?, 'buy', ?, ?, ?, ?, ?)""",
+                """
+                INSERT INTO paper_trades
+                    (id, position_id, symbol, name, action, qty, price, fee,
+                     created_at, note)
+                VALUES (%s, %s, %s, %s, 'buy', %s, %s, %s, %s, %s)
+                """,
                 (tid, pid, symbol, name, qty, actual_price, buy_fee, ts, note),
             )
-            conn.commit()
 
         return {
             "id": pid,
@@ -235,10 +228,10 @@ class PaperTradingService:
 
     def close_position(
         self, position_id: str, price: float, note: str = ""
-    ) -> dict | None:
-        with self._connect() as conn:
+    ) -> dict[str, Any] | None:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT * FROM paper_positions WHERE id = ? AND status = 'open'",
+                "SELECT * FROM paper_positions WHERE id = %s AND status = 'open'",
                 (position_id,),
             ).fetchone()
             if not row:
@@ -248,7 +241,7 @@ class PaperTradingService:
             tid = uuid.uuid4().hex[:12]
             qty = row["qty"]
             cost = row["cost_price"]
-            buy_fee = row["buy_fee"] if "buy_fee" in row.keys() else 0
+            buy_fee = float(row.get("buy_fee") or 0.0)
 
             actual_sell, sell_fee = self._calc_sell_cost(price, qty)
             total_fee = buy_fee + sell_fee
@@ -257,15 +250,24 @@ class PaperTradingService:
             rpnl_pct = rpnl / invested * 100 if invested else 0
 
             conn.execute(
-                """UPDATE paper_positions
-                   SET status='closed', closed_at=?, close_price=?, current_price=?, sell_fee=?
-                   WHERE id=?""",
+                """
+                UPDATE paper_positions
+                SET status = 'closed',
+                    closed_at = %s,
+                    close_price = %s,
+                    current_price = %s,
+                    sell_fee = %s
+                WHERE id = %s
+                """,
                 (ts, actual_sell, actual_sell, sell_fee, position_id),
             )
             conn.execute(
-                """INSERT INTO paper_trades
-                   (id, position_id, symbol, name, action, qty, price, fee, created_at, note)
-                   VALUES (?, ?, ?, ?, 'sell', ?, ?, ?, ?, ?)""",
+                """
+                INSERT INTO paper_trades
+                    (id, position_id, symbol, name, action, qty, price, fee,
+                     created_at, note)
+                VALUES (%s, %s, %s, %s, 'sell', %s, %s, %s, %s, %s)
+                """,
                 (
                     tid,
                     position_id,
@@ -278,7 +280,6 @@ class PaperTradingService:
                     note,
                 ),
             )
-            conn.commit()
 
             return {
                 "id": position_id,
@@ -296,34 +297,33 @@ class PaperTradingService:
 
     # ── 批量更新持仓价格 ──
 
-    def update_prices(self, price_map: dict[str, float]):
+    def update_prices(self, price_map: dict[str, float]) -> None:
         """用最新行情更新所有 open 持仓的 current_price。"""
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT id, symbol FROM paper_positions WHERE status='open'"
+                "SELECT id, symbol FROM paper_positions WHERE status = 'open'"
             ).fetchall()
             for r in rows:
                 p = price_map.get(r["symbol"])
                 if p and p > 0:
                     conn.execute(
-                        "UPDATE paper_positions SET current_price=? WHERE id=?",
+                        "UPDATE paper_positions SET current_price = %s WHERE id = %s",
                         (p, r["id"]),
                     )
-            conn.commit()
 
     # ── 查询 ──
 
     def get_open_positions(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT * FROM paper_positions WHERE status='open' ORDER BY opened_at DESC"
+                "SELECT * FROM paper_positions WHERE status = 'open' ORDER BY opened_at DESC"
             ).fetchall()
         return [self._to_position_dict(r) for r in rows]
 
     def get_closed_positions(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT * FROM paper_positions WHERE status='closed' ORDER BY closed_at DESC LIMIT ?",
+                "SELECT * FROM paper_positions WHERE status = 'closed' ORDER BY closed_at DESC LIMIT %s",
                 (limit,),
             ).fetchall()
         return [self._to_position_dict(r) for r in rows]
@@ -388,16 +388,16 @@ class PaperTradingService:
         }
 
     def get_trades(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT * FROM paper_trades ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM paper_trades ORDER BY created_at DESC LIMIT %s",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
 
     # ── helpers ──
 
-    def _to_position_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _to_position_dict(self, row: Mapping[str, Any]) -> dict[str, Any]:
         d = dict(row)
         cost = d["cost_price"]
         cur = d["current_price"]

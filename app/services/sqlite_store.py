@@ -1,53 +1,53 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import uuid
+from collections.abc import Mapping
 from pathlib import Path
-
-from app.services.time_utils import now_cn
 from typing import Any
 
-from app.services.sqlite_migrations import FUNNEL_DB_MIGRATIONS, migrate_database
+from app.services.pg_migrations import FUNNEL_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, resolve_database_url
+from app.services.time_utils import now_cn
 
 
 class SQLiteStateStore:
-    def __init__(self, db_path: str = "data/funnel_state.db") -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        dsn: str | None = None,
+    ) -> None:
+        self.dsn = resolve_database_url(dsn or db_path)
         # Schema is created/upgraded once per process start; read/write paths
         # below never execute DDL.
-        migrate_database(self.db_path, FUNNEL_DB_MIGRATIONS)
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        migrate_namespace(self.dsn, "funnel", FUNNEL_PG_MIGRATIONS)
 
     def get_kv(self, key: str) -> Any | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT value_json FROM kv_store WHERE key = ?", (key,)
+                "SELECT value_json FROM kv_store WHERE key = %s",
+                (key,),
             ).fetchone()
             if row is None:
                 return None
             return self._loads_json(row["value_json"], default=None)
 
     def set_kv(self, key: str, value: Any) -> None:
-
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
                 """
-                INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                INSERT INTO kv_store (key, value_json, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
                 """,
                 (key, self._dumps_json(value), now_cn().isoformat()),
             )
-            conn.commit()
 
     def load_state(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute("SELECT * FROM funnel_state WHERE id = 1").fetchone()
             if row is None:
                 return None
@@ -64,21 +64,21 @@ class SQLiteStateStore:
             }
 
     def save_state(self, payload: dict[str, Any]) -> None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
                 """
                 INSERT INTO funnel_state (
                     id, trade_date, entries_json, hot_concepts_json, hot_stocks_json,
                     updated_at, hot_stocks_updated_at, frozen
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (1, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
-                    trade_date=excluded.trade_date,
-                    entries_json=excluded.entries_json,
-                    hot_concepts_json=excluded.hot_concepts_json,
-                    hot_stocks_json=excluded.hot_stocks_json,
-                    updated_at=excluded.updated_at,
-                    hot_stocks_updated_at=excluded.hot_stocks_updated_at,
-                    frozen=excluded.frozen
+                    trade_date = excluded.trade_date,
+                    entries_json = excluded.entries_json,
+                    hot_concepts_json = excluded.hot_concepts_json,
+                    hot_stocks_json = excluded.hot_stocks_json,
+                    updated_at = excluded.updated_at,
+                    hot_stocks_updated_at = excluded.hot_stocks_updated_at,
+                    frozen = excluded.frozen
                 """,
                 (
                     payload.get("trade_date", ""),
@@ -91,12 +91,17 @@ class SQLiteStateStore:
                     1 if payload.get("frozen", False) else 0,
                 ),
             )
-            conn.commit()
 
     def get_active_strategy_profile(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT id, name, config_json, updated_at FROM strategy_profiles WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
+                """
+                SELECT id, name, config_json, updated_at
+                FROM strategy_profiles
+                WHERE is_active = 1
+                ORDER BY id DESC
+                LIMIT 1
+                """
             ).fetchone()
             if row is None:
                 return None
@@ -110,28 +115,30 @@ class SQLiteStateStore:
     def upsert_single_active_strategy_profile(
         self, name: str, config: dict[str, Any], updated_at: str
     ) -> dict[str, Any]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
                 "UPDATE strategy_profiles SET is_active = 0 WHERE is_active = 1"
             )
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO strategy_profiles(name, config_json, is_active, updated_at)
-                VALUES (?, ?, 1, ?)
+                VALUES (%s, %s, 1, %s)
+                RETURNING id, name, config_json, updated_at
                 """,
                 (name, self._dumps_json(config), updated_at),
-            )
-            conn.commit()
+            ).fetchone()
 
-        active = self.get_active_strategy_profile()
-        return (
-            active
-            if active is not None
-            else {"id": 0, "name": name, "config": config, "updated_at": updated_at}
-        )
+        if row is not None:
+            return {
+                "id": int(row["id"]),
+                "name": row["name"],
+                "config": self._loads_json(row["config_json"], default={}),
+                "updated_at": row["updated_at"],
+            }
+        return {"id": 0, "name": name, "config": config, "updated_at": updated_at}
 
     def load_notice_state(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute("SELECT * FROM notice_state WHERE id = 1").fetchone()
             if row is None:
                 return None
@@ -144,17 +151,19 @@ class SQLiteStateStore:
             }
 
     def save_notice_state(self, payload: dict[str, Any]) -> None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
                 """
-                INSERT INTO notice_state(id, trade_date, entries_json, updated_at, llm_enabled, source)
-                VALUES (1, ?, ?, ?, ?, ?)
+                INSERT INTO notice_state(
+                    id, trade_date, entries_json, updated_at, llm_enabled, source
+                )
+                VALUES (1, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
-                    trade_date=excluded.trade_date,
-                    entries_json=excluded.entries_json,
-                    updated_at=excluded.updated_at,
-                    llm_enabled=excluded.llm_enabled,
-                    source=excluded.source
+                    trade_date = excluded.trade_date,
+                    entries_json = excluded.entries_json,
+                    updated_at = excluded.updated_at,
+                    llm_enabled = excluded.llm_enabled,
+                    source = excluded.source
                 """,
                 (
                     payload.get("trade_date", ""),
@@ -164,59 +173,77 @@ class SQLiteStateStore:
                     payload.get("source", ""),
                 ),
             )
-            conn.commit()
 
     # ─── 自定义策略 CRUD ───
 
     def list_custom_strategies(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT id, name, description, rules_json, is_builtin, is_default, created_at, updated_at FROM custom_strategies ORDER BY is_builtin DESC, name ASC"
+                """
+                SELECT id, name, description, rules_json, is_builtin, is_default,
+                       created_at, updated_at
+                FROM custom_strategies
+                ORDER BY is_builtin DESC, name ASC
+                """
             ).fetchall()
             return [self._strategy_row_to_dict(r) for r in rows]
 
     def get_custom_strategy(self, strategy_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT id, name, description, rules_json, is_builtin, is_default, created_at, updated_at FROM custom_strategies WHERE id = ?",
+                """
+                SELECT id, name, description, rules_json, is_builtin, is_default,
+                       created_at, updated_at
+                FROM custom_strategies
+                WHERE id = %s
+                """,
                 (strategy_id,),
             ).fetchone()
             return self._strategy_row_to_dict(row) if row else None
 
     def get_default_custom_strategy(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT id, name, description, rules_json, is_builtin, is_default, created_at, updated_at FROM custom_strategies WHERE is_default = 1 ORDER BY updated_at DESC LIMIT 1"
+                """
+                SELECT id, name, description, rules_json, is_builtin, is_default,
+                       created_at, updated_at
+                FROM custom_strategies
+                WHERE is_default = 1
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """
             ).fetchone()
             return self._strategy_row_to_dict(row) if row else None
 
     def upsert_custom_strategy(self, payload: dict[str, Any]) -> dict[str, Any]:
-
         sid = str(payload.get("id") or "").strip()
         if not sid:
-            import uuid
-
             sid = uuid.uuid4().hex
         now = now_cn().isoformat(timespec="seconds")
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             existing = conn.execute(
-                "SELECT id, created_at, is_builtin FROM custom_strategies WHERE id = ?",
+                "SELECT id, created_at, is_builtin FROM custom_strategies WHERE id = %s",
                 (sid,),
             ).fetchone()
             created_at = existing["created_at"] if existing else now
             is_builtin = bool(payload.get("is_builtin", False))
             if existing:
                 is_builtin = bool(existing["is_builtin"])  # builtin 不可改成 false
-            conn.execute(
+            row = conn.execute(
                 """
-                INSERT INTO custom_strategies (id, name, description, rules_json, is_builtin, is_default, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO custom_strategies (
+                    id, name, description, rules_json, is_builtin, is_default,
+                    created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name,
-                    description=excluded.description,
-                    rules_json=excluded.rules_json,
-                    is_default=excluded.is_default,
-                    updated_at=excluded.updated_at
+                    name = excluded.name,
+                    description = excluded.description,
+                    rules_json = excluded.rules_json,
+                    is_default = excluded.is_default,
+                    updated_at = excluded.updated_at
+                RETURNING id, name, description, rules_json, is_builtin, is_default,
+                          created_at, updated_at
                 """,
                 (
                     sid,
@@ -228,28 +255,27 @@ class SQLiteStateStore:
                     created_at,
                     now,
                 ),
-            )
-            conn.commit()
-        out = self.get_custom_strategy(sid)
-        return out or {}
+            ).fetchone()
+        return self._strategy_row_to_dict(row)
 
     def delete_custom_strategy(self, strategy_id: str) -> bool:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
-                "SELECT is_builtin FROM custom_strategies WHERE id = ?", (strategy_id,)
+                "SELECT is_builtin FROM custom_strategies WHERE id = %s",
+                (strategy_id,),
             ).fetchone()
             if not row:
                 return False
             if int(row["is_builtin"]) == 1:
                 raise ValueError("内置策略不可删除")
-            conn.execute("DELETE FROM custom_strategies WHERE id = ?", (strategy_id,))
-            conn.commit()
+            conn.execute("DELETE FROM custom_strategies WHERE id = %s", (strategy_id,))
             return True
 
     def set_default_custom_strategy(self, strategy_id: str) -> bool:
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             exists = conn.execute(
-                "SELECT 1 FROM custom_strategies WHERE id = ?", (strategy_id,)
+                "SELECT 1 FROM custom_strategies WHERE id = %s",
+                (strategy_id,),
             ).fetchone()
             if not exists:
                 return False
@@ -257,31 +283,29 @@ class SQLiteStateStore:
                 "UPDATE custom_strategies SET is_default = 0 WHERE is_default = 1"
             )
             conn.execute(
-                "UPDATE custom_strategies SET is_default = 1 WHERE id = ?",
+                "UPDATE custom_strategies SET is_default = 1 WHERE id = %s",
                 (strategy_id,),
             )
-            conn.commit()
             return True
 
     def ensure_builtin_custom_strategies(self, defaults: list[dict[str, Any]]) -> int:
         """幂等写入内置策略：仅当 id 不存在时插入（保留用户修改）。返回新插入条数。"""
-
         inserted = 0
         now = now_cn().isoformat(timespec="seconds")
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             for s in defaults:
                 sid = str(s.get("id") or "").strip()
                 if not sid:
                     continue
-                exists = conn.execute(
-                    "SELECT 1 FROM custom_strategies WHERE id = ?", (sid,)
-                ).fetchone()
-                if exists:
-                    continue
-                conn.execute(
+                row = conn.execute(
                     """
-                    INSERT INTO custom_strategies (id, name, description, rules_json, is_builtin, is_default, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                    INSERT INTO custom_strategies (
+                        id, name, description, rules_json, is_builtin, is_default,
+                        created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, 1, %s, %s, %s)
+                    ON CONFLICT(id) DO NOTHING
+                    RETURNING id
                     """,
                     (
                         sid,
@@ -292,8 +316,9 @@ class SQLiteStateStore:
                         str(s.get("created_at") or now),
                         str(s.get("updated_at") or now),
                     ),
-                )
-                inserted += 1
+                ).fetchone()
+                if row is not None:
+                    inserted += 1
             # 若没有任何 is_default=1 的策略，把 defaults 里第一个 is_default 的设为默认
             any_default = conn.execute(
                 "SELECT 1 FROM custom_strategies WHERE is_default = 1 LIMIT 1"
@@ -302,14 +327,13 @@ class SQLiteStateStore:
                 for s in defaults:
                     if s.get("is_default"):
                         conn.execute(
-                            "UPDATE custom_strategies SET is_default = 1 WHERE id = ?",
+                            "UPDATE custom_strategies SET is_default = 1 WHERE id = %s",
                             (str(s["id"]),),
                         )
                         break
-            conn.commit()
         return inserted
 
-    def _strategy_row_to_dict(self, row) -> dict[str, Any]:
+    def _strategy_row_to_dict(self, row: Mapping[str, Any] | None) -> dict[str, Any]:
         if row is None:
             return {}
         return {
@@ -335,3 +359,8 @@ class SQLiteStateStore:
             return json.loads(raw)
         except Exception:
             return default
+
+
+StateStore = SQLiteStateStore
+
+__all__ = ["SQLiteStateStore", "StateStore"]

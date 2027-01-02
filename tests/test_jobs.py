@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import threading
-from pathlib import Path
+from zoneinfo import ZoneInfo
 
+import app.services.job_store as job_store_module
 from app.services.job_store import JobStore
 from app.services.jobs import JobConflict, JobManager
 
 
-def _make(tmp_path: Path, *, max_retained: int = 200) -> tuple[JobStore, JobManager]:
-    store = JobStore(tmp_path / "jobs.db")
+def _make(pg_dsn: str, *, max_retained: int = 200) -> tuple[JobStore, JobManager]:
+    store = JobStore(dsn=pg_dsn)
     return store, JobManager(store, max_retained=max_retained)
 
 
-def test_submit_poll_success_and_progress(tmp_path: Path):
-    store, manager = _make(tmp_path)
+def test_submit_poll_success_and_progress(pg_dsn: str):
+    store, manager = _make(pg_dsn)
 
     async def scenario():
         gate = threading.Event()
@@ -46,8 +48,8 @@ def test_submit_poll_success_and_progress(tmp_path: Path):
     asyncio.run(scenario())
 
 
-def test_duplicate_active_job_raises_conflict(tmp_path: Path):
-    _, manager = _make(tmp_path)
+def test_duplicate_active_job_raises_conflict(pg_dsn: str):
+    _, manager = _make(pg_dsn)
 
     async def scenario():
         gate = threading.Event()
@@ -72,8 +74,8 @@ def test_duplicate_active_job_raises_conflict(tmp_path: Path):
     asyncio.run(scenario())
 
 
-def test_failed_runner_records_error(tmp_path: Path):
-    _, manager = _make(tmp_path)
+def test_failed_runner_records_error(pg_dsn: str):
+    _, manager = _make(pg_dsn)
 
     async def scenario():
         async def runner(ctx):
@@ -89,8 +91,8 @@ def test_failed_runner_records_error(tmp_path: Path):
     asyncio.run(scenario())
 
 
-def test_timeout_marks_failed(tmp_path: Path):
-    _, manager = _make(tmp_path)
+def test_timeout_marks_failed(pg_dsn: str):
+    _, manager = _make(pg_dsn)
 
     async def scenario():
         async def runner(ctx):
@@ -105,8 +107,8 @@ def test_timeout_marks_failed(tmp_path: Path):
     asyncio.run(scenario())
 
 
-def test_cancel_marks_interrupted(tmp_path: Path):
-    _, manager = _make(tmp_path)
+def test_cancel_marks_interrupted(pg_dsn: str):
+    _, manager = _make(pg_dsn)
 
     async def scenario():
         gate = threading.Event()
@@ -125,8 +127,8 @@ def test_cancel_marks_interrupted(tmp_path: Path):
     asyncio.run(scenario())
 
 
-def test_restart_marks_active_jobs_interrupted(tmp_path: Path):
-    store, _ = _make(tmp_path)
+def test_restart_marks_active_jobs_interrupted(pg_dsn: str):
+    store, _ = _make(pg_dsn)
     store.create(job_id="running1", kind="agent_run", dedupe_key="daily_review")
     store.update("running1", status="running")
     store.create(job_id="queued1", kind="strategy_scan", dedupe_key="s1")
@@ -140,8 +142,8 @@ def test_restart_marks_active_jobs_interrupted(tmp_path: Path):
     assert {j["id"] for j in recovered.list_jobs()} == {"running1", "queued1"}
 
 
-def test_list_jobs_filter_and_limit(tmp_path: Path):
-    store, manager = _make(tmp_path)
+def test_list_jobs_filter_and_limit(pg_dsn: str):
+    store, manager = _make(pg_dsn)
     for index in range(5):
         store.create(job_id=f"a{index}", kind="agent_run")
         store.update(f"a{index}", status="succeeded")
@@ -154,8 +156,8 @@ def test_list_jobs_filter_and_limit(tmp_path: Path):
     assert [job["id"] for job in manager.list_jobs(kind="strategy_scan")] == ["b1"]
 
 
-def test_prune_keeps_recent_finished_jobs(tmp_path: Path):
-    store, manager = _make(tmp_path, max_retained=3)
+def test_prune_keeps_recent_finished_jobs(pg_dsn: str):
+    store, manager = _make(pg_dsn, max_retained=3)
     for index in range(6):
         store.create(job_id=f"j{index}", kind="agent_run")
         store.update(f"j{index}", status="succeeded", finished_at=f"2026-01-01T00:00:0{index}")
@@ -164,8 +166,8 @@ def test_prune_keeps_recent_finished_jobs(tmp_path: Path):
     assert len(manager.list_jobs(limit=10)) == 3
 
 
-def test_stats_counts_statuses(tmp_path: Path):
-    store, manager = _make(tmp_path)
+def test_stats_counts_statuses(pg_dsn: str):
+    store, manager = _make(pg_dsn)
     store.create(job_id="q", kind="agent_run")
     store.create(job_id="r", kind="agent_run")
     store.update("r", status="running")
@@ -175,3 +177,28 @@ def test_stats_counts_statuses(tmp_path: Path):
     assert stats["queued"] == 1
     assert stats["running"] == 1
     assert stats["succeeded"] == 1
+
+
+def test_same_second_ordering_and_prune_use_seq_desc(pg_dsn: str, monkeypatch):
+    fixed_now = datetime(2026, 10, 22, 10, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(job_store_module, "now_cn", lambda: fixed_now)
+
+    store, _ = _make(pg_dsn)
+    for idx in range(5):
+        store.create(job_id=f"same-{idx}", kind="agent_run", dedupe_key="dup")
+
+    # 同一秒创建时，seq DESC 保证最新插入的记录优先返回
+    assert [j["id"] for j in store.list_jobs(limit=5)] == [
+        "same-4",
+        "same-3",
+        "same-2",
+        "same-1",
+        "same-0",
+    ]
+    active = store.find_active("agent_run", "dup")
+    assert active is not None and active["id"] == "same-4"
+
+    for idx in range(5):
+        store.update(f"same-{idx}", status="succeeded")
+    assert store.prune(2) == 3
+    assert [j["id"] for j in store.list_jobs(limit=10)] == ["same-4", "same-3"]

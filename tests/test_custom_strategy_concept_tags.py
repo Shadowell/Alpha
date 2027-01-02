@@ -83,8 +83,8 @@ def _scanner(store, state_store, concept_tagger=None) -> CustomStrategyScanner:
     )
 
 
-def test_hits_carry_concept_tags_and_persist_snapshot(tmp_path):
-    state_store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_hits_carry_concept_tags_and_persist_snapshot(pg_dsn):
+    state_store = SQLiteStateStore(dsn=pg_dsn)
     seen: list[set[str]] = []
 
     async def tagger(symbols: set[str]):
@@ -110,8 +110,8 @@ def test_hits_carry_concept_tags_and_persist_snapshot(tmp_path):
     assert restored["hits"][0]["concept_tags"][0]["name"] == "电机"
 
 
-def test_tagger_failure_degrades_to_empty_tags_without_leaking(tmp_path):
-    state_store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_tagger_failure_degrades_to_empty_tags_without_leaking(pg_dsn):
+    state_store = SQLiteStateStore(dsn=pg_dsn)
 
     async def boom(symbols: set[str]):
         raise RuntimeError("akshare upstream leaked 500")
@@ -125,8 +125,8 @@ def test_tagger_failure_degrades_to_empty_tags_without_leaking(tmp_path):
     assert "leaked" not in repr(payload)
 
 
-def test_tagger_returning_garbage_is_ignored(tmp_path):
-    state_store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_tagger_returning_garbage_is_ignored(pg_dsn):
+    state_store = SQLiteStateStore(dsn=pg_dsn)
 
     async def garbage(symbols: set[str]):
         return {"600000": ["不是字典", {"name": "电机"}, 42]}
@@ -136,8 +136,8 @@ def test_tagger_returning_garbage_is_ignored(tmp_path):
     assert payload["hits"][0]["concept_tags"] == [{"name": "电机"}]
 
 
-def test_scanner_without_tagger_keeps_empty_concept_tags(tmp_path):
-    state_store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_scanner_without_tagger_keeps_empty_concept_tags(pg_dsn):
+    state_store = SQLiteStateStore(dsn=pg_dsn)
     scanner = _scanner(None, state_store, None)
     payload = asyncio.run(scanner.scan(_strategy()))
     assert payload["hits"][0]["concept_tags"] == []

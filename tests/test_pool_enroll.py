@@ -2,7 +2,7 @@
 
 覆盖：入池成功、重复入池幂等、逐级晋升到目标池、跨级非法（文案与 /api/pool/move
 逐字一致）、买入池容量满、非法 symbol/source/name 超长由 Pydantic 422、审计字段落盘。
-不触碰仓库 data/*.db（一律 tmp_path SQLite）。
+不触碰生产库（一律使用 pg_dsn 临时 Schema 隔离）。
 """
 
 from __future__ import annotations
@@ -54,11 +54,12 @@ def _entry(symbol: str, pool: str, name: str = "占位") -> dict:
 
 
 def _funnel(
-    tmp_path, entries: dict | None = None, name_map: dict | None = None
+    pg_dsn: str, entries: dict | None = None, name_map: dict | None = None
 ) -> FunnelService:
     service = FunnelService(
         provider=FakeProvider(name_map),
-        persist_db_path=str(tmp_path / "funnel_state.db"),
+        persist_db_path=pg_dsn,
+        legacy_json_path=None,
     )
     service.trade_date = "2026-10-22"
     service.entries = dict(entries) if entries is not None else {}
@@ -80,8 +81,8 @@ def _app_client(service: FunnelService) -> TestClient:
 # ── 服务级 ──
 
 
-def test_enroll_creates_candidate_entry_with_audit(tmp_path):
-    service = _funnel(tmp_path)
+def test_enroll_creates_candidate_entry_with_audit(pg_dsn):
+    service = _funnel(pg_dsn)
     resp = asyncio.run(service.enroll_pool(SYMBOL, "北方国际", "strategy_scan"))
     assert resp.success is True
     assert resp.pool == "candidate" and resp.created is True and resp.moved is False
@@ -93,15 +94,15 @@ def test_enroll_creates_candidate_entry_with_audit(tmp_path):
     assert entry["concept_tags"] == [] and entry["transitions"]["above60_count"] == 0
 
 
-def test_enroll_falls_back_to_provider_name_map(tmp_path):
-    service = _funnel(tmp_path, name_map={SYMBOL: "北方国际"})
+def test_enroll_falls_back_to_provider_name_map(pg_dsn):
+    service = _funnel(pg_dsn, name_map={SYMBOL: "北方国际"})
     resp = asyncio.run(service.enroll_pool(SYMBOL, None, "strategy_scan"))
     assert resp.success is True
     assert service.entries[SYMBOL]["name"] == "北方国际"
 
 
-def test_enroll_is_idempotent_for_duplicate_symbol(tmp_path):
-    service = _funnel(tmp_path)
+def test_enroll_is_idempotent_for_duplicate_symbol(pg_dsn):
+    service = _funnel(pg_dsn)
 
     async def _run():
         first = await service.enroll_pool(SYMBOL, "北方国际", "strategy_scan")
@@ -124,8 +125,8 @@ def test_enroll_is_idempotent_for_duplicate_symbol(tmp_path):
     )
 
 
-def test_enroll_with_target_focus_promotes_stepwise(tmp_path):
-    service = _funnel(tmp_path)
+def test_enroll_with_target_focus_promotes_stepwise(pg_dsn):
+    service = _funnel(pg_dsn)
     resp = asyncio.run(
         service.enroll_pool("600508", "上海能源", "strategy_scan", target_pool="focus")
     )
@@ -137,8 +138,8 @@ def test_enroll_with_target_focus_promotes_stepwise(tmp_path):
     )
 
 
-def test_enroll_new_symbol_to_buy_is_cross_level_illegal_message(tmp_path):
-    service = _funnel(tmp_path)
+def test_enroll_new_symbol_to_buy_is_cross_level_illegal_message(pg_dsn):
+    service = _funnel(pg_dsn)
     resp = asyncio.run(
         service.enroll_pool(SYMBOL, "北方国际", "strategy_scan", target_pool="buy")
     )
@@ -148,15 +149,15 @@ def test_enroll_new_symbol_to_buy_is_cross_level_illegal_message(tmp_path):
     assert SYMBOL not in service.entries
 
 
-def test_enroll_missing_entry_move_equivalence_still_holds(tmp_path):
+def test_enroll_missing_entry_move_equivalence_still_holds(pg_dsn):
     # 基线核对：move 对不在池个股仍返回既有文案，enroll 不改变该语义。
-    service = _funnel(tmp_path)
+    service = _funnel(pg_dsn)
     moved = asyncio.run(service.move_pool("999999", "focus"))
     assert moved.success is False and moved.message == MISSING_ENTRY_MESSAGE
 
 
-def test_enroll_into_full_buy_pool_returns_capacity_message(tmp_path):
-    service = _funnel(tmp_path)
+def test_enroll_into_full_buy_pool_returns_capacity_message(pg_dsn):
+    service = _funnel(pg_dsn)
     limit = service.config.buy_pool_max_size
     service.entries = {
         "600508": _entry("600508", "focus", "上海能源"),
@@ -173,8 +174,8 @@ def test_enroll_into_full_buy_pool_returns_capacity_message(tmp_path):
 # ── API 级（前端 funnel.js 固定契约：{symbol, name, source}）──
 
 
-def test_api_enroll_success_and_pool_field(tmp_path):
-    client = _app_client(_funnel(tmp_path))
+def test_api_enroll_success_and_pool_field(pg_dsn):
+    client = _app_client(_funnel(pg_dsn))
     resp = client.post(
         "/api/pool/enroll",
         json={"symbol": SYMBOL, "name": "北方国际", "source": "strategy_scan"},
@@ -186,8 +187,8 @@ def test_api_enroll_success_and_pool_field(tmp_path):
     assert body["symbol"] == SYMBOL
 
 
-def test_api_enroll_cross_level_400_same_detail_as_move(tmp_path):
-    service = _funnel(tmp_path, entries={SYMBOL: _entry(SYMBOL, "candidate")})
+def test_api_enroll_cross_level_400_same_detail_as_move(pg_dsn):
+    service = _funnel(pg_dsn, entries={SYMBOL: _entry(SYMBOL, "candidate")})
     client = _app_client(service)
     move_resp = client.post(
         "/api/pool/move", json={"symbol": SYMBOL, "target_pool": "buy"}
@@ -205,8 +206,8 @@ def test_api_enroll_cross_level_400_same_detail_as_move(tmp_path):
     assert enroll_resp.json()["detail"] == move_resp.json()["detail"]
 
 
-def test_api_enroll_capacity_full_400_message_matches_move(tmp_path):
-    service = _funnel(tmp_path)
+def test_api_enroll_capacity_full_400_message_matches_move(pg_dsn):
+    service = _funnel(pg_dsn)
     limit = service.config.buy_pool_max_size
     service.entries = {
         "600508": _entry("600508", "focus"),
@@ -234,16 +235,16 @@ def test_api_enroll_capacity_full_400_message_matches_move(tmp_path):
 
 
 @pytest.mark.parametrize("bad_symbol", ["abc123", "12345", "1234567", ""])
-def test_api_enroll_invalid_symbol_422(tmp_path, bad_symbol):
-    client = _app_client(_funnel(tmp_path))
+def test_api_enroll_invalid_symbol_422(pg_dsn, bad_symbol):
+    client = _app_client(_funnel(pg_dsn))
     resp = client.post(
         "/api/pool/enroll", json={"symbol": bad_symbol, "source": "strategy_scan"}
     )
     assert resp.status_code == 422
 
 
-def test_api_enroll_symbol_prefix_normalized(tmp_path):
-    client = _app_client(_funnel(tmp_path, name_map={SYMBOL: "北方国际"}))
+def test_api_enroll_symbol_prefix_normalized(pg_dsn):
+    client = _app_client(_funnel(pg_dsn, name_map={SYMBOL: "北方国际"}))
     resp = client.post(
         "/api/pool/enroll", json={"symbol": "sz000065", "source": "strategy_scan"}
     )
@@ -251,8 +252,8 @@ def test_api_enroll_symbol_prefix_normalized(tmp_path):
     assert resp.json()["symbol"] == SYMBOL
 
 
-def test_api_enroll_invalid_source_and_target_422(tmp_path):
-    client = _app_client(_funnel(tmp_path))
+def test_api_enroll_invalid_source_and_target_422(pg_dsn):
+    client = _app_client(_funnel(pg_dsn))
     bad_source = client.post(
         "/api/pool/enroll", json={"symbol": SYMBOL, "source": "hot_tip"}
     )
@@ -263,8 +264,8 @@ def test_api_enroll_invalid_source_and_target_422(tmp_path):
     assert bad_target.status_code == 422
 
 
-def test_api_enroll_name_too_long_422(tmp_path):
-    client = _app_client(_funnel(tmp_path))
+def test_api_enroll_name_too_long_422(pg_dsn):
+    client = _app_client(_funnel(pg_dsn))
     resp = client.post(
         "/api/pool/enroll",
         json={"symbol": SYMBOL, "name": "名" * 65, "source": "strategy_scan"},
@@ -272,23 +273,23 @@ def test_api_enroll_name_too_long_422(tmp_path):
     assert resp.status_code == 422
 
 
-def test_api_enroll_rejects_unknown_symbol_and_missing_name(tmp_path):
-    client = _app_client(_funnel(tmp_path, name_map={SYMBOL: "北方国际"}))
+def test_api_enroll_rejects_unknown_symbol_and_missing_name(pg_dsn):
+    client = _app_client(_funnel(pg_dsn, name_map={SYMBOL: "北方国际"}))
     unknown = client.post(
         "/api/pool/enroll", json={"symbol": "999999", "source": "strategy_scan"}
     )
     assert unknown.status_code == 400
     assert "999999" in unknown.json()["detail"]
 
-    offline_client = _app_client(_funnel(tmp_path))
+    offline_client = _app_client(_funnel(pg_dsn))
     no_name = offline_client.post(
         "/api/pool/enroll", json={"symbol": SYMBOL, "source": "strategy_scan"}
     )
     assert no_name.status_code == 400
 
 
-def test_api_pool_remove_and_delete(tmp_path):
-    service = _funnel(tmp_path, name_map={SYMBOL: "北方国际", "600508": "上海能源"})
+def test_api_pool_remove_and_delete(pg_dsn):
+    service = _funnel(pg_dsn, name_map={SYMBOL: "北方国际", "600508": "上海能源"})
     client = _app_client(service)
     assert client.post("/api/pool/enroll", json={"symbol": SYMBOL}).status_code == 200
     assert client.post("/api/pool/enroll", json={"symbol": "600508"}).status_code == 200

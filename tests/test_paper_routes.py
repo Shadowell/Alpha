@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -25,8 +24,10 @@ def _hanging_provider():
     return SimpleNamespace(get_realtime_snapshot=hanging_snapshot)
 
 
-def test_paper_positions_return_db_records_when_realtime_times_out(monkeypatch, tmp_path: Path):
-    paper = PaperTradingService(tmp_path / "paper.db")
+def test_paper_positions_return_db_records_when_realtime_times_out(
+    monkeypatch, pg_dsn: str
+):
+    paper = PaperTradingService(dsn=pg_dsn)
     paper.open_position("600001", "测试持仓", 10.0, qty=100)
     container = SimpleNamespace(paper_trading=paper, provider=_hanging_provider())
 
@@ -41,8 +42,10 @@ def test_paper_positions_return_db_records_when_realtime_times_out(monkeypatch, 
     assert "timeout" in payload["price_source"]
 
 
-def test_paper_summary_returns_db_records_when_realtime_times_out(monkeypatch, tmp_path: Path):
-    paper = PaperTradingService(tmp_path / "paper.db")
+def test_paper_summary_returns_db_records_when_realtime_times_out(
+    monkeypatch, pg_dsn: str
+):
+    paper = PaperTradingService(dsn=pg_dsn)
     paper.open_position("600002", "测试摘要", 8.0, qty=100)
     container = SimpleNamespace(paper_trading=paper, provider=_hanging_provider())
 
@@ -70,12 +73,12 @@ class _CalendarQuoteProvider:
         return pd.DataFrame({"代码": ["600001"], "最新价": [self._price]})
 
 
-def test_paper_buy_and_sell_blocked_on_statutory_holiday(monkeypatch, tmp_path: Path):
+def test_paper_buy_and_sell_blocked_on_statutory_holiday(monkeypatch, pg_dsn: str):
     # 2026-10-01 为周四（工作日盘中 10:12），但属于国庆法定节假日，不在交易日历内
     holiday_now = datetime(2026, 10, 1, 10, 12, tzinfo=CN)
     monkeypatch.setattr(market_session, "now_cn", lambda: holiday_now)
 
-    paper = PaperTradingService(tmp_path / "paper.db")
+    paper = PaperTradingService(dsn=pg_dsn)
     existing = paper.open_position("600001", "浦发银行", 10.0, qty=100)
     provider = _CalendarQuoteProvider(
         ["2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09"]
@@ -106,12 +109,12 @@ def test_paper_buy_and_sell_blocked_on_statutory_holiday(monkeypatch, tmp_path: 
 
 
 def test_paper_buy_and_sell_allowed_on_trading_day_and_degrade_safely(
-    monkeypatch, tmp_path: Path
+    monkeypatch, pg_dsn: str
 ):
     trading_now = datetime(2026, 10, 8, 10, 12, tzinfo=CN)
     monkeypatch.setattr(market_session, "now_cn", lambda: trading_now)
 
-    paper = PaperTradingService(tmp_path / "paper.db")
+    paper = PaperTradingService(dsn=pg_dsn)
     provider = _CalendarQuoteProvider(["2026-09-30", "2026-10-08", "2026-10-09"])
     container = SimpleNamespace(paper_trading=paper, provider=provider)
 

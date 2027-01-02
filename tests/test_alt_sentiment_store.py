@@ -15,14 +15,15 @@ from app.services.alt_sentiment.records import (
     snapshot_visible_time,
 )
 from app.services.alt_sentiment.store import AltSentimentStore
+from app.services.pg_pool import pg_connection
 import pandas as pd
 
 AS_OF = snapshot_visible_time("2026-03-06")
 
 
 @pytest.fixture()
-def store(tmp_path) -> AltSentimentStore:
-    return AltSentimentStore(tmp_path / "alt_sentiment.db")
+def store(pg_dsn: str) -> AltSentimentStore:
+    return AltSentimentStore(dsn=pg_dsn)
 
 
 def _attention_record(day: str, index: float) -> AltRecord:
@@ -43,11 +44,10 @@ def _attention_record(day: str, index: float) -> AltRecord:
     )
 
 
-def test_store_creates_schema_and_is_reentrant(tmp_path) -> None:
-    path = tmp_path / "alt.db"
-    first = AltSentimentStore(path)
-    assert first.db_file == path
-    second = AltSentimentStore(path)  # 重复构造不得报错
+def test_store_creates_schema_and_is_reentrant(pg_dsn: str) -> None:
+    first = AltSentimentStore(dsn=pg_dsn)
+    assert first.dsn == pg_dsn
+    second = AltSentimentStore(dsn=pg_dsn)  # 重复构造不得报错
     assert second.stats()["daily_rows"] == 0
 
 
@@ -178,14 +178,12 @@ def test_audit_rows_never_expose_text(store: AltSentimentStore) -> None:
     assert "13800000000" not in blob
 
 
-def test_corrupt_json_columns_fall_back_to_empty(store: AltSentimentStore) -> None:
+def test_corrupt_json_columns_fall_back_to_empty(
+    store: AltSentimentStore, pg_dsn: str
+) -> None:
     store.upsert_records([_attention_record("2026-03-06", 150.0)])
-    import sqlite3
-
-    conn = sqlite3.connect(str(store.db_file))
-    conn.execute("UPDATE alt_sentiment_raw SET metrics_json = '{broken'")
-    conn.commit()
-    conn.close()
+    with pg_connection(pg_dsn) as conn:
+        conn.execute("UPDATE alt_sentiment_raw SET metrics_json = '{broken'")
     record = store.load_records()[0]
     assert record.metrics == {}
 

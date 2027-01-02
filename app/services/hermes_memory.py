@@ -1,42 +1,48 @@
-"""Hermes 记忆层 — agent_tasks / agent_monitor_* 持久化。"""
+"""Hermes 记忆层 — agent_tasks / agent_monitor_* 持久化（PostgreSQL ``funnel`` Schema）。"""
 from __future__ import annotations
 
 import json
-import sqlite3
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from app.services.sqlite_migrations import FUNNEL_DB_MIGRATIONS, migrate_database
+from app.services.pg_migrations import FUNNEL_PG_MIGRATIONS, migrate_namespace
+from app.services.pg_pool import pg_connection, resolve_database_url
 from app.services.time_utils import now_cn
 
 
 class HermesMemory:
-    def __init__(self, db_path: str | Path = "data/funnel_state.db") -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        dsn: str | None = None,
+    ) -> None:
+        self.dsn = resolve_database_url(dsn or db_path)
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
-
     def _ensure_schema(self) -> None:
-        migrate_database(self.db_path, FUNNEL_DB_MIGRATIONS)
+        migrate_namespace(self.dsn, "funnel", FUNNEL_PG_MIGRATIONS)
 
     # ── agent_tasks ──
 
-    def create_task(self, task_type: str, trigger: str, input_summary: dict | None = None) -> int:
+    def create_task(
+        self, task_type: str, trigger: str, input_summary: dict | None = None
+    ) -> int:
         ts = now_cn().isoformat()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """INSERT INTO agent_tasks(task_type, trigger, status, input_summary, started_at, created_at)
-                   VALUES (?, ?, 'running', ?, ?, ?)""",
+        with pg_connection(self.dsn) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO agent_tasks(
+                    task_type, trigger, status, input_summary, started_at, created_at
+                )
+                VALUES (%s, %s, 'running', %s, %s, %s)
+                RETURNING id
+                """,
                 (task_type, trigger, _dumps(input_summary), ts, ts),
-            )
-            conn.commit()
-            return cur.lastrowid  # type: ignore[return-value]
+            ).fetchone()
+            assert row is not None
+            return int(row["id"])
 
     def finish_task(
         self,
@@ -50,29 +56,44 @@ class HermesMemory:
         elapsed_ms: int | None = None,
     ) -> None:
         ts = now_cn().isoformat()
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
-                """UPDATE agent_tasks
-                   SET status=?, output_summary=?, observations=?, tool_calls=?,
-                       error_message=?, finished_at=?, elapsed_ms=?
-                   WHERE id=?""",
-                (status, _dumps(output_summary), _dumps(observations), _dumps(tool_calls),
-                 error_message, ts, elapsed_ms, task_id),
+                """
+                UPDATE agent_tasks
+                SET status = %s,
+                    output_summary = %s,
+                    observations = %s,
+                    tool_calls = %s,
+                    error_message = %s,
+                    finished_at = %s,
+                    elapsed_ms = %s
+                WHERE id = %s
+                """,
+                (
+                    status,
+                    _dumps(output_summary),
+                    _dumps(observations),
+                    _dumps(tool_calls),
+                    error_message,
+                    ts,
+                    elapsed_ms,
+                    task_id,
+                ),
             )
-            conn.commit()
 
-    def get_recent_tasks(self, limit: int = 10) -> list[dict]:
-        with self._connect() as conn:
+    def get_recent_tasks(self, limit: int = 10) -> list[dict[str, Any]]:
+        with pg_connection(self.dsn) as conn:
             rows = conn.execute(
-                "SELECT * FROM agent_tasks ORDER BY id DESC LIMIT ?", (limit,)
+                "SELECT * FROM agent_tasks ORDER BY id DESC LIMIT %s",
+                (limit,),
             ).fetchall()
             return [_row_to_dict(r) for r in rows]
 
-    def get_last_task(self, task_type: str | None = None) -> dict | None:
-        with self._connect() as conn:
+    def get_last_task(self, task_type: str | None = None) -> dict[str, Any] | None:
+        with pg_connection(self.dsn) as conn:
             if task_type:
                 row = conn.execute(
-                    "SELECT * FROM agent_tasks WHERE task_type=? ORDER BY id DESC LIMIT 1",
+                    "SELECT * FROM agent_tasks WHERE task_type = %s ORDER BY id DESC LIMIT 1",
                     (task_type,),
                 ).fetchone()
             else:
@@ -111,9 +132,11 @@ class HermesMemory:
 - 严禁自行编造、推算、臆测任何股价预测数值
 - 若某股票没有 Kronos 预测数据，则不对其做任何价格预测"""
 
-    def get_monitor_config(self) -> dict:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM agent_monitor_config WHERE id=1").fetchone()
+    def get_monitor_config(self) -> dict[str, Any]:
+        with pg_connection(self.dsn) as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_monitor_config WHERE id = 1"
+            ).fetchone()
             if row:
                 return dict(row)
             return {
@@ -129,61 +152,85 @@ class HermesMemory:
         system_prompt: str | None = None,
         interval_minutes: int | None = None,
         enabled: bool | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         current = self.get_monitor_config()
-        prompt = system_prompt if system_prompt is not None else current["system_prompt"]
-        interval = interval_minutes if interval_minutes is not None else current["interval_minutes"]
+        prompt = (
+            system_prompt if system_prompt is not None else current["system_prompt"]
+        )
+        interval = (
+            interval_minutes
+            if interval_minutes is not None
+            else current["interval_minutes"]
+        )
         ena = (1 if enabled else 0) if enabled is not None else current["enabled"]
         ts = now_cn().isoformat()
-        with self._connect() as conn:
+        with pg_connection(self.dsn) as conn:
             conn.execute(
-                """INSERT INTO agent_monitor_config(id, system_prompt, interval_minutes, enabled, updated_at)
-                   VALUES (1, ?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET
-                     system_prompt=excluded.system_prompt,
-                     interval_minutes=excluded.interval_minutes,
-                     enabled=excluded.enabled,
-                     updated_at=excluded.updated_at""",
+                """
+                INSERT INTO agent_monitor_config(
+                    id, system_prompt, interval_minutes, enabled, updated_at
+                )
+                VALUES (1, %s, %s, %s, %s)
+                ON CONFLICT(id) DO UPDATE SET
+                    system_prompt = excluded.system_prompt,
+                    interval_minutes = excluded.interval_minutes,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
                 (prompt, interval, ena, ts),
             )
-            conn.commit()
         return self.get_monitor_config()
 
     # ── agent_monitor_messages ──
 
     def create_monitor_message(self, content: str, trigger: str = "scheduled") -> int:
         ts = now_cn().isoformat()
-        with self._connect() as conn:
-            cur = conn.execute(
-                "INSERT INTO agent_monitor_messages(content, trigger, created_at) VALUES (?, ?, ?)",
+        with pg_connection(self.dsn) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO agent_monitor_messages(content, trigger, created_at)
+                VALUES (%s, %s, %s)
+                RETURNING id
+                """,
                 (content, trigger, ts),
-            )
-            conn.commit()
-            return cur.lastrowid  # type: ignore[return-value]
+            ).fetchone()
+            assert row is not None
+            return int(row["id"])
 
-    def list_monitor_messages(self, limit: int = 50, offset: int = 0, today_only: bool = True) -> tuple[list[dict], int]:
+    def list_monitor_messages(
+        self, limit: int = 50, offset: int = 0, today_only: bool = True
+    ) -> tuple[list[dict[str, Any]], int]:
         where = ""
         params: list[Any] = []
         if today_only:
             today = now_cn().date().isoformat()
-            where = "WHERE created_at >= ?"
+            where = "WHERE created_at >= %s"
             params.append(today)
-        with self._connect() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM agent_monitor_messages {where}", params).fetchone()[0]
+        with pg_connection(self.dsn) as conn:
+            count_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM agent_monitor_messages {where}",
+                tuple(params),
+            ).fetchone()
+            total = int(count_row["cnt"]) if count_row is not None else 0
             rows = conn.execute(
-                f"SELECT * FROM agent_monitor_messages {where} ORDER BY id DESC LIMIT ? OFFSET ?",
-                params + [limit, offset],
+                f"""
+                SELECT * FROM agent_monitor_messages {where}
+                ORDER BY id DESC LIMIT %s OFFSET %s
+                """,
+                tuple([*params, limit, offset]),
             ).fetchall()
             return [dict(r) for r in rows], total
 
-    def get_latest_monitor_message(self) -> dict | None:
-        with self._connect() as conn:
+    def get_latest_monitor_message(self) -> dict[str, Any] | None:
+        with pg_connection(self.dsn) as conn:
             row = conn.execute(
                 "SELECT * FROM agent_monitor_messages ORDER BY id DESC LIMIT 1"
             ).fetchone()
             return dict(row) if row else None
 
+
 # ── helpers ──
+
 
 def _dumps(value: Any) -> str | None:
     if value is None:
@@ -191,10 +238,16 @@ def _dumps(value: Any) -> str | None:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict:
+def _row_to_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     d = dict(row)
-    for key in ("input_summary", "output_summary", "observations", "tool_calls",
-                "diff_payload", "evidence"):
+    for key in (
+        "input_summary",
+        "output_summary",
+        "observations",
+        "tool_calls",
+        "diff_payload",
+        "evidence",
+    ):
         if key in d and isinstance(d[key], str):
             try:
                 d[key] = json.loads(d[key])

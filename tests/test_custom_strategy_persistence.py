@@ -23,8 +23,8 @@ def _strategy():
     return CustomStrategy(id="test-strategy", name="测试策略", description="", rules=[])
 
 
-def test_empty_scan_persists_snapshot_and_job_metadata(tmp_path):
-    store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_empty_scan_persists_snapshot_and_job_metadata(pg_dsn):
+    store = SQLiteStateStore(dsn=pg_dsn)
     scanner = CustomStrategyScanner(FakeKlineStore(), state_store=store)
 
     payload = asyncio.run(scanner.scan(_strategy(), job_id="job-49"))
@@ -35,12 +35,11 @@ def test_empty_scan_persists_snapshot_and_job_metadata(tmp_path):
     assert store.get_kv("custom_strategy_scan:test-strategy")["job_id"] == "job-49"
 
 
-def test_restarts_load_last_snapshot(tmp_path):
-    db = str(tmp_path / "state.db")
-    first = CustomStrategyScanner(FakeKlineStore(), state_store=SQLiteStateStore(db))
+def test_restarts_load_last_snapshot(pg_dsn):
+    first = CustomStrategyScanner(FakeKlineStore(), state_store=SQLiteStateStore(dsn=pg_dsn))
     generated_at = asyncio.run(first.scan(_strategy()))["generated_at"]
 
-    second = CustomStrategyScanner(FakeKlineStore(), state_store=SQLiteStateStore(db))
+    second = CustomStrategyScanner(FakeKlineStore(), state_store=SQLiteStateStore(dsn=pg_dsn))
     restored = second.get_last_snapshot("test-strategy")
 
     assert restored is not None
@@ -48,8 +47,8 @@ def test_restarts_load_last_snapshot(tmp_path):
     assert restored["stale"] is False
 
 
-def test_snapshot_becomes_stale_when_newer_kline_date_exists(tmp_path):
-    store = SQLiteStateStore(str(tmp_path / "state.db"))
+def test_snapshot_becomes_stale_when_newer_kline_date_exists(pg_dsn):
+    store = SQLiteStateStore(dsn=pg_dsn)
     scanner = CustomStrategyScanner(FakeKlineStore(), state_store=store)
     asyncio.run(scanner.scan(_strategy()))
     scanner.store = FakeKlineStore(max_date="2026-10-22")

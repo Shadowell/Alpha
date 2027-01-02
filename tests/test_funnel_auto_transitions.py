@@ -37,10 +37,11 @@ async def _noop_panels(self, force: bool = False) -> None:
     return None
 
 
-def _service(tmp_path, symbol="600000", pool="candidate", score=60.0):
+def _service(pg_dsn: str, symbol="600000", pool="candidate", score=60.0):
     service = FunnelService(
         provider=FakeProvider(symbol=symbol),
-        persist_db_path=str(tmp_path / "funnel_state.db"),
+        persist_db_path=pg_dsn,
+        legacy_json_path=None,
     )
     service.trade_date = "2026-10-22"
     service.entries = {
@@ -81,9 +82,9 @@ def _patch_score(monkeypatch, score: float, *, breakout_confirm: bool = False):
     monkeypatch.setattr(funnel_module, "compute_intraday_score", fake_compute)
 
 
-def test_candidate_high_score_autopromotes_to_focus(tmp_path, monkeypatch):
+def test_candidate_high_score_autopromotes_to_focus(pg_dsn, monkeypatch):
     _patch_score(monkeypatch, 61.0)
-    service = _service(tmp_path)
+    service = _service(pg_dsn)
 
     async def _run():
         for _ in range(3):
@@ -95,9 +96,9 @@ def test_candidate_high_score_autopromotes_to_focus(tmp_path, monkeypatch):
     assert any("自动迁池" in log["note"] for log in service.entries["600000"]["trigger_log"])
 
 
-def test_focus_breakout_autopromotes_to_buy(tmp_path, monkeypatch):
+def test_focus_breakout_autopromotes_to_buy(pg_dsn, monkeypatch):
     _patch_score(monkeypatch, 80.0, breakout_confirm=True)
-    service = _service(tmp_path, pool="focus")
+    service = _service(pg_dsn, pool="focus")
 
     async def _run():
         for _ in range(2):
@@ -108,9 +109,9 @@ def test_focus_breakout_autopromotes_to_buy(tmp_path, monkeypatch):
     assert service.entries["600000"]["pool"] == "buy"
 
 
-def test_buy_pool_capacity_blocks_auto_promotion(tmp_path, monkeypatch):
+def test_buy_pool_capacity_blocks_auto_promotion(pg_dsn, monkeypatch):
     _patch_score(monkeypatch, 80.0, breakout_confirm=True)
-    service = _service(tmp_path, symbol="600002", pool="focus")
+    service = _service(pg_dsn, symbol="600002", pool="focus")
     for i in range(service.config.buy_pool_max_size):
         symbol = f"60001{i}"
         service.entries[symbol] = {
@@ -138,9 +139,9 @@ def test_buy_pool_capacity_blocks_auto_promotion(tmp_path, monkeypatch):
     assert any("买入池已满" in log["note"] for log in service.entries["600002"]["trigger_log"])
 
 
-def test_buy_low_score_autodemotes_to_focus(tmp_path, monkeypatch):
+def test_buy_low_score_autodemotes_to_focus(pg_dsn, monkeypatch):
     _patch_score(monkeypatch, 64.0)
-    service = _service(tmp_path, pool="buy")
+    service = _service(pg_dsn, pool="buy")
 
     async def _run():
         for _ in range(5):

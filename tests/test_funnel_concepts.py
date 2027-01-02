@@ -62,9 +62,11 @@ class FakeKlineStore:
         ][-days:]
 
 
-def test_refresh_concepts_keeps_previous_hot_concepts_when_source_empty(tmp_path):
+def test_refresh_concepts_keeps_previous_hot_concepts_when_source_empty(pg_dsn):
     provider = EmptyConceptProvider()
-    service = FunnelService(provider=provider, persist_db_path=str(tmp_path / "state.db"))
+    service = FunnelService(
+        provider=provider, persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.hot_concepts = [{"name": "旧概念", "heat": 0.88, "change_pct": 2.1}]
 
     async def _run():
@@ -76,9 +78,11 @@ def test_refresh_concepts_keeps_previous_hot_concepts_when_source_empty(tmp_path
     assert service.hot_concepts == [{"name": "旧概念", "heat": 0.88, "change_pct": 2.1}]
 
 
-def test_get_hot_concepts_clips_legacy_snapshot_to_top10(tmp_path):
+def test_get_hot_concepts_clips_legacy_snapshot_to_top10(pg_dsn):
     provider = EmptyConceptProvider()
-    service = FunnelService(provider=provider, persist_db_path=str(tmp_path / "state.db"))
+    service = FunnelService(
+        provider=provider, persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.hot_concepts = [
         {
             "name": f"概念{i}",
@@ -100,10 +104,12 @@ def test_get_hot_concepts_clips_legacy_snapshot_to_top10(tmp_path):
     assert payload.items[-1].name == "概念9"
 
 
-def test_get_hot_stocks_refreshes_stale_snapshot_even_when_frozen(tmp_path):
+def test_get_hot_stocks_refreshes_stale_snapshot_even_when_frozen(pg_dsn):
     provider = CountingHotStockProvider()
     provider.kline_store = FakeKlineStore()
-    service = FunnelService(provider=provider, persist_db_path=str(tmp_path / "state.db"))
+    service = FunnelService(
+        provider=provider, persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.frozen = True
     service.hot_stocks = [
         {
@@ -125,9 +131,11 @@ def test_get_hot_stocks_refreshes_stale_snapshot_even_when_frozen(tmp_path):
     assert payload.updated_at == service.hot_stocks_updated_at
 
 
-def test_get_hot_stocks_uses_recent_snapshot_without_refetch(tmp_path):
+def test_get_hot_stocks_uses_recent_snapshot_without_refetch(pg_dsn):
     provider = CountingHotStockProvider()
-    service = FunnelService(provider=provider, persist_db_path=str(tmp_path / "state.db"))
+    service = FunnelService(
+        provider=provider, persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.hot_stocks = [
         {
             "rank": 1,

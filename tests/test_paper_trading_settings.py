@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 from datetime import datetime
 
 import pytest
@@ -15,11 +14,12 @@ from app.services.paper_trading import (
     SETTINGS_KV_KEY,
     PaperTradingService,
 )
+from app.services.pg_pool import pg_connection
 
 
 @pytest.fixture()
-def service(tmp_path) -> PaperTradingService:
-    return PaperTradingService(tmp_path / "paper.db")
+def service(pg_dsn: str) -> PaperTradingService:
+    return PaperTradingService(dsn=pg_dsn)
 
 
 def test_defaults_are_unchanged(service):
@@ -116,8 +116,8 @@ def test_unknown_keys_are_ignored_for_backward_compatibility(service):
     assert service.get_settings()["commission_rate"] == pytest.approx(0.002)
 
 
-def test_summary_total_asset_does_not_double_count_fees(tmp_path):
-    svc = PaperTradingService(tmp_path / "paper.db")
+def test_summary_total_asset_does_not_double_count_fees(pg_dsn: str):
+    svc = PaperTradingService(dsn=pg_dsn)
     svc.update_settings(
         commission_rate=0.001,
         min_commission=5.0,
@@ -146,8 +146,8 @@ def test_summary_total_asset_does_not_double_count_fees(tmp_path):
     )
 
 
-def test_summary_max_drawdown_uses_chronological_close_order(tmp_path, monkeypatch):
-    svc = PaperTradingService(tmp_path / "paper.db")
+def test_summary_max_drawdown_uses_chronological_close_order(pg_dsn: str, monkeypatch):
+    svc = PaperTradingService(dsn=pg_dsn)
     svc.update_settings(
         commission_rate=0.0,
         min_commission=0.0,
@@ -179,15 +179,12 @@ def test_summary_max_drawdown_uses_chronological_close_order(tmp_path, monkeypat
         svc.close_position(pos["id"], sell_px)
         closed_updates.append((closed_at, pos["id"]))
 
-    conn = sqlite3.connect(str(tmp_path / "paper.db"))
-    try:
-        conn.executemany(
-            "UPDATE paper_positions SET closed_at = ? WHERE id = ?",
-            closed_updates,
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with pg_connection(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "UPDATE paper_positions SET closed_at = %s WHERE id = %s",
+                closed_updates,
+            )
 
     closed = svc.get_closed_positions(limit=10)
     assert [p["closed_at"] for p in closed] == [t[3] for t in reversed(trades)]
@@ -208,9 +205,8 @@ def test_summary_max_drawdown_uses_chronological_close_order(tmp_path, monkeypat
     assert svc.get_summary()["max_drawdown"] == pytest.approx(4000.0)
 
 
-def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
-    db_path = tmp_path / "paper.db"
-    svc1 = PaperTradingService(db_path)
+def test_settings_persist_across_instances_and_fallback_on_invalid_kv(pg_dsn: str):
+    svc1 = PaperTradingService(dsn=pg_dsn)
     svc1.update_settings(
         commission_rate=0.0005,
         min_commission=8.0,
@@ -218,26 +214,23 @@ def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
         slippage_rate=0.002,
     )
 
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with pg_connection(pg_dsn) as conn:
         row = conn.execute(
-            "SELECT value_json, updated_at FROM kv_store WHERE key = ?",
+            "SELECT value_json, updated_at FROM kv_store WHERE key = %s",
             (SETTINGS_KV_KEY,),
         ).fetchone()
-    finally:
-        conn.close()
     assert row is not None
-    assert json.loads(row[0]) == {
+    assert json.loads(row["value_json"]) == {
         "commission_rate": 0.0005,
         "min_commission": 8.0,
         "stamp_tax_rate": 0.001,
         "slippage_rate": 0.002,
     }
-    parsed_ts = datetime.fromisoformat(row[1])
+    parsed_ts = datetime.fromisoformat(row["updated_at"])
     assert parsed_ts.tzinfo is not None
 
     # 跨新建实例加载
-    svc2 = PaperTradingService(db_path)
+    svc2 = PaperTradingService(dsn=pg_dsn)
     assert svc2.get_settings() == svc1.get_settings()
 
     # 部分更新同样持久化，且非法更新不污染 kv_store
@@ -245,7 +238,7 @@ def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
     with pytest.raises(ValueError, match="slippage_rate"):
         svc2.update_settings(commission_rate=0.003, slippage_rate=0.9)
 
-    svc3 = PaperTradingService(db_path)
+    svc3 = PaperTradingService(dsn=pg_dsn)
     assert svc3.get_settings() == {
         "commission_rate": 0.0008,
         "min_commission": 8.0,
@@ -254,16 +247,12 @@ def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
     }
 
     # kv_store 写入非法 JSON 时回退默认值
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with pg_connection(pg_dsn) as conn:
         conn.execute(
-            "UPDATE kv_store SET value_json = ? WHERE key = ?",
+            "UPDATE kv_store SET value_json = %s WHERE key = %s",
             ("{invalid-json", SETTINGS_KV_KEY),
         )
-        conn.commit()
-    finally:
-        conn.close()
-    svc_bad_json = PaperTradingService(db_path)
+    svc_bad_json = PaperTradingService(dsn=pg_dsn)
     assert svc_bad_json.get_settings() == {
         "commission_rate": DEFAULT_COMMISSION_RATE,
         "min_commission": DEFAULT_MIN_COMMISSION,
@@ -272,10 +261,9 @@ def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
     }
 
     # kv_store 中个别字段越界或类型非法时，非法字段回退默认值，合法字段正常加载
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with pg_connection(pg_dsn) as conn:
         conn.execute(
-            "UPDATE kv_store SET value_json = ? WHERE key = ?",
+            "UPDATE kv_store SET value_json = %s WHERE key = %s",
             (
                 json.dumps(
                     {
@@ -288,10 +276,7 @@ def test_settings_persist_across_instances_and_fallback_on_invalid_kv(tmp_path):
                 SETTINGS_KV_KEY,
             ),
         )
-        conn.commit()
-    finally:
-        conn.close()
-    svc_partial_invalid = PaperTradingService(db_path)
+    svc_partial_invalid = PaperTradingService(dsn=pg_dsn)
     assert svc_partial_invalid.get_settings() == {
         "commission_rate": DEFAULT_COMMISSION_RATE,
         "min_commission": 12.0,

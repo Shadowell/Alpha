@@ -14,7 +14,7 @@ class FakeKlineCache:
         ]
 
 
-def test_notice_screen_and_detail(monkeypatch, tmp_path):
+def test_notice_screen_and_detail(monkeypatch, pg_dsn):
     df = pd.DataFrame(
         {
             "代码": ["000001", "000001", "600111", "300001"],
@@ -33,7 +33,7 @@ def test_notice_screen_and_detail(monkeypatch, tmp_path):
 
     monkeypatch.setattr("app.services.notice_service.score_with_llm", _fake_score_with_llm)
 
-    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    store = SQLiteStateStore(dsn=pg_dsn)
     service = NoticeService(state_store=store, kline_cache_service=FakeKlineCache())
 
     result = asyncio.run(service.run_notice_screen(notice_date="20260413", limit=10))
@@ -49,7 +49,7 @@ def test_notice_screen_and_detail(monkeypatch, tmp_path):
     assert len(detail.kline) == 2
 
 
-def test_notice_screen_timeout_degrades_instead_of_hanging(monkeypatch, tmp_path):
+def test_notice_screen_timeout_degrades_instead_of_hanging(monkeypatch, pg_dsn):
     import time
 
     monkeypatch.setenv("ALPHA_EXTERNAL_TIMEOUT_SECONDS", "0.15")
@@ -60,7 +60,7 @@ def test_notice_screen_timeout_degrades_instead_of_hanging(monkeypatch, tmp_path
 
     monkeypatch.setattr("app.services.notice_service.ak.stock_notice_report", _slow_notice)
 
-    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    store = SQLiteStateStore(dsn=pg_dsn)
     service = NoticeService(state_store=store)
 
     started = time.monotonic()

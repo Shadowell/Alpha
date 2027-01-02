@@ -148,8 +148,8 @@ class StubFetcher:
 
 
 @pytest.fixture()
-def service(tmp_path) -> AltSentimentService:
-    store = AltSentimentStore(tmp_path / "alt.db")
+def service(pg_dsn: str) -> AltSentimentService:
+    store = AltSentimentStore(dsn=pg_dsn)
     return AltSentimentService(store=store, fetcher=StubFetcher())
 
 
@@ -211,8 +211,8 @@ def test_build_factors_only_uses_visible_records(service: AltSentimentService) -
         assert row.record_count == 0
 
 
-def test_news_source_feeds_mention_and_sentiment(tmp_path) -> None:
-    store = AltSentimentStore(tmp_path / "alt2.db")
+def test_news_source_feeds_mention_and_sentiment(pg_dsn: str) -> None:
+    store = AltSentimentStore(dsn=pg_dsn)
     service = AltSentimentService(store=store, fetcher=StubFetcher(news_enabled=True))
     result = asyncio.run(service.run_daily(["600000", "600001"], trade_date=TRADE_DATE))
     assert result["degraded"] is False
@@ -239,8 +239,8 @@ def test_source_assessment_reports_all_candidates(service: AltSentimentService) 
     assert "ALPHA_ALT_NEWS_ENABLED" in payload["report_markdown"]
 
 
-def test_offline_report_shape_and_decision(tmp_path) -> None:
-    store = AltSentimentStore(tmp_path / "alt3.db")
+def test_offline_report_shape_and_decision(pg_dsn: str) -> None:
+    store = AltSentimentStore(dsn=pg_dsn)
     dates = ["2026-03-02", "2026-03-03", "2026-03-04"]
     service = AltSentimentService(store=store, fetcher=MultiDayFetcher(dates))
     for day in dates:

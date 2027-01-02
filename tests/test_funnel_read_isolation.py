@@ -30,9 +30,10 @@ class ReadOnlyProvider:
         return {}
 
 
-def _service_with_pool(tmp_path):
-    db_path = str(tmp_path / "funnel_state.db")
-    service = FunnelService(provider=ReadOnlyProvider(), persist_db_path=db_path)
+def _service_with_pool(pg_dsn: str):
+    service = FunnelService(
+        provider=ReadOnlyProvider(), persist_db_path=pg_dsn, legacy_json_path=None
+    )
     service.trade_date = "2026-10-22"
     service.updated_at = "2026-10-22T10:00:00+08:00"
     service.hot_stocks_updated_at = service.updated_at
@@ -68,22 +69,22 @@ def _service_with_pool(tmp_path):
     return service
 
 
-def test_historical_funnel_read_does_not_reset_current_state(tmp_path):
-    service = _service_with_pool(tmp_path)
-    before = SQLiteStateStore(service.state_store.db_path).load_state()
+def test_historical_funnel_read_does_not_reset_current_state(pg_dsn):
+    service = _service_with_pool(pg_dsn)
+    before = SQLiteStateStore(dsn=service.state_store.dsn).load_state()
 
     result = asyncio.run(service.get_funnel("2020-01-02"))
 
     assert result.trade_date == "2020-01-02"
     assert result.stats == {"candidate": 0, "focus": 0, "buy": 0}
-    after = SQLiteStateStore(service.state_store.db_path).load_state()
+    after = SQLiteStateStore(dsn=service.state_store.dsn).load_state()
     assert after == before
     assert set(service.entries) == {"600000", "600001"}
     assert service.trade_date == "2026-10-22"
 
 
-def test_current_funnel_read_still_returns_live_pools(tmp_path):
-    service = _service_with_pool(tmp_path)
+def test_current_funnel_read_still_returns_live_pools(pg_dsn):
+    service = _service_with_pool(pg_dsn)
 
     result = asyncio.run(service.get_funnel())
 
@@ -91,21 +92,21 @@ def test_current_funnel_read_still_returns_live_pools(tmp_path):
     assert result.stats == {"candidate": 1, "focus": 1, "buy": 0}
 
 
-def test_historical_market_panel_reads_do_not_refresh_or_reset(tmp_path):
-    service = _service_with_pool(tmp_path)
-    before = SQLiteStateStore(service.state_store.db_path).load_state()
+def test_historical_market_panel_reads_do_not_refresh_or_reset(pg_dsn):
+    service = _service_with_pool(pg_dsn)
+    before = SQLiteStateStore(dsn=service.state_store.dsn).load_state()
 
     concepts = asyncio.run(service.get_hot_concepts("2020-01-02"))
     stocks = asyncio.run(service.get_hot_stocks("2020-01-02"))
 
     assert concepts.items == []
     assert stocks.items == []
-    assert SQLiteStateStore(service.state_store.db_path).load_state() == before
+    assert SQLiteStateStore(dsn=service.state_store.dsn).load_state() == before
 
 
-def test_historical_stock_detail_returns_not_found_without_state_change(tmp_path):
-    service = _service_with_pool(tmp_path)
-    before = SQLiteStateStore(service.state_store.db_path).load_state()
+def test_historical_stock_detail_returns_not_found_without_state_change(pg_dsn):
+    service = _service_with_pool(pg_dsn)
+    before = SQLiteStateStore(dsn=service.state_store.dsn).load_state()
 
     try:
         asyncio.run(service.get_stock_detail("600000", trade_date="2020-01-02"))
@@ -114,11 +115,11 @@ def test_historical_stock_detail_returns_not_found_without_state_change(tmp_path
     else:
         raise AssertionError("historical detail should not expose current state")
 
-    assert SQLiteStateStore(service.state_store.db_path).load_state() == before
+    assert SQLiteStateStore(dsn=service.state_store.dsn).load_state() == before
 
 
-def test_roll_to_current_trade_date_only_advances_to_current_cn_date(tmp_path):
-    service = _service_with_pool(tmp_path)
+def test_roll_to_current_trade_date_only_advances_to_current_cn_date(pg_dsn):
+    service = _service_with_pool(pg_dsn)
     service.trade_date = "2020-01-02"
     asyncio.run(service.roll_to_current_trade_date())
     today = now_cn().date().isoformat()

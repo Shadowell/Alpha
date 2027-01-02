@@ -206,11 +206,12 @@ class _FunnelProvider(CalendarProvider):
         return {}
 
 
-def test_api_funnel_carries_session_fields(tmp_path, monkeypatch):
+def test_api_funnel_carries_session_fields(pg_dsn, monkeypatch):
     monkeypatch.setattr(ms, "now_cn", lambda: _cn(2026, 10, 22, 10, 12))
     service = FunnelService(
         provider=_FunnelProvider(["2026-10-22"]),
-        persist_db_path=str(tmp_path / "funnel_state.db"),
+        persist_db_path=pg_dsn,
+        legacy_json_path=None,
     )
     service.trade_date = "2026-10-22"
     client = _client(SimpleNamespace(funnel_service=service, provider=service.provider))

@@ -6,7 +6,7 @@
   3. 全量去重 → 调用 KronosPredictService.predict() 获取未来 3 日 K 线
   4. 计算 pred_max_high_pct = (max(pred.high) − 今收) / 今收
   5. 按阈值分级到三池：候选池 / 重点关注池 / 买入池
-  6. 持久化到 funnel_state.db 的 predict_funnel 键
+  6. 持久化到 PostgreSQL funnel Schema（kv_store 的 predict_funnel 键）
   7. 如启用推送，向飞书发送 Top 10 摘要
 
 阈值（激进）：候选 ≥2% / 重点 ≥4% / 买入 ≥8%
@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -52,11 +53,18 @@ class PredictFunnelService:
         self,
         provider: AkshareDataProvider,
         kronos_service: KronosPredictService,
-        state_store: SQLiteStateStore,
+        state_store: SQLiteStateStore | None = None,
+        *,
+        persist_db_path: str | Path | None = None,
+        dsn: str | None = None,
     ) -> None:
         self.provider = provider
         self.kronos = kronos_service
-        self.state_store = state_store
+        self.state_store = (
+            state_store
+            if state_store is not None
+            else SQLiteStateStore(persist_db_path, dsn=dsn)
+        )
         self.lock = asyncio.Lock()
         self.running: bool = False
         self.progress: dict[str, Any] = {
