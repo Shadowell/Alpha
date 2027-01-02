@@ -822,9 +822,6 @@ def build_seat_profiles(
         label_meta = label_source_flags(connection)
         label_meta["disclaimer"] = _disclaimer()
         window_start = _window_start(connection, as_of_date, cfg.window_days)
-        book = build_price_book(
-            connection, as_of_date=as_of_date, start_date=window_start
-        )
         raw_events, coverage = build_seat_events(
             load_seat_events(connection, start_date=window_start, upto_date=as_of_date),
             alias_rules=alias_rules,
@@ -835,6 +832,13 @@ def build_seat_profiles(
             if (cfg.include_institution or KIND_INSTITUTION not in event.kinds)
             and (cfg.include_northbound or KIND_NORTHBOUND not in event.kinds)
         ]
+        event_symbols = sorted({event.symbol for event in events})
+        book = build_price_book(
+            connection,
+            as_of_date=as_of_date,
+            start_date=window_start,
+            symbols=event_symbols,
+        )
         notes: Counter = Counter()
         items = enrich_events(book, events, cfg, notes=notes)
         stats = aggregate_stats(items, cfg)
@@ -889,12 +893,27 @@ def _disclaimer() -> str:
 def _window_start(
     conn: Any, as_of_date: str, window_days: int
 ) -> str | None:
-    """滚动窗口起点：``kline_daily`` 日历上 ``as_of`` 之前最近 ``window_days`` 个交易日。"""
+    """滚动窗口起点：``kline_daily`` 日历上 ``as_of`` 之前最近 ``window_days`` 个交易日（松散索引扫描）。"""
     if not data_availability(conn)["kline_daily"]["rows"]:
         return None
     rows = conn.execute(
-        "SELECT DISTINCT trade_date FROM kline_daily WHERE trade_date <= %s "
-        "ORDER BY trade_date DESC LIMIT %s",
+        """
+        WITH RECURSIVE td(trade_date) AS (
+            SELECT MAX(trade_date) FROM kline_daily WHERE trade_date <= %s
+            UNION ALL
+            SELECT (
+                SELECT MAX(trade_date)
+                FROM kline_daily
+                WHERE trade_date < td.trade_date
+            )
+            FROM td
+            WHERE td.trade_date IS NOT NULL
+        )
+        SELECT trade_date
+        FROM td
+        WHERE trade_date IS NOT NULL
+        LIMIT %s
+        """,
         (as_of_date, max(1, int(window_days))),
     ).fetchall()
     dates = sorted(str(r["trade_date"]) for r in rows)

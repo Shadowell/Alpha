@@ -111,6 +111,20 @@ def data_availability(conn: Any) -> dict[str, Any]:
         if not table_exists(conn, table):
             out[key] = {"table": table, "exists": False, "rows": 0, "latest_date": None}
             continue
+        if table == KLINE_TABLE and table_exists(conn, "kline_stats_cache"):
+            cached = conn.execute(
+                "SELECT row_count, max_date, updated_at FROM kline_stats_cache WHERE id = 1"
+            ).fetchone()
+            if cached is not None and str(cached["updated_at"] or ""):
+                rows_n = int(cached["row_count"] or 0)
+                latest = (str(cached["max_date"]) or None) if rows_n > 0 else None
+                out[key] = {
+                    "table": table,
+                    "exists": True,
+                    "rows": rows_n,
+                    "latest_date": latest,
+                }
+                continue
         row = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()  # noqa: S608
         latest = None
         if row and row["n"]:
@@ -366,6 +380,62 @@ class PitPriceBook:
         return abs(f2 / f1 - 1.0) > 1e-3
 
 
+def _load_trade_calendar(
+    conn: Any,
+    *,
+    upto_date: str,
+    start_date: str | None = None,
+) -> list[str]:
+    """用松散索引扫描读取 ``[start_date, upto_date]`` 的全市场交易日历（升序）。"""
+    if not table_exists(conn, KLINE_TABLE):
+        return []
+    if start_date:
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE td(trade_date) AS (
+                SELECT MIN(trade_date) FROM {KLINE_TABLE}
+                WHERE trade_date >= %s AND trade_date <= %s
+                UNION ALL
+                SELECT (
+                    SELECT MIN(trade_date)
+                    FROM {KLINE_TABLE}
+                    WHERE trade_date > td.trade_date AND trade_date <= %s
+                )
+                FROM td
+                WHERE td.trade_date IS NOT NULL
+            )
+            SELECT trade_date
+            FROM td
+            WHERE trade_date IS NOT NULL
+            ORDER BY trade_date ASC
+            """,  # noqa: S608
+            (start_date, upto_date, upto_date),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE td(trade_date) AS (
+                SELECT MIN(trade_date) FROM {KLINE_TABLE}
+                WHERE trade_date <= %s
+                UNION ALL
+                SELECT (
+                    SELECT MIN(trade_date)
+                    FROM {KLINE_TABLE}
+                    WHERE trade_date > td.trade_date AND trade_date <= %s
+                )
+                FROM td
+                WHERE td.trade_date IS NOT NULL
+            )
+            SELECT trade_date
+            FROM td
+            WHERE trade_date IS NOT NULL
+            ORDER BY trade_date ASC
+            """,  # noqa: S608
+            (upto_date, upto_date),
+        ).fetchall()
+    return [str(r["trade_date"]) for r in rows if r and r.get("trade_date")]
+
+
 def build_price_book(
     conn: Any,
     *,
@@ -374,10 +444,23 @@ def build_price_book(
     symbols: Iterable[str] | None = None,
 ) -> PitPriceBook:
     """一次性把窗口内日线 / 板行 / 复权因子读进内存（只读）。"""
-    kline_rows = load_kline_rows(
-        conn, upto_date=as_of_date, start_date=start_date, symbols=symbols
-    )
-    calendar = sorted({str(r["trade_date"]) for r in kline_rows})
+    if symbols is not None:
+        sym_list = sorted({str(s).zfill(6) for s in symbols if s})
+        calendar = _load_trade_calendar(
+            conn, upto_date=as_of_date, start_date=start_date
+        )
+        kline_rows = (
+            load_kline_rows(
+                conn, upto_date=as_of_date, start_date=start_date, symbols=sym_list
+            )
+            if sym_list
+            else []
+        )
+    else:
+        kline_rows = load_kline_rows(
+            conn, upto_date=as_of_date, start_date=start_date, symbols=None
+        )
+        calendar = sorted({str(r["trade_date"]) for r in kline_rows})
     if not calendar:
         # 日线为空时退化成"用板表日期当日历"，但仍要求 <= as_of
         board_rows = load_board_rows(conn, upto_date=as_of_date, start_date=start_date)
