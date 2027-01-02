@@ -10,7 +10,7 @@
   <a href="https://github.com/Shadowell/Alpha/network/members"><img alt="GitHub Forks" src="https://img.shields.io/github/forks/Shadowell/Alpha?style=social"></a>
   <a href="https://github.com/Shadowell/Alpha/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Shadowell/Alpha"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-blue">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.12%2B-blue">
   <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-106_Routes-009688?logo=fastapi&logoColor=white">
   <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black">
@@ -52,7 +52,7 @@
 cp .env.example .env   # optional: add Tushare / LLM keys (all can stay empty)
 docker compose up -d   # http://127.0.0.1:18888
 
-# Or run from source (requires Python 3.11+ and a reachable PostgreSQL via DATABASE_URL in .env)
+# Or run from source (requires Python 3.12+ and a reachable PostgreSQL via DATABASE_URL in .env)
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-base.txt
 cp .env.example .env   # configure DATABASE_URL (+ optional Tushare / LLM keys)
@@ -376,7 +376,7 @@ K 线同步完成类消息只写入服务日志，`notify_sync_complete()` 在�
 
 | 层级 | 技术 |
 |------|------|
-| **后端** | Python 3.11+ · FastAPI · Uvicorn · asyncio |
+| **后端** | Python 3.12+ · FastAPI · Uvicorn · asyncio |
 | **策略建模** | FirstLimit Alpha · LightGBM · scikit-learn · GRU（可选 PyTorch 序列训练） |
 | **MCP 协议** | FastMCP（stdio，20 个纯短线打板工具，供外部 AI 客户端调用）· OpenAI 兼容 LLM（公告打分可选） |
 | **数据源** | 同花顺直连（实时大单追踪 / 个股主力 Top50 / 概念与行业资金流）· 东财实时流（涨停/炸板/强势/跌停四池 · 盘口异动 · 五档盘口）· Tushare Pro（历史日线 / 估值 / 涨跌停 / 复权 / 资金流 / 北向 / 指数 / 分钟线 / THS 降级）· 新浪（交易日历降级）；国内行情默认 `NO_PROXY` 直连 |
@@ -617,7 +617,7 @@ docker compose run --rm alpha \
 | `ENABLE_TUSHARE` | `false`（示例文件默认） | 是否启用 Tushare（日线主源与增强数据）；不配置时系统通过东财 / 新浪完整运行 |
 | `TUSHARE_TOKEN` | — | Tushare Pro Token；留空时日线走东财，增强数据同步自动跳过 |
 | `ENABLE_LIVE_MARKET_DATA` | `true` | 是否允许实时外部行情请求；CI / 离线环境设为 `false` 时快速使用本地缓存 |
-| `PYTHON_BIN` | 自动探测 Python 3.11+ | 启动服务使用的 Python 可执行文件；默认优先 `$HOME/arm-python/python/bin/python3.11`、`/opt/homebrew/bin/python3.11` |
+| `PYTHON_BIN` | 自动探测（要求 Python 3.12+） | 启动服务使用的 Python 可执行文件；默认按 `$HOME/arm-python/python/bin/python3.11`、`/opt/homebrew/bin/python3.11`、`/opt/homebrew/bin/python3`、`python3` 顺序探测，安装当前锁定依赖需使用 Python 3.12+ |
 | `OPENAI_API_KEY` | — | 启用公告 LLM 智能打分（可选） |
 | `OPENAI_BASE_URL` | — | 自定义 LLM API 端点 |
 | `OPENAI_MODEL` | `gpt-4o-mini` | 公告打分 LLM 模型名称（亦支持 `ALPHA_LLM_MODEL`） |
