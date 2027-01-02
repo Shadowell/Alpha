@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from app.container import ServiceContainer
 from app.dependencies import get_container
+from app.services.blocking_io import external_io_stats
 from app.services.observability import METRICS, collect_health
 
 router = APIRouter(tags=["系统"])
@@ -13,6 +14,7 @@ router = APIRouter(tags=["系统"])
 _HEALTH_TASK_KEYS = (
     "ticker_task",
     "kline_cache_task",
+    "minute_sync_task",
     "hermes_task",
     "monitor_task",
     "predict_funnel_task",
@@ -47,4 +49,8 @@ async def metrics(container: ServiceContainer = Depends(get_container)):
         jobs = container.job_manager.stats()
     except Exception as exc:  # noqa: BLE001 — 指标端点保持 200，暴露错误字段
         jobs = {"error": f"{type(exc).__name__}: {exc}"}
-    return {"metrics": METRICS.snapshot(), "jobs": jobs}
+    return {
+        "metrics": METRICS.snapshot(),
+        "jobs": jobs,
+        "external_io": external_io_stats(),
+    }

@@ -6,11 +6,12 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from app.services.sqlite_migrations import FUNNEL_DB_MIGRATIONS, migrate_database
 from app.services.time_utils import now_cn
 
 
 class HermesMemory:
-    def __init__(self, db_path: str = "data/funnel_state.db") -> None:
+    def __init__(self, db_path: str | Path = "data/funnel_state.db") -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
@@ -22,44 +23,7 @@ class HermesMemory:
         return conn
 
     def _ensure_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS agent_tasks (
-                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_type     TEXT NOT NULL,
-                    trigger       TEXT NOT NULL,
-                    status        TEXT NOT NULL,
-                    input_summary TEXT,
-                    output_summary TEXT,
-                    observations  TEXT,
-                    tool_calls    TEXT,
-                    error_message TEXT,
-                    started_at    TEXT NOT NULL,
-                    finished_at   TEXT,
-                    elapsed_ms    INTEGER,
-                    created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-                );
-                CREATE INDEX IF NOT EXISTS idx_agent_tasks_type ON agent_tasks(task_type);
-                CREATE INDEX IF NOT EXISTS idx_agent_tasks_created ON agent_tasks(created_at);
-
-                CREATE TABLE IF NOT EXISTS agent_monitor_config (
-                    id                INTEGER PRIMARY KEY CHECK (id = 1),
-                    system_prompt     TEXT NOT NULL,
-                    interval_minutes  INTEGER NOT NULL DEFAULT 10,
-                    enabled           INTEGER NOT NULL DEFAULT 0,
-                    updated_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-                );
-
-                CREATE TABLE IF NOT EXISTS agent_monitor_messages (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    content     TEXT NOT NULL,
-                    trigger     TEXT NOT NULL DEFAULT 'scheduled',
-                    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-                );
-                CREATE INDEX IF NOT EXISTS idx_monitor_messages_created ON agent_monitor_messages(created_at);
-                """
-            )
+        migrate_database(self.db_path, FUNNEL_DB_MIGRATIONS)
 
     # ── agent_tasks ──
 

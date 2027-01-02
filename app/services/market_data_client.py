@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 import pandas as pd
 
+from app.services.time_utils import now_cn
+
 
 def _to_float(value: Any, default: float = 0.0) -> float:
     try:
@@ -292,7 +294,7 @@ class EastmoneyMarketDataClient:
         if parsed.empty:
             return False
         latest = parsed.max().date()
-        today = _dt.date.today()
+        today = now_cn().date()
         return today - _dt.timedelta(days=14) <= latest <= today + _dt.timedelta(days=7)
 
     @staticmethod

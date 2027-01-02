@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from app.services.paths import data_path
+
 DEEPSEEK_PROVIDER = "deepseek"
 DEEPSEEK_BACKEND_URL = "https://api.deepseek.com"
 DEFAULT_QUICK_MODEL = "deepseek-chat"
@@ -21,16 +23,28 @@ def _normalize_whitespace(text: str) -> str:
 class TradingAgentsAdapter:
     def __init__(
         self,
-        repo_path: str | Path = "/Users/jie.feng/work/github/TradingAgents",
-        runtime_root: str | Path = "data/tradingagents_runtime",
+        repo_path: str | Path | None = None,
+        runtime_root: str | Path | None = None,
     ) -> None:
-        self.repo_path = Path(repo_path)
-        self.runtime_root = Path(runtime_root)
+        raw_repo = (
+            repo_path
+            if repo_path is not None
+            else os.getenv("TRADINGAGENTS_REPO_PATH", "")
+        )
+        repo_text = str(raw_repo).strip()
+        self.repo_path: Path | None = (
+            Path(repo_text).expanduser() if repo_text else None
+        )
+        self.runtime_root = (
+            Path(runtime_root)
+            if runtime_root is not None
+            else data_path("tradingagents_runtime")
+        )
         self.runtime_root.mkdir(parents=True, exist_ok=True)
 
     def describe_runtime(self) -> dict[str, str]:
         return {
-            "repo_path": str(self.repo_path),
+            "repo_path": str(self.repo_path) if self.repo_path is not None else "",
             "provider": DEEPSEEK_PROVIDER,
             "backend_url": DEEPSEEK_BACKEND_URL,
             "quick_model": DEFAULT_QUICK_MODEL,
@@ -49,6 +63,10 @@ class TradingAgentsAdapter:
         return raw
 
     def _load_classes(self):
+        if self.repo_path is None:
+            raise FileNotFoundError(
+                "TRADINGAGENTS_REPO_PATH 未配置，请设置环境变量指向 TradingAgents 仓库目录"
+            )
         if not self.repo_path.exists():
             raise FileNotFoundError(f"TradingAgents repo not found: {self.repo_path}")
         return None

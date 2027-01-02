@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
+from datetime import datetime
 import logging
 import os
 import time
 from typing import Any
 
 from app.services.hermes_memory import HermesMemory
-from app.services.time_utils import now_cn
+from app.services.market_session import resolve_market_session
+from app.services.time_utils import now_cn, parse_cn_datetime
 
 log = logging.getLogger("hermes")
 
@@ -40,7 +43,11 @@ class HermesRuntime:
         self.kronos = kronos_service
         self._sem = asyncio.Semaphore(_MAX_CONCURRENT)
         self._failures: dict[str, list[float]] = {}
-        self._running = False
+        self._active_tasks: int = 0
+
+    @property
+    def _running(self) -> bool:
+        return self._active_tasks > 0
 
     # ── P0 工具集（降级模式使用）──
 
@@ -90,45 +97,45 @@ class HermesRuntime:
             return {"success": False, "message": f"任务 {task_type} 处于熔断状态，请稍后重试"}
 
         async with self._sem:
-            self._running = True
-            task_id = self.memory.create_task(task_type, trigger, params)
-            t0 = time.time()
-            tool_calls: list[dict] = []
-
+            self._active_tasks += 1
             try:
-                result = await asyncio.wait_for(
-                    self._dispatch(task_type, task_id, tool_calls, params or {}),
-                    timeout=_TASK_TIMEOUT,
-                )
-                elapsed = int((time.time() - t0) * 1000)
-                self.memory.finish_task(
-                    task_id,
-                    status="success",
-                    output_summary=result.get("summary"),
-                    observations=result.get("observations"),
-                    tool_calls=tool_calls,
-                    elapsed_ms=elapsed,
-                )
-                self._clear_failures(task_type)
-                return {"success": True, "task_id": task_id, **result}
+                task_id = self.memory.create_task(task_type, trigger, params)
+                t0 = time.time()
+                tool_calls: list[dict] = []
 
-            except asyncio.TimeoutError:
-                elapsed = int((time.time() - t0) * 1000)
-                self.memory.finish_task(task_id, status="timeout", error_message="任务超时", elapsed_ms=elapsed)
-                self._record_failure(task_type)
-                return {"success": False, "task_id": task_id, "message": "任务超时"}
+                try:
+                    result = await asyncio.wait_for(
+                        self._dispatch(task_type, task_id, tool_calls, params or {}),
+                        timeout=_TASK_TIMEOUT,
+                    )
+                    elapsed = int((time.time() - t0) * 1000)
+                    self.memory.finish_task(
+                        task_id,
+                        status="success",
+                        output_summary=result.get("summary"),
+                        observations=result.get("observations"),
+                        tool_calls=tool_calls,
+                        elapsed_ms=elapsed,
+                    )
+                    self._clear_failures(task_type)
+                    return {"success": True, "task_id": task_id, **result}
 
-            except Exception as exc:
-                elapsed = int((time.time() - t0) * 1000)
-                self.memory.finish_task(
-                    task_id, status="failed", error_message=str(exc), elapsed_ms=elapsed
-                )
-                self._record_failure(task_type)
-                log.exception("task %s failed: %s", task_type, exc)
-                return {"success": False, "task_id": task_id, "message": str(exc)}
+                except asyncio.TimeoutError:
+                    elapsed = int((time.time() - t0) * 1000)
+                    self.memory.finish_task(task_id, status="timeout", error_message="任务超时", elapsed_ms=elapsed)
+                    self._record_failure(task_type)
+                    return {"success": False, "task_id": task_id, "message": "任务超时"}
 
+                except Exception as exc:
+                    elapsed = int((time.time() - t0) * 1000)
+                    self.memory.finish_task(
+                        task_id, status="failed", error_message=str(exc), elapsed_ms=elapsed
+                    )
+                    self._record_failure(task_type)
+                    log.exception("task %s failed: %s", task_type, exc)
+                    return {"success": False, "task_id": task_id, "message": str(exc)}
             finally:
-                self._running = False
+                self._active_tasks = max(0, self._active_tasks - 1)
 
     async def _dispatch(self, task_type: str, task_id: int, tool_calls: list, params: dict) -> dict:
         if task_type == "daily_review":
@@ -184,7 +191,9 @@ class HermesRuntime:
 
     # ── LLM / Agent 调用 ──
 
-    _HERMES_AGENT_BASE = os.environ.get("HERMES_AGENT_URL", "http://127.0.0.1:8642/v1")
+    @property
+    def _HERMES_AGENT_BASE(self) -> str:
+        return os.environ.get("HERMES_AGENT_URL", "").strip() or "http://127.0.0.1:8642/v1"
 
     async def _check_hermes_agent(self) -> bool:
         import httpx
@@ -842,7 +851,9 @@ LLM 打分: {'开启' if notice_data.get('llm_enabled') else '关闭'}
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
         except asyncio.TimeoutError:
-            proc.kill()
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
             log.warning("CLI call timed out (180s)")
             return None
 
@@ -909,6 +920,41 @@ LLM 打分: {'开启' if notice_data.get('llm_enabled') else '关闭'}
 
 # ── 定时调度循环 ──
 
+
+def _extract_provider(runtime_or_provider: Any) -> Any:
+    """从 HermesRuntime 或 provider 对象中提取带 get_trade_days 的数据源提供器。"""
+    if runtime_or_provider is None:
+        return None
+    if callable(getattr(runtime_or_provider, "get_trade_days", None)):
+        return runtime_or_provider
+    for attr in ("provider", "funnel", "kline", "notice"):
+        candidate = getattr(runtime_or_provider, attr, None)
+        if candidate is None:
+            continue
+        if callable(getattr(candidate, "get_trade_days", None)):
+            return candidate
+        nested = getattr(candidate, "provider", None)
+        if nested is not None and callable(getattr(nested, "get_trade_days", None)):
+            return nested
+    return None
+
+
+async def _is_trading_day_cn(
+    runtime_or_provider: Any,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """判断当前中国日期是否为 A 股交易日（含法定节假日），失败退化为工作日近似。"""
+    cur = now if now is not None else now_cn()
+    provider = _extract_provider(runtime_or_provider)
+    try:
+        session = await resolve_market_session(provider, now=cur)
+        return bool(session.get("is_trading_day"))
+    except Exception as exc:  # noqa: BLE001 — 日历不可用退化为工作日近似
+        log.warning("resolve_market_session failed, fallback to weekday: %s", exc)
+        return cur.weekday() < 5
+
+
 async def hermes_scheduler_loop(runtime: HermesRuntime) -> None:
     """后台定时调度 Hermes 任务。"""
     await asyncio.sleep(30)
@@ -917,19 +963,21 @@ async def hermes_scheduler_loop(runtime: HermesRuntime) -> None:
             n = now_cn()
             h, m = n.hour, n.minute
 
-            # 盘后复盘 15:30
+            # 盘后复盘 15:30（仅交易日）
             if h == 15 and 30 <= m < 40:
-                last = runtime.memory.get_last_task("daily_review")
-                if not last or last.get("started_at", "")[:10] != n.date().isoformat():
-                    log.info("scheduled daily_review")
-                    await runtime.run_task("daily_review", trigger="scheduled")
+                if await _is_trading_day_cn(runtime, now=n):
+                    last = runtime.memory.get_last_task("daily_review")
+                    if not last or last.get("started_at", "")[:10] != n.date().isoformat():
+                        log.info("scheduled daily_review")
+                        await runtime.run_task("daily_review", trigger="scheduled")
 
-            # 公告复盘 21:00
+            # 公告复盘 21:00（仅交易日）
             if h == 21 and 0 <= m < 10:
-                last = runtime.memory.get_last_task("notice_review")
-                if not last or last.get("started_at", "")[:10] != n.date().isoformat():
-                    log.info("scheduled notice_review")
-                    await runtime.run_task("notice_review", trigger="scheduled")
+                if await _is_trading_day_cn(runtime, now=n):
+                    last = runtime.memory.get_last_task("notice_review")
+                    if not last or last.get("started_at", "")[:10] != n.date().isoformat():
+                        log.info("scheduled notice_review")
+                        await runtime.run_task("notice_review", trigger="scheduled")
 
         except Exception as e:
             log.exception("scheduler error: %s", e)
@@ -948,14 +996,13 @@ async def monitor_loop(runtime: HermesRuntime, hub: Any = None) -> None:
                 h, m = n.hour, n.minute
                 in_morning = (h == 9 and m >= 30) or (h == 10) or (h == 11 and m <= 30)
                 in_afternoon = (h >= 13 and h < 15)
-                if in_morning or in_afternoon:
+                if (in_morning or in_afternoon) and await _is_trading_day_cn(runtime, now=n):
                     last = runtime.memory.get_latest_monitor_message()
                     interval = max(config.get("interval_minutes", 10), 1)
                     should_run = True
                     if last and last.get("created_at"):
-                        from datetime import datetime
                         try:
-                            last_ts = datetime.fromisoformat(last["created_at"])
+                            last_ts = parse_cn_datetime(last["created_at"])
                             diff_min = (n - last_ts).total_seconds() / 60
                             should_run = diff_min >= interval
                         except Exception as exc:  # noqa: BLE001 — 时间解析失败按需执行

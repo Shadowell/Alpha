@@ -44,6 +44,7 @@ def _running_tasks(**overrides):
     keys = (
         "ticker_task",
         "kline_cache_task",
+        "minute_sync_task",
         "hermes_task",
         "monitor_task",
         "predict_funnel_task",
@@ -67,6 +68,7 @@ def test_health_ok(tmp_path: Path):
     assert payload["status"] == "ok"
     assert payload["checks"]["database"]["status"] == "ok"
     assert payload["checks"]["background_tasks"]["status"] == "ok"
+    assert payload["checks"]["background_tasks"]["tasks"]["分钟线同步"] == "running"
     assert payload["checks"]["kline_data"]["status"] == "ok"
     assert payload["checks"]["kronos"]["loaded"] is True
 
@@ -158,6 +160,7 @@ def _health_app(tmp_path: Path, *, db_missing: bool = False) -> TestClient:
     for key in (
         "ticker_task",
         "kline_cache_task",
+        "minute_sync_task",
         "hermes_task",
         "monitor_task",
         "predict_funnel_task",
@@ -188,6 +191,7 @@ def test_metrics_route_exposes_counters(tmp_path: Path):
         payload = response.json()
         assert "metrics" in payload and "counters" in payload["metrics"]
         assert payload["jobs"]["queued"] == 1
+        assert "external_io" in payload and isinstance(payload["external_io"], dict)
 
 
 def test_metrics_records_timeout_degraded_and_job_failure():
@@ -213,6 +217,8 @@ def test_full_app_health_and_request_id(monkeypatch, tmp_path: Path):
         payload = response.json()
         assert payload["status"] in ("ok", "degraded")
         assert payload["checks"]["database"]["status"] == "ok"
+        assert len(payload["checks"]["database"]["items"]) == 4
+        assert "分钟线同步" in payload["checks"]["background_tasks"]["tasks"]
         assert set(payload["checks"]) >= {
             "database",
             "background_tasks",

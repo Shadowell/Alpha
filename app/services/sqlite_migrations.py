@@ -3,9 +3,10 @@
 SQLite stores schema state in ``PRAGMA user_version``; this module owns the
 migration lists for the two long-lived databases:
 
-* ``data/funnel_state.db`` - shared by :class:`SQLiteStateStore` and
-  :class:`PaperTradingService`, therefore both use the *same* migration list
-  (``FUNNEL_DB_MIGRATIONS``) so they can never disagree about the version.
+* ``data/funnel_state.db`` - shared by :class:`SQLiteStateStore`,
+  :class:`PaperTradingService`, and :class:`HermesMemory`, therefore all use
+  the *same* migration list (``FUNNEL_DB_MIGRATIONS``) so they can never
+  disagree about the version.
 * ``data/market_kline.db`` - owned by :class:`KlineSQLiteStore`
   (``MARKET_KLINE_DB_MIGRATIONS``).
 
@@ -175,11 +176,66 @@ def _migrate_funnel_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_funnel_v3(conn: sqlite3.Connection) -> None:
+    """Hermes Agent 任务与智能监控表（统一纳入 funnel_state.db 版本化迁移）。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_tasks (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_type     TEXT NOT NULL,
+            trigger       TEXT NOT NULL,
+            status        TEXT NOT NULL,
+            input_summary TEXT,
+            output_summary TEXT,
+            observations  TEXT,
+            tool_calls    TEXT,
+            error_message TEXT,
+            started_at    TEXT NOT NULL,
+            finished_at   TEXT,
+            elapsed_ms    INTEGER,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_tasks_type ON agent_tasks(task_type)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_tasks_created ON agent_tasks(created_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_monitor_config (
+            id                INTEGER PRIMARY KEY CHECK (id = 1),
+            system_prompt     TEXT NOT NULL,
+            interval_minutes  INTEGER NOT NULL DEFAULT 10,
+            enabled           INTEGER NOT NULL DEFAULT 0,
+            updated_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_monitor_messages (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            content     TEXT NOT NULL,
+            trigger     TEXT NOT NULL DEFAULT 'scheduled',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_monitor_messages_created "
+        "ON agent_monitor_messages(created_at)"
+    )
+
+
 FUNNEL_DB_MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1, "funnel state, strategies and paper trading base schema", _migrate_funnel_v1
     ),
     Migration(2, "persist hot stocks freshness timestamp", _migrate_funnel_v2),
+    Migration(3, "hermes agent tasks and monitor tables", _migrate_funnel_v3),
 )
 
 

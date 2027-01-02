@@ -11,6 +11,7 @@ import pandas as pd
 from app.services.data_provider import AkshareDataProvider, to_float
 from app.services.kline_store import KlineSQLiteStore
 from app.services.market_data_client import EastmoneyMarketDataClient
+from app.services.market_session import resolve_market_session
 from app.services.time_utils import now_cn, parse_cn_datetime
 
 
@@ -838,6 +839,15 @@ class KlineCacheService:
         return (time(9, 30) <= current <= time(11, 30)) or (
             time(13, 0) <= current <= time(15, 0)
         )
+
+    async def is_trading_session_now(self, now: datetime | None = None) -> bool:
+        """基于交易日历判定当前是否处于开盘时段（识别法定节假日，失败回退本地时段判断）。"""
+        cur = now or now_cn()
+        try:
+            session = await resolve_market_session(self.provider, now=cur)
+            return session.get("market_session") == "open"
+        except Exception:
+            return self._is_trading_session(cur)
 
     async def _run_enrichment_safely(self, trade_date: str, trigger_mode: str) -> None:
         try:

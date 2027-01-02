@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services.hermes_memory import HermesMemory
 from app.services.kline_store import KlineSQLiteStore
 from app.services.paper_trading import PaperTradingService
 from app.services.sqlite_migrations import (
@@ -70,6 +71,7 @@ def test_empty_funnel_database_is_created_at_latest_version(tmp_path):
     db_path = tmp_path / "funnel_state.db"
     SQLiteStateStore(str(db_path))
 
+    assert FUNNEL_SCHEMA_VERSION == 3
     assert _user_version(db_path) == FUNNEL_SCHEMA_VERSION
     assert {
         "funnel_state",
@@ -79,6 +81,9 @@ def test_empty_funnel_database_is_created_at_latest_version(tmp_path):
         "custom_strategies",
         "paper_positions",
         "paper_trades",
+        "agent_tasks",
+        "agent_monitor_config",
+        "agent_monitor_messages",
     } <= _table_names(db_path)
 
 
@@ -601,3 +606,84 @@ def test_state_store_roundtrips_hot_stocks_timestamp(tmp_path):
     loaded = state.load_state()
     assert loaded is not None
     assert loaded["hot_stocks_updated_at"] == "2026-01-05T14:30:00+08:00"
+
+
+def test_v2_funnel_database_upgrades_to_v3_hermes_tables_idempotently(
+    tmp_path, monkeypatch
+):
+    """旧 v2 库（含已存在或尚未创建的 agent_* 表）升 v3 无损且重复启动零 DDL。"""
+    db_path = tmp_path / "funnel_state.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert apply_migrations(conn, FUNNEL_DB_MIGRATIONS[:2]) == 2
+        conn.execute(
+            "INSERT INTO kv_store VALUES ('keep_key', '\"keep_val\"', '2026-01-05T16:00:00+08:00')"
+        )
+        # 模拟历史上 HermesMemory 自行建过表并写过记录的场景
+        conn.execute(
+            """
+            CREATE TABLE agent_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_type TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_summary TEXT,
+                output_summary TEXT,
+                observations TEXT,
+                tool_calls TEXT,
+                error_message TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                elapsed_ms INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO agent_tasks (task_type, trigger, status, started_at)
+            VALUES ('daily_review', 'scheduled', 'success', '2026-01-05T15:30:00+08:00')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert _user_version(db_path) == 2
+
+    memory = HermesMemory(db_path)
+    state = SQLiteStateStore(str(db_path))
+
+    assert _user_version(db_path) == FUNNEL_SCHEMA_VERSION == 3
+    assert {
+        "agent_tasks",
+        "agent_monitor_config",
+        "agent_monitor_messages",
+    } <= _table_names(db_path)
+    assert state.get_kv("keep_key") == "keep_val"
+    last_task = memory.get_last_task("daily_review")
+    assert last_task is not None
+    assert last_task["started_at"] == "2026-01-05T15:30:00+08:00"
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        indexes = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    assert {
+        "idx_agent_tasks_type",
+        "idx_agent_tasks_created",
+        "idx_monitor_messages_created",
+    } <= indexes
+
+    # 再次构造 HermesMemory 必须幂等且不执行任何 DDL
+    statements = _capture_sql(monkeypatch)
+    second_memory = HermesMemory(db_path)
+    assert second_memory.get_last_task("daily_review") is not None
+    assert _ddl_statements(statements) == []
+    assert not any("BEGIN IMMEDIATE" in sql.upper() for sql in statements)

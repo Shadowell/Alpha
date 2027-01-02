@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -343,10 +345,26 @@ async def run_enrichment_sync(
 # ── 后台定时同步任务 ──────────────────────────────────────
 
 
-async def kline_cache_loop(kline_cache_service: KlineCacheService) -> None:
-    """后台循环：每 10 分钟检测是否需要自动同步 K 线；每天 20 点后自动备份两个 SQLite 库。"""
+async def kline_cache_loop(
+    kline_cache_service: KlineCacheService,
+    db_paths: Sequence[str | Path] | None = None,
+) -> None:
+    """后台循环：每 10 分钟检测是否需要自动同步 K 线；每天 20 点后自动备份 SQLite 库。"""
     await asyncio.sleep(10)
     last_backup_date: str = ""
+    resolved_db_paths: list[Path] | None = (
+        [Path(p) for p in db_paths] if db_paths is not None else None
+    )
+    if resolved_db_paths is None:
+        store_db = getattr(getattr(kline_cache_service, "store", None), "db_path", None)
+        if isinstance(store_db, (str, Path)):
+            data_dir = Path(store_db).parent
+            resolved_db_paths = [
+                data_dir / "funnel_state.db",
+                data_dir / "market_kline.db",
+                data_dir / "jobs.db",
+                data_dir / "alt_sentiment.db",
+            ]
     while True:
         try:
             result = await kline_cache_service.run_if_due()
@@ -365,13 +383,13 @@ async def kline_cache_loop(kline_cache_service: KlineCacheService) -> None:
             log.exception("kline cache loop error: %s", exc)
 
         # 每日备份：funnel_state 曾因容器异常退出损坏且无备份可回滚，
-        # 故每天收盘后对两个库做一次 sqlite backup API 热备，保留最近 7 份。
+        # 故每天收盘后对所有核心库做一次 sqlite backup API 热备，保留最近 7 份。
         try:
             from app.services.time_utils import now_cn as _now_cn
 
             today = _now_cn().date().isoformat()
             if _now_cn().hour >= 20 and last_backup_date != today:
-                done = await asyncio.to_thread(_backup_all_sqlite)
+                done = await asyncio.to_thread(_backup_all_sqlite, resolved_db_paths)
                 last_backup_date = today
                 if done:
                     log.info("daily sqlite backup done: %s", done)
@@ -392,47 +410,78 @@ async def minute_sync_loop(
     while True:
         try:
             if (
-                kline_cache_service._is_trading_session()
+                await kline_cache_service.is_trading_session_now()
                 and not kline_cache_service._syncing
             ):
                 symbols = await funnel_service.get_pool_symbols(POOL_BUY)
                 if symbols:
                     result = await kline_cache_service.sync_buy_pool_minutes(symbols)
                     if result.get("row_count"):
-                        print(
-                            f"[minute-sync] {result.get('trade_date')} "
-                            f"{result.get('row_count')} bars for {len(symbols)} symbols"
+                        log.info(
+                            "minute sync %s: %s bars for %d symbols",
+                            result.get("trade_date"),
+                            result.get("row_count"),
+                            len(symbols),
                         )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[minute-sync] error: {exc!r}")
+            log.warning("minute sync error: %r", exc)
         await asyncio.sleep(60)
 
 
-def _backup_all_sqlite() -> list[str]:
+def _backup_all_sqlite(db_paths: Sequence[str | Path] | None = None) -> list[str]:
     import glob as _glob
     import sqlite3 as _sqlite3
 
-    from app.services.paths import DATA_DIR, FUNNEL_DB_PATH, KLINE_DB_PATH
+    from app.services.paths import (
+        ALT_SENTIMENT_DB_PATH,
+        FUNNEL_DB_PATH,
+        JOBS_DB_PATH,
+        KLINE_DB_PATH,
+    )
     from app.services.time_utils import now_cn
 
+    if db_paths is None:
+        env_dir = os.getenv("ALPHA_DATA_DIR", "").strip()
+        if env_dir:
+            base = Path(env_dir).expanduser().resolve()
+            targets = [
+                base / "funnel_state.db",
+                base / "market_kline.db",
+                base / "jobs.db",
+                base / "alt_sentiment.db",
+            ]
+        else:
+            targets = [
+                FUNNEL_DB_PATH,
+                KLINE_DB_PATH,
+                JOBS_DB_PATH,
+                ALT_SENTIMENT_DB_PATH,
+            ]
+    else:
+        targets = [Path(p) for p in db_paths]
+    if not targets:
+        return []
+
     backed_up: list[str] = []
-    backup_dir = DATA_DIR / "backups"
+    backup_dir = targets[0].parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    for src_path in (FUNNEL_DB_PATH, KLINE_DB_PATH):
+    for src_path in targets:
         src = str(src_path)
         if not src_path.exists():
             continue
-        stem = Path(src).stem
+        stem = src_path.stem
         dst = str(backup_dir / f"{stem}-{now_cn().strftime('%Y%m%d-%H%M%S')}.db")
         try:
             conn = _sqlite3.connect(src, timeout=30)
             dest = _sqlite3.connect(dst)
-            with dest:
-                conn.backup(dest)
-            dest.close()
-            conn.close()
+            try:
+                with dest:
+                    conn.backup(dest)
+            finally:
+                dest.close()
+                conn.close()
             backed_up.append(dst)
             # 每个库只保留最近 7 份
             olds = sorted(_glob.glob(str(backup_dir / f"{stem}-*.db")))

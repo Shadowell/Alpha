@@ -35,6 +35,7 @@ from app.services.kronos_predict_service import KronosPredictService
 from app.services.alt_sentiment import AltSentimentService, AltSentimentStore
 from app.services.limit_board_service import LimitBoardService
 from app.services.market_data_client import EastmoneyMarketDataClient
+from app.services.market_session import resolve_market_session
 from app.services.notice_service import NoticeService
 from app.services.observability import BackgroundTaskRegistry
 from app.services.paper_trading import PaperTradingService
@@ -160,8 +161,17 @@ class ServiceContainer:
         return self.data_dir / "jobs.db"
 
     @property
+    def alt_sentiment_db_path(self) -> Path:
+        return self.data_dir / "alt_sentiment.db"
+
+    @property
     def db_paths(self) -> list[Path]:
-        return [self.funnel_db_path, self.kline_db_path, self.jobs_db_path]
+        return [
+            self.funnel_db_path,
+            self.kline_db_path,
+            self.jobs_db_path,
+            self.alt_sentiment_db_path,
+        ]
 
     # ── 数据广播 ──
 
@@ -274,7 +284,7 @@ class ServiceContainer:
             await asyncio.sleep(60)
 
     async def predict_funnel_scheduler_loop(self) -> None:
-        """收盘后 16:15 自动触发预测选股扫描（每日一次）。"""
+        """收盘后 16:15 自动触发预测选股扫描（每日一次，仅交易日）。"""
         await asyncio.sleep(60)
         last_run_date: str | None = None
         while True:
@@ -285,20 +295,34 @@ class ServiceContainer:
                     n = now_cn()
                     today = n.date().isoformat()
                     if n.hour == 16 and 15 <= n.minute < 30 and last_run_date != today:
-                        snap = service.get_snapshot()
-                        if (snap.get("trade_date") != today) or not snap.get("entries"):
-                            log.info(
-                                "predict funnel scheduled auto run at %s", n.isoformat()
+                        try:
+                            session = await resolve_market_session(self.provider, now=n)
+                            is_trading_day = bool(session.get("is_trading_day"))
+                        except Exception as exc:  # noqa: BLE001 — 日历不可用退化为工作日近似
+                            log.warning(
+                                "predict funnel resolve_market_session failed: %s", exc
                             )
-                            try:
-                                await service.run(trigger="auto")
-                                last_run_date = today
-                            except Exception as exc:  # noqa: BLE001 — 单次调度失败下次重试
-                                log.exception(
-                                    "predict funnel scheduled run failed: %s", exc
-                                )
-                        else:
+                            is_trading_day = n.weekday() < 5
+                        if not is_trading_day:
                             last_run_date = today
+                        else:
+                            snap = service.get_snapshot()
+                            if (snap.get("trade_date") != today) or not snap.get(
+                                "entries"
+                            ):
+                                log.info(
+                                    "predict funnel scheduled auto run at %s",
+                                    n.isoformat(),
+                                )
+                                try:
+                                    await service.run(trigger="auto")
+                                    last_run_date = today
+                                except Exception as exc:  # noqa: BLE001 — 单次调度失败下次重试
+                                    log.exception(
+                                        "predict funnel scheduled run failed: %s", exc
+                                    )
+                            else:
+                                last_run_date = today
             except Exception as exc:  # noqa: BLE001 — 调度循环必须存活
                 log.exception("predict funnel scheduler error: %s", exc)
             await asyncio.sleep(300)
@@ -420,7 +444,9 @@ def build_container(data_dir: str | Path | None = None) -> ServiceContainer:
         kronos_service=kronos_service,
         state_store=funnel_service.state_store,
     )
-    tradingagents_adapter = TradingAgentsAdapter()
+    tradingagents_adapter = TradingAgentsAdapter(
+        runtime_root=directory / "tradingagents_runtime"
+    )
     hot_stock_ai_service = HotStockAIService(
         provider=provider,
         kline_store=kline_store,

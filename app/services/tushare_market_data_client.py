@@ -15,6 +15,7 @@ from app.services.blocking_io import (
     run_blocking,
 )
 from app.services.market_data_client import EastmoneyMarketDataClient, _normalize_symbol
+from app.services.time_utils import now_cn
 
 try:
     import tushare as _tushare
@@ -360,7 +361,7 @@ class TushareFirstMarketDataClient:
         return self._normalize_daily(frame)
 
     def _fetch_trade_days_sync(self, min_days: int) -> pd.DataFrame:
-        end = dt.date.today()
+        end = now_cn().date()
         lookback = max(730, max(0, int(min_days)) * 3)
         start = end - dt.timedelta(days=lookback)
         frame = self._pro_api().trade_cal(

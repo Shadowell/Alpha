@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import subprocess
 
+import pytest
+
 from app.services.tradingagents_adapter import (
     DEEPSEEK_BACKEND_URL,
     DEEPSEEK_PROVIDER,
@@ -48,3 +50,36 @@ def test_tradingagents_adapter_forces_deepseek(monkeypatch, tmp_path):
     assert result["decision"] == "BUY"
     assert result["decision_action"] == "buy"
     assert result["decision_action_text"] == "买入"
+
+
+def test_tradingagents_adapter_unconfigured_repo_path_raises_clear_error(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("TRADINGAGENTS_REPO_PATH", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+
+    adapter = TradingAgentsAdapter(runtime_root=tmp_path / "runtime")
+
+    assert adapter.repo_path is None
+    runtime_info = adapter.describe_runtime()
+    assert runtime_info["repo_path"] == ""
+    assert adapter.runtime_root == tmp_path / "runtime"
+    assert adapter.runtime_root.is_dir()
+
+    with pytest.raises(FileNotFoundError, match="TRADINGAGENTS_REPO_PATH 未配置"):
+        adapter._load_classes()
+
+    with pytest.raises(FileNotFoundError, match="TRADINGAGENTS_REPO_PATH 未配置"):
+        adapter.analyze("600001", "2026-04-22")
+
+
+def test_tradingagents_adapter_reads_repo_path_from_env(monkeypatch, tmp_path):
+    repo_dir = tmp_path / "custom_tradingagents"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("TRADINGAGENTS_REPO_PATH", str(repo_dir))
+
+    adapter = TradingAgentsAdapter(runtime_root=tmp_path / "runtime")
+
+    assert adapter.repo_path == repo_dir
+    assert adapter.describe_runtime()["repo_path"] == str(repo_dir)
+    assert adapter._load_classes() is None

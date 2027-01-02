@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query
 
 from app.container import ServiceContainer
 from app.dependencies import get_container
+from app.logging_config import current_request_id
 from app.models import AgentRunRequest, MonitorConfigUpdate
 from app.routers.jobs import accepted_response, conflict_response
 from app.services.error_response import error_detail
@@ -46,6 +47,7 @@ async def run_agent_task(
         ctx.progress(90.0, "整理任务结果")
         return result
 
+    req_id = current_request_id()
     try:
         job = await container.job_manager.submit(
             kind="agent_run",
@@ -53,7 +55,7 @@ async def run_agent_task(
             dedupe_key=body.task_type,
             params={"task_type": body.task_type, "params": body.params},
             timeout_seconds=180,
-            request_id="",
+            request_id="" if req_id == "-" else req_id,
         )
     except JobConflict as exc:
         return conflict_response(exc)

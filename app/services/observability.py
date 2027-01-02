@@ -115,6 +115,7 @@ class BackgroundTaskRegistry:
 _TASK_LABELS = {
     "ticker_task": "行情 ticker",
     "kline_cache_task": "K 线缓存调度",
+    "minute_sync_task": "分钟线同步",
     "hermes_task": "Hermes 调度",
     "monitor_task": "智能监控",
     "predict_funnel_task": "预测选股调度",

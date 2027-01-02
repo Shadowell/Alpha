@@ -1,8 +1,6 @@
 """行情 / 漏斗 / 个股路由。"""
 from __future__ import annotations
 
-from datetime import date
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.container import ServiceContainer
@@ -16,6 +14,7 @@ from app.models import (
 )
 from app.services.data_provider import normalize_symbol
 from app.services.market_session import resolve_market_session
+from app.services.time_utils import now_cn
 
 router = APIRouter(tags=["行情"])
 
@@ -148,7 +147,7 @@ async def get_stock_realtime(
     return {
         "symbol": clean,
         "found": True,
-        "date": date.today().isoformat(),
+        "date": now_cn().date().isoformat(),
         "open": float(r.get("今开", 0)),
         "high": float(r.get("最高", 0)),
         "low": float(r.get("最低", 0)),
